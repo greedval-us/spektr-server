@@ -1,0 +1,53 @@
+syntax = "proto3";
+
+package spektr.v1;
+
+service TelegramSessions {
+  // Send start once, then one answer for each challenge. The last event is connected.
+  rpc CreateSession(stream CreateSessionRequest) returns (stream CreateSessionEvent);
+  // Attach a previously saved session to the running listener.
+  rpc ConnectSession(ConnectSessionRequest) returns (ConnectedSession);
+}
+
+message CreateSessionRequest {
+  oneof payload {
+    StartSession start = 1;
+    ChallengeAnswer answer = 2;
+  }
+}
+
+message StartSession {
+  string account_name = 1;
+  string phone_number = 2;
+}
+
+message ChallengeAnswer {
+  string value = 1;
+}
+
+message CreateSessionEvent {
+  oneof payload {
+    LoginChallenge challenge = 1;
+    ConnectedSession connected = 2;
+  }
+}
+
+message LoginChallenge {
+  enum Kind {
+    UNSPECIFIED = 0;
+    PHONE_CODE = 1;
+    PASSWORD = 2;
+    EMAIL_ADDRESS = 3;
+    EMAIL_CODE = 4;
+  }
+  Kind kind = 1;
+}
+
+message ConnectSessionRequest {
+  string account_name = 1;
+}
+
+message ConnectedSession {
+  string account_name = 1;
+  string user_id = 2;
+}

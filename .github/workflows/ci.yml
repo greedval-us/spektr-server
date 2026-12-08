@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Тесты с PostgreSQL 17
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_DB: spektr_test
+          POSTGRES_USER: spektr
+          POSTGRES_PASSWORD: ci-only
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U spektr -d spektr_test"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm run check:files
+      - run: npm ci --no-audit
+      - run: npm audit --audit-level=high
+      - name: Проверить синтаксис JavaScript
+        run: git ls-files -z -- '*.js' | xargs -0 -r -n1 node --check
+      - name: Запустить тесты
+        env:
+          TEST_DATABASE_URL: postgresql://spektr:ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/spektr_test
+        run: npm test
+
+  compose:
+    name: Запуск Docker Compose
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Задать временный пароль базы
+        run: echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+      - name: Собрать и запустить контейнеры
+        run: docker compose up -d --build --wait --wait-timeout 120
+      - name: Проверить HTTP
+        run: curl --fail --silent --show-error --max-time 10 http://127.0.0.1:3000/health | jq -e '.status == "ok"'
+      - name: Проверить авторизацию gRPC
+        run: |
+          docker compose exec -T server node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import grpc from '@grpc/grpc-js';
+          import loader from '@grpc/proto-loader';
+          const proto = loader.loadSync('proto/spektr/v1/telegram_sessions.proto');
+          const { TelegramSessions } = grpc.loadPackageDefinition(proto).spektr.v1;
+          const client = new TelegramSessions('127.0.0.1:50051', grpc.credentials.createInsecure());
+          try {
+            const { promise, resolve, reject } = Promise.withResolvers();
+            client.connectSession({ accountName: 'ci' }, { deadline: Date.now() + 5000 },
+              (error, result) => error ? reject(error) : resolve(result));
+            await assert.rejects(promise, { code: grpc.status.UNAUTHENTICATED });
+          } finally {
+            client.close();
+          }
+          NODE
+      - name: Журнал контейнеров при ошибке
+        if: failure()
+        run: docker compose logs --no-color --tail 100
+      - name: Остановить контейнеры и удалить временные тома
+        if: always()
+        run: docker compose down --volumes --remove-orphans

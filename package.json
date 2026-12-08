@@ -1,0 +1,21 @@
+{
+  "name": "spektr-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24 <25"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/main.js",
+    "login": "node --env-file-if-exists=.env src/cli/login.js",
+    "check:files": "node scripts/check-files.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "1.14.7",
+    "@grpc/proto-loader": "0.8.1",
+    "pg": "8.23.1",
+    "teleproto": "1.236.0"
+  }
+}

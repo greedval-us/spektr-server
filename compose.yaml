@@ -1,0 +1,52 @@
+services:
+  server:
+    build: .
+    init: true
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3000
+      GRPC_HOST: 0.0.0.0
+      GRPC_PORT: 50051
+      GRPC_TOKEN: ${GRPC_TOKEN:-}
+      GRPC_TLS_CERT_FILE: ${GRPC_TLS_CERT_FILE:-}
+      GRPC_TLS_KEY_FILE: ${GRPC_TLS_KEY_FILE:-}
+      PGHOST: db
+      PGDATABASE: spektr
+      PGUSER: spektr
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+    volumes:
+      - ./config:/app/config:ro
+      - telegram-sessions:/app/sessions
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-3000}:3000"
+      - "127.0.0.1:${GRPC_PORT:-50051}:50051"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      start_period: 10s
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  db:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: spektr
+      POSTGRES_USER: spektr
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "spektr", "-d", "spektr"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  postgres-data:
+  telegram-sessions:

@@ -1,0 +1,15 @@
+node_modules/
+.env
+.env.*
+!/.env.example
+sessions/*
+!sessions/.gitkeep
+config/tls/
+/config/rules.json
+.grpc-token
+.pending-*
+*.session
+*.key
+*.p12
+*.pfx
+npm-debug.log*
