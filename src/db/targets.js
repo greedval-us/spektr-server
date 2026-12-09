@@ -2,8 +2,10 @@ import { validateAccountName } from '../config/index.js';
 import { clearance, recordJoinError, reserveNextTarget } from './join-queue.js';
 import { checkApproval, saveJoinResult } from './join-results.js';
 import { transaction } from './pool.js';
+import { withSessionLocks } from './session-locks.js';
+import { reconcileSharedChat } from './shared-chats.js';
 import { coverTarget, reopenDepartedTarget, releaseDepartedAlias } from './target-coverage.js';
-import { mayInspect, noteInspectionLimit, offlineCoverageUnknown } from './coverage-checks.js';
+import { deferAmbiguousJoin, mayInspect, noteInspectionLimit, offlineCoverageUnknown } from './coverage-checks.js';
 import { discoverInviteOwner } from '../telegram/invite-coverage.js';
 import { formatInviteLink, parseTargetReference } from '../telegram/target-reference.js';
 import { cancelRemovedAlias, processTargetRemoval, requestTargetRemoval } from './target-removals.js';
@@ -87,7 +89,8 @@ async function claim(client, id, accountName, userId, { previousAccount, readOnl
     if (row.status !== 'already_member' && row.account && row.account !== accountName && !canMove) throw failure('FAILED_PRECONDITION');
     if (!inspecting && !readOnly && ['pending', 'assigned'].includes(row.status)) {
       await client.query(`UPDATE telegram_join_targets SET account = $2, status = 'joining',
-        assigned_from_queue_at = CASE WHEN account IS NULL THEN clock_timestamp() END WHERE id = $1`, [id, accountName]);
+        assigned_from_queue_at = CASE WHEN account IS NULL OR assigned_from_queue_at IS NOT NULL THEN clock_timestamp() END
+        WHERE id = $1`, [id, accountName]);
       row.account = accountName;
       row.status = 'joining';
     }
@@ -207,6 +210,8 @@ export function createTargetService({ pool, monitor, isReadyForAssignment = () =
     const latest = online();
     if (latest.length !== sessions.length || latest.some(s => original.get(s.accountName) !== s.userId) ||
         !isReadyForAssignment(latest)) return target(row);
+    const deferred = await deferAmbiguousJoin(client, row, chatId, accountName, latest);
+    if (deferred) return target(deferred);
     if (chatId) {
       // A late-resolved invite still has a live application if its original
       // peer reservation was removed. Do not send another request for it.
@@ -293,38 +298,20 @@ export function createTargetService({ pool, monitor, isReadyForAssignment = () =
     async join({ id, accountName, previousAccount, readOnly = false }) {
       positiveId(id);
       requireAccountName(accountName);
-      // A session lock serializes the entire join without leaving a transaction
-      // open during Telegram requests. PostgreSQL releases it if the process dies.
-      const lockKey = "hashtextextended(current_schema() || $1::text, 0)";
-      const acquired = [];
-      const client = await pool.connect();
-      let discard = false;
-      try {
-        // The account lock also serializes Telegram limits across different targets.
-        async function lock(key, shared = false) {
-          const acquire = shared ? 'pg_try_advisory_lock_shared' : 'pg_try_advisory_lock';
-          const result = await client.query(`SELECT ${acquire}(${lockKey}) AS locked`, [key]);
-          if (!result.rows[0].locked) throw failure('ABORTED');
-          acquired.push({ key, shared });
-        }
+      return withSessionLocks(pool, async (client, lock) => {
         await lock(':spektr-account:' + accountName);
         await lock(':spektr-target:' + id);
         const account = monitor.targetAccount(accountName);
         return await checkAndJoin(client, id, accountName, account, { previousAccount, readOnly, lock });
-      } finally {
-        for (const { key, shared } of acquired.reverse()) {
-          try {
-            const release = shared ? 'pg_advisory_unlock_shared' : 'pg_advisory_unlock';
-            await client.query(`SELECT ${release}(${lockKey})`, [key]);
-          } catch {
-            discard = true;
-          }
-        }
-        client.release(discard);
-      }
+      });
     },
     async processNext() {
       if (await processTargetRemoval(pool, monitor)) return true;
+      const online = monitor.connectedSessions();
+      if (online.length > 1) {
+        for (const session of online) refreshSessionMemberships?.(session);
+        if (await reconcileSharedChat(pool, monitor, online)) return true;
+      }
       const work = await reserveNextTarget(pool, () => monitor.connectedSessions(), isReadyForAssignment);
       if (!work) return false;
       try {

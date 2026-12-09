@@ -1,3 +1,24 @@
+// Telegram can hide the chat ID of a private invitation until the application is approved.
+export async function deferAmbiguousJoin(client, row, chatId, accountName, sessions) {
+  const { rows } = await client.query(`SELECT DISTINCT account FROM telegram_join_targets
+    WHERE id<>$1 AND account IS NOT NULL AND status IN ('joining','awaiting_approval')
+      AND (chat_id IS NULL OR $2::bigint IS NULL)
+      AND (target_kind='invite_hash' OR $3='invite_hash')`, [row.id, chatId || null, row.target_kind]);
+  if (!rows.some(r => r.account !== accountName)) return null;
+  const applicant = rows.length === 1 && sessions.find(s => s.accountName === rows[0].account);
+  if (applicant && row.status === 'pending') {
+    // A new, unsubmitted reference can use the original applicant. The worker will inspect it again.
+    const updated = await client.query(`UPDATE telegram_join_targets t SET account=a.account,status='assigned',
+      next_join_at=now(), assigned_from_queue_at=clock_timestamp()
+      FROM telegram_accounts a WHERE t.id=$1 AND t.status='pending' AND t.account IS NULL
+      AND a.account=$2 AND a.telegram_user_id=$3 AND a.accepts_joins AND NOT a.join_capacity_reached
+      AND (a.join_blocked_until IS NULL OR a.join_blocked_until<=now()) RETURNING t.*`,
+    [row.id, applicant.accountName, applicant.userId]);
+    if (updated.rowCount) return updated.rows[0];
+  }
+  return row;
+}
+
 export async function offlineCoverageUnknown(client, offlineNames, chatId) {
   if (!offlineNames.length) return false;
   const { rows } = await client.query(`

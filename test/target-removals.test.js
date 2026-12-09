@@ -19,6 +19,7 @@ test('a single departure only leaves the matching group, including archived chan
   } };
   const requests = [];
   const leave = id => leaveGroup(client, () => {}, async req => requests.push(req), id);
+  assert.equal(await leaveGroup(client, () => {}, async req => requests.push(req), '-7', async () => false), 'retained');
   assert.equal(await leave('-7'), 'left');
   assert.equal(await leave('-1007'), 'left');
   assert.equal(await leave('-8'), 'owner');

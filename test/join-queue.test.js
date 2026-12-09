@@ -86,6 +86,90 @@ function fixture(pool) {
   return { online, monitor, members, outcomes, submissions, service: () => createTargetService({ pool, monitor }) };
 }
 
+databaseTest('idle distribution reconciles shared chats, keeps creators and assigned members, and verifies the survivor', async pool => {
+  const sessions = [{ accountName: 'alpha', userId: '17' }, { accountName: 'beta', userId: '18' }];
+  const groups = ['-71', '-72', '-73'].map(chatId => ({ chatId, title: chatId, username: '', kind: 'group' }));
+  const live = { alpha: new Set(['-71', '-72', '-73']), beta: new Set(['-71', '-72']) };
+  const store = createMembershipStore(pool);
+  for (const { accountName, userId } of sessions) {
+    await pool.query('INSERT INTO telegram_accounts(account,telegram_user_id) VALUES ($1,$2)', [accountName,userId]);
+    await store.replace(accountName, userId, groups);
+  }
+  await pool.query(`INSERT INTO telegram_join_targets(target_kind,target_value,chat_id,account,status)
+    VALUES ('username','g71',-71,'alpha','joined'), ('username','g72',-72,'beta','joined'),
+    ('username','g73',-73,'beta','joined')`);
+  const exits = [];
+  const scanBeforeExit = await store.identify('alpha', '17');
+  const monitor = { connectedSessions: () => sessions, targetAccount(name) {
+    return { userId: sessions.find(s => s.accountName === name).userId,
+      listMemberships: async () => groups.filter(g => live[name].has(g.chatId)),
+      async leaveGroup(id, confirm) {
+        if (!live[name].has(id)) return 'absent';
+        if (name === 'beta' && id === '-71') return 'owner';
+        if (await confirm() === false) return 'retained';
+        exits.push([name,id]);
+        live[name].delete(id);
+        return 'left';
+      } };
+  } };
+  const queue = createTargetService({ pool, monitor });
+  for (let i = 0; i < 6; i++) await Promise.all([queue.processNext(), queue.processNext()]);
+  assert.deepEqual(exits.sort(), [['alpha','-71'], ['alpha','-72']]);
+  assert.deepEqual([...live.alpha], ['-73']);
+  await store.replace('alpha', '17', groups, scanBeforeExit);
+  assert.deepEqual((await pool.query('SELECT chat_id, account FROM telegram_join_targets ORDER BY target_value')).rows,
+    [{ chat_id: '-71', account: 'beta' }, { chat_id: '-72', account: 'beta' }, { chat_id: '-73', account: 'alpha' }]);
+  assert.deepEqual((await pool.query('SELECT account, chat_id FROM telegram_memberships ORDER BY chat_id DESC')).rows,
+    [{ account: 'beta', chat_id: '-71' }, { account: 'beta', chat_id: '-72' }, { account: 'alpha', chat_id: '-73' }]);
+});
+
+databaseTest('an offline keeper or failed Telegram verification preserves both sessions and backs off', async pool => {
+  const chat = { chatId: '-91', title: 'Shared', username: '', kind: 'channel' };
+  const members = [{ accountName: 'first', userId: '11' }, { accountName: 'second', userId: '12' }];
+  const store = createMembershipStore(pool);
+  for (const s of members) {
+    await pool.query('INSERT INTO telegram_accounts(account, telegram_user_id) VALUES ($1,$2)', [s.accountName,s.userId]);
+    await store.replace(s.accountName,s.userId,[chat]);
+  }
+  let online = [members[1]], attempts = 0, exits = 0;
+  const monitor = { connectedSessions: () => online, targetAccount(name) {
+    return { userId: members.find(s => s.accountName === name).userId,
+      async listMemberships() {
+        attempts++;
+        throw Object.assign(new Error('Wait'), { code: 'RESOURCE_EXHAUSTED', retryable: true, retryAfterSeconds: 300 });
+      },
+      async leaveGroup(id, verify) {
+        if (await verify() === false) return 'retained';
+        exits++;
+        return 'left';
+      } };
+  } };
+  const queue = createTargetService({ pool, monitor });
+  assert.equal(await queue.processNext(), false);
+  online = members;
+  await assert.rejects(queue.processNext(), { code: 'RESOURCE_EXHAUSTED' });
+  assert.equal(await queue.processNext(), false);
+  assert.equal(attempts, 1);
+  assert.equal(exits, 0);
+  assert.deepEqual((await pool.query('SELECT account FROM telegram_accounts WHERE join_blocked_until>now()')).rows, [{ account: 'first' }]);
+  assert.equal((await pool.query('SELECT * FROM telegram_memberships')).rowCount, 2);
+});
+
+databaseTest('an opaque outstanding application prevents another account from joining a possible alias', async pool => {
+  const { online, service, submissions } = fixture(pool);
+  online.set('alpha','11');
+  online.set('beta','12');
+  await pool.query("INSERT INTO telegram_accounts(account,telegram_user_id,accepts_joins) VALUES ('alpha',11,true),('beta',12,true)");
+  await pool.query(`INSERT INTO telegram_join_targets(target_kind,target_value,account,status,next_join_at)
+    VALUES ('invite_hash','UnknownPeer','beta','awaiting_approval',now()+interval '1 hour')`);
+  const queue = service();
+  const added = await queue.add({ reference: 'https://t.me/+AnotherInvite' });
+  await queue.join({ id: added.id, accountName: 'alpha' });
+  assert.deepEqual(submissions, []);
+  await queue.processNext();
+  assert.deepEqual(submissions, [['beta','AnotherInvite']]);
+});
+
 databaseTest('stores actionable private invite errors from Telegram without retrying permanent failures', async pool => {
   const reader = { accountName: 'reader', userId: '17' };
   const outcomes = new Map([['Expired', 'INVITE_HASH_EXPIRED'], ['Paid', 'STARS_PAYMENT_REQUIRED'], ['Full', 'USERS_TOO_MUCH']]);

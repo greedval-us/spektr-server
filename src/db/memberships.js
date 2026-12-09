@@ -38,6 +38,9 @@ export function createMembershipStore(pool) {
     if (!Array.isArray(memberships)) throw invalidArgument();
     await transaction(pool, async client => {
       await lockMembershipPublication(client, accountName);
+      if (startedAt && (await client.query(`SELECT 1 FROM telegram_membership_snapshots
+        WHERE account=$1 AND telegram_user_id=$2 AND last_conflict_exit_at >= $3::timestamptz`,
+      [accountName, userId, startedAt])).rowCount) return;
       // Updating this account row also serializes concurrent snapshot replacements.
       await client.query(`
         INSERT INTO telegram_membership_snapshots (account, telegram_user_id, synced_at, scan_started_at)

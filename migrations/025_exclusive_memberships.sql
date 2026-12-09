@@ -1,0 +1,2 @@
+ALTER TABLE telegram_memberships ADD COLUMN conflict_retry_at timestamptz;
+ALTER TABLE telegram_membership_snapshots ADD COLUMN last_conflict_exit_at timestamptz;

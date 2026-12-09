@@ -16,7 +16,8 @@ export async function leaveGroup(client, requireActive, invoke, chatId, beforeLe
       if (chat.creator) return 'owner';
       const channel = chat instanceof Api.Channel ? utils.getInputChannel(dialog.inputEntity) : null;
       if (channel && channel.channelId !== chat.id) return 'blocked';
-      await beforeLeave?.();
+      if (await beforeLeave?.() === false) return 'retained';
+      requireActive();
       if (channel) {
         await invoke(new Api.channels.LeaveChannel({ channel }));
       } else {
