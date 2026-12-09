@@ -1,0 +1,229 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { Api, Logger, TelegramClient, utils } from 'teleproto';
+import { StringSession } from 'teleproto/sessions';
+import { createUnreadHistory } from '../src/telegram/unread-history.js';
+
+const self = new Api.User({ id: 923n, self: true });
+const group = new Api.Chat({ id: 12n, title: 'Group', date: 1 });
+const channel = new Api.Channel({ id: 1987654321n, accessHash: 10n, title: 'Channel', broadcast: true, date: 500 });
+
+function row(entity, first, last, extras = {}) {
+  return new Api.Dialog({ peer: utils.getPeer(entity), readInboxMaxId: first, topMessage: last,
+    unreadCount: last - first, ...extras });
+}
+
+function msg(entity, id, date, extras = {}) {
+  return new Api.Message({ peerId: utils.getPeer(entity), id, date, message: String(id), ...extras });
+}
+
+// Exercise Teleproto's real history pagination, message initialization and TL request types.
+// Stub only its external RPC transport.
+function fixture({ rows, chats, messages = [], participant, intercept }) {
+  const client = new TelegramClient(new StringSession(''), 123, 'x'.repeat(32),
+    { floodSleepThreshold: 0, baseLogger: new Logger('none') });
+  const calls = [];
+  const saved = [];
+  const reads = [];
+  let paced = true;
+  client.invoke = async request => {
+    assert.ok(paced, 'every network request must be separated by a pause');
+    paced = false;
+    calls.push(request);
+    const override = intercept?.(request);
+    if (override !== undefined) return override;
+    if (request instanceof Api.messages.GetDialogs) {
+      return new Api.messages.Dialogs({ dialogs: rows.filter(r => request.folderId == null ||
+        request.folderId === (r.folderId ?? 0)), chats, users: [self], messages });
+    }
+    if (request instanceof Api.messages.GetFullChat) {
+      return new Api.messages.ChatFull({ users: [self], chats, fullChat: new Api.ChatFull({ id: group.id,
+        participants: new Api.ChatParticipants({ chatId: group.id, participants: [new Api.ChatParticipant({
+          userId: self.id, date: 20,
+        })] }) }) });
+    }
+    if (request instanceof Api.channels.GetParticipant) {
+      assert.ok(request.participant instanceof Api.InputPeerSelf);
+      return new Api.channels.ChannelParticipant({ participant, chats, users: [self] });
+    }
+    if (request instanceof Api.messages.GetHistory || request instanceof Api.messages.GetReplies) {
+      const items = messages.filter(m => utils.getPeerId(m.peerId) === utils.getPeerId(request.peer) &&
+        (!(request instanceof Api.messages.GetReplies) || request.msgId ===
+          (m.replyTo?.replyToTopId ?? (m.replyTo?.forumTopic ? m.replyTo.replyToMsgId : 1))) &&
+        (!request.offsetDate || m.date < request.offsetDate))
+        .sort((a, b) => b.id - a.id);
+      const index = request.offsetId ? items.findIndex(m => m.id < request.offsetId) : 0;
+      const start = Math.max(0, (index < 0 ? items.length : index) + request.addOffset);
+      return new Api.messages.Messages({ messages: items.slice(start, start + request.limit), chats, users: [self] });
+    }
+    if (request instanceof Api.messages.ReadDiscussion) {
+      reads.push([utils.getPeerId(request.peer), request.msgId, request.readMaxId]);
+      return true;
+    }
+    if (request instanceof Api.channels.ReadHistory || request instanceof Api.messages.ReadHistory) {
+      reads.push([utils.getPeerId(request.channel ?? request.peer), request.maxId]);
+      return true;
+    }
+    throw new Error('Unexpected RPC ' + request.className);
+  };
+  const options = { isActive: () => true, pause: async () => { paced = true; },
+    processMessage: async m => { saved.push([utils.getPeerId(m.peerId), m.id]); } };
+  return { scan: createUnreadHistory(client), options, saved, reads, calls };
+}
+
+test('scans joined groups and archived channels between the read marker, join time and snapshot top', async () => {
+  const left = new Api.Channel({ id: 100n, accessHash: 7n, left: true });
+  const chats = [channel, group, left];
+  const f = fixture({ chats, rows: [row(self, 1, 4), row(left, 1, 4), row(group, 8, 13),
+    row(channel, 50, 52, { folderId: 1 })], messages: [
+    msg(group, 8, 20), msg(group, 9, 19), msg(group, 10, 20), msg(group, 12, 23, { out: true }),
+    new Api.MessageService({ peerId: utils.getPeer(group), id: 13, date: 24 }),
+    msg(channel, 51, 499), msg(channel, 52, 500), msg(channel, 53, 501),
+  ] });
+  await f.scan(f.options);
+  assert.deepEqual(f.saved, [['-12', 10], ['-12', 12], ['-1001987654321', 52]]);
+  assert.deepEqual(f.reads, [['-12', 13], ['-1001987654321', 52]]);
+});
+
+test('commits only the successful prefix and continues with other chats on a storage failure', async () => {
+  const f = fixture({ chats: [group, channel], rows: [row(group, 8, 11), row(channel, 50, 51)],
+    messages: [msg(group, 9, 20), msg(group, 10, 20), msg(group, 11, 20), msg(channel, 51, 501)] });
+  await assert.rejects(f.scan({ ...f.options, processMessage: async m => {
+    if (m.id === 10) throw new Error('storage unavailable');
+    await f.options.processMessage(m);
+  } }));
+  assert.deepEqual(f.saved, [['-12', 9], ['-1001987654321', 51]]);
+  assert.deepEqual(f.reads, [['-12', 9], ['-1001987654321', 51]]);
+});
+
+test('yields to another chat during a large backlog and resumes after acknowledged pages', async () => {
+  const f = fixture({ chats: [group, channel], rows: [row(group, 0, 240), row(channel, 100, 101)],
+    messages: [...Array.from({ length: 240 }, (_, i) => msg(group, i + 1, 100)), msg(channel, 101, 501)] });
+  await f.scan(f.options);
+  assert.deepEqual(f.saved.filter(([p]) => p === '-12').map(([, id]) => id),
+    Array.from({ length: 240 }, (_, i) => i + 1));
+  const other = f.saved.findIndex(([p]) => p !== '-12');
+  assert.ok(other >= 0 && other < 240);
+  assert.deepEqual(f.reads.at(-1), ['-12', 240]);
+});
+
+test('skips a departed self participant and propagates flood waits without further requests', async () => {
+  const undated = new Api.Channel({ id: 98n, accessHash: 10n });
+  const f = fixture({ chats: [undated, group, channel], rows: [row(undated, 1, 2), row(group, 1, 2), row(channel, 1, 2)],
+    participant: new Api.ChannelParticipantLeft({ peer: utils.getPeer(self) }),
+    intercept(request) { if (request instanceof Api.messages.GetFullChat)
+      throw Object.assign(new Error('sensitive'), { code: 420, errorMessage: 'FLOOD_WAIT_45' }); } });
+  await assert.rejects(f.scan(f.options), { code: 'RESOURCE_EXHAUSTED', retryAfterSeconds: 45 });
+  assert.ok(!f.calls.some(r => r instanceof Api.messages.GetHistory));
+  assert.deepEqual(f.reads, []);
+});
+
+test('a stopped account issues no acknowledgements or additional RPCs after a pending write', async () => {
+  const f = fixture({ chats: [channel], rows: [row(channel, 1, 3)],
+    messages: [msg(channel, 2, 501), msg(channel, 3, 502)] });
+  let active = true;
+  await f.scan({ ...f.options, isActive: () => active, processMessage: async m => {
+    await f.options.processMessage(m);
+    active = false;
+  } });
+  assert.deepEqual(f.saved, [['-1001987654321', 2]]);
+  assert.deepEqual(f.reads, []);
+});
+
+test('continues past a sliced dialog page ending in Saved Messages with the same top ID as the next peer', async () => {
+  const empty = new Api.UserEmpty({ id: 130n });
+  const messages = [msg(self, 3, 900), msg(channel, 3, 600)];
+  let page = 0;
+  const f = fixture({ chats: [channel], rows: [], messages, intercept(request) {
+    if (!(request instanceof Api.messages.GetDialogs)) return;
+    page++;
+    if (page === 1) return new Api.messages.DialogsSlice({ dialogs: [row(self, 3, 3)], messages, users: [self, empty], chats: [], count: 3 });
+    if (page === 2) {
+      assert.ok(request.offsetPeer instanceof Api.InputPeerSelf);
+      assert.equal(request.offsetId, 3);
+      return new Api.messages.DialogsSlice({ dialogs: [row(channel, 2, 3)], messages, users: [], chats: [channel], count: 3 });
+    }
+    return new Api.messages.Dialogs({ dialogs: [], messages: [], users: [], chats: [] });
+  } });
+  await f.scan(f.options);
+  assert.deepEqual(f.saved, [['-1001987654321', 3]]);
+  assert.equal(page, 3);
+});
+
+test('a deleted user at the end of a page does not block unread groups on this or the next page', async () => {
+  const gone = new Api.UserEmpty({ id: 94n });
+  const tail = new Api.Dialog({ peer: new Api.PeerUser({ userId: gone.id }), topMessage: 20 });
+  const messages = [msg(channel, 21, 600), msg(group, 11, 250)];
+  const f = fixture({ rows: [], chats: [channel, group], messages, intercept(request) {
+    if (!(request instanceof Api.messages.GetDialogs)) return;
+    if (!request.excludePinned) return new Api.messages.DialogsSlice({
+      dialogs: [row(channel, 20, 21), tail], messages, users: [gone], chats: [channel], count: 3,
+    });
+    assert.equal(utils.getPeerId(request.offsetPeer), utils.getPeerId(channel));
+    assert.equal(request.offsetId, 21);
+    return new Api.messages.Dialogs({ dialogs: [tail, row(group, 10, 11)], messages, users: [gone], chats: [group] });
+  } });
+  await f.scan(f.options);
+  assert.deepEqual(f.reads, [[utils.getPeerId(channel), 21], [utils.getPeerId(group), 11]]);
+});
+
+test('seeks over years of pre-join history while preserving messages in the second of joining', async () => {
+  const f = fixture({ chats: [channel], rows: [row(channel, 0, 1000)],
+    messages: Array.from({ length: 1000 }, (_, i) => msg(channel, i + 1, i < 998 ? 1 : 500)) });
+  await f.scan(f.options);
+  assert.deepEqual(f.saved, [['-1001987654321', 999], ['-1001987654321', 1000]]);
+  assert.ok(f.calls.filter(r => r instanceof Api.messages.GetHistory).length <= 4);
+});
+
+test('uses independent cursors for General and named topics across forum pages, even with a clear dialog', async () => {
+  const forum = new Api.Channel({ id: 1100001234n, accessHash: 10n, megagroup: true, forum: true, date: 500 });
+  const topic = (id, cursor, top) => new Api.ForumTopic({ id, peer: utils.getPeer(forum), date: 200,
+    topMessage: top, readInboxMaxId: cursor, unreadCount: top > cursor ? 1 : 0 });
+  const replyTo = new Api.MessageReplyHeader({ forumTopic: true, replyToMsgId: 30 });
+  const messages = [msg(forum, 50, 510), msg(forum, 70, 520), msg(forum, 31, 501, { replyTo }),
+    msg(forum, 91, 540, { replyTo }), msg(forum, 95, 541, { replyTo })];
+  const f = fixture({ chats: [forum], rows: [row(forum, 95, 95)], messages, intercept(request) {
+    if (!(request instanceof Api.messages.GetForumTopics)) return;
+    if (request.offsetTopic === 0) return new Api.messages.ForumTopics({ count: 3,
+      topics: [topic(30, 31, 91)], messages, chats: [forum], users: [] });
+    assert.equal(request.offsetTopic, 30);
+    assert.equal(request.offsetDate, 540);
+    assert.equal(request.offsetId, 91);
+    return new Api.messages.ForumTopics({ count: 3, topics: [topic(1, 50, 70), topic(40, 80, 80)],
+      messages, chats: [forum], users: [] });
+  } });
+  await f.scan(f.options);
+  assert.deepEqual(f.saved, [['-1001100001234', 91], ['-1001100001234', 70]]);
+  assert.deepEqual(f.reads, [['-1001100001234', 30, 91], ['-1001100001234', 1, 70]]);
+  assert.ok(!f.calls.some(r => r instanceof Api.messages.GetHistory || r instanceof Api.channels.ReadHistory));
+});
+
+test('retains the account FloodWait when shutdown overlaps an outstanding Telegram request', async () => {
+  let active = true;
+  const f = fixture({ chats: [group], rows: [row(group, 1, 5)], intercept(request) {
+    if (request instanceof Api.messages.GetFullChat) {
+      active = false;
+      throw Object.assign(new Error('rate limit'), { code: 420, errorMessage: 'FLOOD_WAIT_180' });
+    }
+  } });
+  await assert.rejects(f.scan({ ...f.options, isActive: () => active }),
+    { code: 'RESOURCE_EXHAUSTED', retryAfterSeconds: 180 });
+  assert.deepEqual(f.reads, []);
+});
+
+test('uses the inbox cursor with hidden legacy members only while the fresh chat still confirms membership', async () => {
+  for (const [members, fresh, expected] of [
+    [new Api.ChatParticipantsForbidden({ chatId: group.id }), group, [100]],
+    [new Api.ChatParticipantsForbidden({ chatId: group.id }), new Api.Chat({ id: group.id, left: true }), []],
+    [new Api.ChatParticipants({ chatId: group.id, participants: [] }), group, []],
+  ]) {
+    const f = fixture({ chats: [group], rows: [row(group, 99, 100)], messages: [msg(group, 99, 5), msg(group, 100, 6)],
+      intercept(request) {
+        if (request instanceof Api.messages.GetFullChat) return new Api.messages.ChatFull({ users: [self],
+          chats: [fresh], fullChat: new Api.ChatFull({ id: group.id, participants: members }) });
+      } });
+    await f.scan(f.options);
+    assert.deepEqual(f.saved.map(([, id]) => id), expected);
+    assert.deepEqual(f.reads.map(([, id]) => id), expected);
+  }
+});

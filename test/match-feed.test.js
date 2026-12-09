@@ -1,0 +1,106 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import test from 'node:test';
+import { createPool, migrate, saveMatches } from '../src/db/index.js';
+import { createMatchFeed } from '../src/db/match-feed.js';
+
+test('rejects malformed filters, oversized limits and out-of-range decimal identifiers before querying', async () => {
+  const feed = createMatchFeed({});
+  for (const options of [
+    { kind: 'channel' }, { search: '\ud800' }, { collection: 'x\0y' }, { minPriority: 0 },
+    { minPriority: '-1' }, { minPriority: '2147483648' }, { minPriority: '1.5' }, { beforeId: '0' },
+    { beforeId: '01' }, { beforeId: '9223372036854775808' }, { beforeId: 123 },
+    { limit: -1 }, { limit: 0.5 }, { limit: 101 }, { limit: '5' },
+  ]) await assert.rejects(feed.list(options), { code: 'INVALID_ARGUMENT' });
+});
+
+test('constructs Telegram links from the captured peer and verified discussion IDs', async () => {
+  const base = { id: '9', sentAt: '2026-06-01T01:02:03Z', kind: 'message', chatId: '-100123', messageId: '9' };
+  const discussion = { channelId: '-100456', postId: '7', discussionChatId: '-100123',
+    postUrl: 'https://elsewhere.invalid/7', commentUrl: 'javascript:alert(1)' };
+  const rows = [
+    { ...base, chatKind: 'channel_or_supergroup' }, { ...base, chatKind: 'supergroup' },
+    { ...base, chatKind: 'group' }, { ...base, chatKind: null },
+    { ...base, chatKind: 'channel', messageId: '9007199254740993' },
+    { ...base, kind: 'comment', discussion },
+    { ...base, kind: 'comment', discussion: { ...discussion, discussionChatId: '-100456' } },
+    { ...base, kind: 'comment', discussion: { ...discussion, channelId: '-400' } },
+  ];
+  const feed = createMatchFeed({ query: async () => ({ rows: [{ items: rows, collections: [] }] }) });
+  const page = await feed.list();
+  assert.deepEqual(page.items.map(({ postUrl, commentUrl }) => [postUrl, commentUrl]), [
+    ['https://t.me/c/123/9', ''], ['https://t.me/c/123/9', ''], ['', ''], ['', ''], ['', ''],
+    ['https://t.me/c/456/7', 'https://t.me/c/456/7?comment=9'], ['', ''], ['', ''],
+  ]);
+});
+
+test('pages captures once, searches sources and snapshots literally and returns historical collections on empty pages', {
+  skip: !process.env.TEST_DATABASE_URL && 'Set TEST_DATABASE_URL to run the PostgreSQL match feed test',
+}, async t => {
+  const schema = 'spektr_test_' + randomUUID().replaceAll('-', '');
+  const url = new URL(process.env.TEST_DATABASE_URL);
+  const admin = createPool(url.toString());
+  t.after(() => admin.end());
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  url.searchParams.set('options', `-c search_path=${schema}`);
+  const pool = createPool(url.toString());
+  try {
+    await migrate(pool);
+    const feed = createMatchFeed(pool);
+    const empty = { items: [], collections: [], nextBeforeId: '' };
+    assert.deepEqual(await feed.list(), empty);
+    await pool.query('ALTER TABLE captured_messages ALTER COLUMN id RESTART WITH 9007199254740993');
+    const sentAt = new Date('2026-01-02T03:04:05.000Z');
+    const message = { account: 'primary', chatId: '-8', senderId: '9007199254740995', sentAt, messageId: '1', text: 'Legacy' };
+    const phrase = { kind: 'phrase', value: 'legacy', priority: 0 };
+    await saveMatches(pool, message, [phrase]);
+    const group = { ...message, account: 'secondary', chatId: '-100123', messageId: '9', text: 'Arrival: 30%_today. Приём.',
+      details: { chat: { kind: 'supergroup', title: 'Depot', username: 'depotnews' },
+        sender: { firstName: 'Alex', lastName: 'River', username: 'alexriver' },
+        discussion: { discussionChatId: '-100123', channelId: '-100456', postId: '7' } } };
+    const first = { kind: 'phrase', value: 'arrival', priority: 1, matchedText: 'Arrival', collectionId: '8', collectionName: 'Archive', comment: 'First snapshot' };
+    const second = { kind: 'sender', value: message.senderId, matchedText: message.senderId, priority: 12, collectionId: '9', collectionName: 'Authors', comment: 'Source note' };
+    await saveMatches(pool, group, [first, second]);
+    await saveMatches(pool, { ...message, messageId: '10', text: 'Unrelated' }, [{ ...first, collectionId: '10' }]);
+
+    const collections = ['Archive', 'Authors'];
+    const page = await feed.list({ limit: 2 });
+    assert.deepEqual(page.collections, collections);
+    assert.deepEqual(page.items.map(item => item.id), ['9007199254740995', '9007199254740994']);
+    assert.equal(page.nextBeforeId, '9007199254740994');
+    const comment = { id: page.nextBeforeId, account: 'secondary', chatTitle: 'Depot', sender: 'Alex River',
+      text: group.text, sentAt: sentAt.toISOString(), kind: 'comment', postUrl: 'https://t.me/c/456/7',
+      commentUrl: 'https://t.me/c/456/7?comment=9', priority: 12, reasons: [
+        { kind: 'sender', value: second.value, matchedText: second.value, priority: 12, collection: 'Authors', comment: 'Source note' },
+        { kind: 'phrase', value: 'arrival', matchedText: 'Arrival', priority: 1, collection: 'Archive', comment: 'First snapshot' },
+      ] };
+    assert.deepEqual(page.items[1], comment);
+    // A new capture between requests must not move the boundary or duplicate items on the next page.
+    await saveMatches(pool, { ...message, messageId: '11' }, [phrase]);
+    const last = await feed.list({ beforeId: page.nextBeforeId, limit: 2, minPriority: '0', kind: 'message' });
+    assert.deepEqual(last, { collections, nextBeforeId: '', items: [{
+      id: '9007199254740993', account: 'primary', chatTitle: '-8', sender: message.senderId, text: 'Legacy',
+      sentAt: sentAt.toISOString(), kind: 'message', priority: 0, postUrl: '', commentUrl: '',
+      reasons: [{ kind: 'phrase', value: 'legacy', matchedText: '', priority: 0, collection: '', comment: '' }],
+    }] });
+    for (const search of ['%_', 'ПРИЁМ', 'aLeX rIvEr', '@AlexRiver', '@depotnews', 'depot', 'secondary', 'source note', 'authors', message.senderId]) {
+      assert.deepEqual((await feed.list({ kind: 'comment', search })).items, [comment]);
+    }
+    assert.deepEqual((await feed.list({ collection: 'Authors', minPriority: '12' })).items, [comment]);
+    for (const filter of [{ collection: 'Archive', minPriority: '12' }, { collection: 'Archive', search: 'source note' },
+      { search: '%nomatch' }, { kind: 'message', search: '%_' }, { beforeId: '1' }]) {
+      assert.deepEqual(await feed.list(filter), { ...empty, collections });
+    }
+    await pool.query(`INSERT INTO telegram_membership_snapshots (account, telegram_user_id, synced_at)
+      VALUES ('secondary', 49, now())`);
+    await pool.query(`INSERT INTO telegram_memberships (account, chat_id, title, username, kind)
+      VALUES ('secondary', -100456, 'Public channel', 'city_news', 'channel'),
+             ('secondary', -100123, 'Discussion', 'city_group', 'group')`);
+    const [publicComment] = (await feed.list({ kind: 'comment' })).items;
+    assert.equal(publicComment.postUrl, 'https://t.me/city_news/7');
+    assert.equal(publicComment.commentUrl, 'https://t.me/city_news/7?comment=9');
+  } finally {
+    await pool.end();
+    await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+  }
+});

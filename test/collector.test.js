@@ -25,7 +25,7 @@ test('collects only matches and keeps the previous rule snapshot if a refresh fa
   await collector.refreshRules();
   await collector.receive(message);
   await collector.receive({ ...message, text: 'резерв' });
-  assert.deepEqual(saved.splice(0).map(row => row.matches), [[fallback]]);
+  assert.deepEqual(saved.splice(0).map(row => row.matches), [[{ ...fallback, matchedText: 'резерв' }]]);
 
   stored = [phrase, sender];
   await collector.refreshRules();
@@ -34,20 +34,45 @@ test('collects only matches and keeps the previous rule snapshot if a refresh fa
   await collector.receive({ ...message, text: '' });
   await collector.receive({ ...message, text: 'резерв', senderId: null });
   assert.equal(saved[0].value, message);
-  assert.deepEqual(saved.splice(0).map(row => row.matches), [[phrase, sender], [phrase], [sender]]);
+  const phraseMatch = { ...phrase, matchedText: 'СРОЧНО' };
+  const senderMatch = { ...sender, matchedText: sender.value };
+  assert.deepEqual(saved.splice(0).map(row => row.matches), [[phraseMatch, senderMatch], [phraseMatch], [senderMatch]]);
 
   stored = [phrase, { ...phrase, value: ' срочно ', priority: 7 }, sender];
   await collector.refreshRules();
   await collector.receive(message);
-  assert.deepEqual(saved.splice(0).map(row => row.matches), [[{ ...phrase, priority: 7 }, sender]]);
+  assert.deepEqual(saved.splice(0).map(row => row.matches), [[{ ...phraseMatch, priority: 7 }, senderMatch]]);
 
   stored = [{ ...phrase, priority: -1 }];
   await assert.rejects(collector.refreshRules(), /priority/);
   await collector.receive(message);
-  assert.deepEqual(saved.splice(0).map(row => row.matches), [[{ ...phrase, priority: 7 }, sender]]);
+  assert.deepEqual(saved.splice(0).map(row => row.matches), [[{ ...phraseMatch, priority: 7 }, senderMatch]]);
 
   stored = [];
   await collector.refreshRules();
+  assert.equal(collector.hasRules(), false);
   await collector.receive({ ...message, text: 'резерв' });
   assert.deepEqual(saved, []);
+});
+
+test('passes the metadata and original evidence of each matching catalog entry to storage', async () => {
+  const first = {
+    kind: 'phrase', value: 'связь', priority: 1, ruleId: '5',
+    collectionId: '13', collectionName: 'Техника', comment: 'средства связи',
+  };
+  const second = { ...first, priority: 4, ruleId: '8', collectionId: '14', collectionName: 'Профессии', comment: '' };
+  const sender = { kind: 'sender', value: '123', priority: 6, ruleId: '123', comment: 'автор' };
+  const saved = [];
+  const collector = createMessageCollector({
+    loadRules: async () => [first, second, sender],
+    fallbackMatchRules: compileRules([]),
+    saveMessage: async (_message, matches) => saved.push(matches),
+  });
+  await collector.refreshRules();
+  await collector.receive({ caption: 'Ответил Связист', senderId: '123' });
+  assert.deepEqual(saved, [[
+    { ...first, matchedText: 'Связист' },
+    { ...second, matchedText: 'Связист' },
+    { ...sender, matchedText: '123' },
+  ]]);
 });

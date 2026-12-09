@@ -9,6 +9,11 @@ import { createCleanupStore } from './db/cleanup.js';
 import { listSessionInfo, setSessionParticipation } from './db/participation.js';
 import { removeSessionData } from './db/remove-session.js';
 import { loadStoredRules } from './db/rules.js';
+import { createUnreadWaitStore } from './db/unread-waits.js';
+import { createDiscussionStore } from './db/discussion-store.js';
+import { createRuleCatalog } from './db/rule-catalog.js';
+import { createMatchFeed } from './db/match-feed.js';
+import { createMatchViews } from './db/match-views.js';
 import { createTargetService } from './db/targets.js';
 import { grpcConfig } from './grpc/config.js';
 import { createClientAccess } from './grpc/client-access.js';
@@ -47,7 +52,8 @@ async function main() {
     fallbackMatchRules: matchRules,
     saveMessage: (message, matches) => saveMatches(pool, message, matches),
   });
-  const monitor = createTelegramMonitor({ apiId, apiHash, onMessage: collector.receive });
+  const monitor = createTelegramMonitor({ apiId, apiHash, onMessage: collector.receive,
+    shouldRead: collector.hasRules, unreadWaits: createUnreadWaitStore(pool), discussionStore: createDiscussionStore(pool) });
   const memberships = createMembershipService({
     monitor, store: createMembershipStore(pool), detailsStore: createMembershipDetailsStore(pool),
     onSynchronized: () => worker.wake(),
@@ -86,6 +92,9 @@ async function main() {
   });
   const handlers = {
     ...sessions,
+    ruleCatalog: createRuleCatalog(pool),
+    matchFeed: createMatchFeed(pool),
+    matchViews: createMatchViews(pool),
     cleanup,
     listSessionMemberships: memberships.list,
     getSessionMembership: memberships.get,

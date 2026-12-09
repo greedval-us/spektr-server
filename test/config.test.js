@@ -20,7 +20,7 @@ test('a fresh checkout uses example rules until a local rules file is created', 
 
   const rules = [{ kind: 'phrase', value: 'example', priority: 1 }];
   await writeFile('config/rules.json', JSON.stringify(rules));
-  assert.deepEqual((await loadConfig({})).matchRules(message), rules);
+  assert.deepEqual((await loadConfig({})).matchRules(message), [{ ...rules[0], matchedText: 'example' }]);
   await writeFile('config/rules.json', 'invalid');
   await assert.rejects(loadConfig({}), /rules\.json/);
   await assert.rejects(loadConfig({ RULES_FILE: 'missing.json' }), { code: 'ENOENT' });

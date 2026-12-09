@@ -2,7 +2,18 @@ syntax = "proto3";
 
 package spektr.v1;
 
+import "rules.proto";
+import "matches.proto";
+
 service TelegramSessions {
+  rpc ListMatches(MatchFeedRequest) returns (MatchFeedPage);
+  rpc GetMatchUnreadCount(EmptyRequest) returns (MatchUnreadCount);
+  rpc MarkMatchesViewed(MatchViewRequest) returns (MatchUnreadCount);
+  rpc ListRules(RulePageRequest) returns (RulePage);
+  rpc SaveRule(SaveRuleRequest) returns (EmptyRequest);
+  rpc DeleteRule(RuleKey) returns (EmptyRequest);
+  rpc SaveCollection(RuleCollection) returns (EmptyRequest);
+  rpc DeleteCollection(CollectionKey) returns (EmptyRequest);
   // Send start once, then one answer for each challenge. The last event is connected.
   rpc CreateSession(stream CreateSessionRequest) returns (stream CreateSessionEvent);
   // Attach a previously saved session to the running listener.

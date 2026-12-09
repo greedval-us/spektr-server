@@ -13,8 +13,8 @@ metadata.set('authorization', 'Bearer test-token');
 const start = { start: { accountName: 'work', phoneNumber: '+15555550123' } };
 const connected = { accountName: 'work', userId: '9007199254740993' };
 
-async function serve(t, handlers) {
-  const server = await startGrpcServer({ host: '127.0.0.1', port: 0, token: 'test-token', handlers });
+async function serve(t, handlers, clientAccess) {
+  const server = await startGrpcServer({ host: '127.0.0.1', port: 0, token: 'test-token', handlers, clientAccess });
   const client = new TelegramSessions('127.0.0.1:' + server.port, grpc.credentials.createInsecure());
   t.after(async () => {
     client.close();
@@ -35,6 +35,89 @@ function connect(client, headers = metadata) {
     });
   });
 }
+
+test('match feed authorizes before reading and transports every reason and both discussion links', async t => {
+  const query = { search: 'мост', collection: 'Город', kind: 'comment', minPriority: '0',
+    beforeId: '9007199254740995', limit: 25 };
+  const postUrl = 'https://t.me/c/125/67';
+  const reply = { nextBeforeId: '9007199254740993', collections: ['Город', 'Авторы'], items: [{
+    id: '9007199254740993', text: 'Когда откроют мост?', sentAt: '2026-12-08T10:00:00.000Z', kind: 'comment',
+    account: 'reader', chatTitle: 'Обсуждение', sender: 'Ольга', postUrl, commentUrl: postUrl + '?comment=321', priority: 8,
+    reasons: [{ kind: 'phrase', value: 'мост', matchedText: 'мост', collection: 'Город', priority: 1 },
+      { kind: 'sender', value: '9007199254740994', collection: 'Авторы', priority: 8, comment: 'Редактор' }],
+  }] };
+  const list = t.mock.fn(async args => { assert.deepEqual(args, query); return reply; });
+  const client = await serve(t, { matchFeed: { list } });
+  const request = headers => new Promise((resolve, reject) => {
+    client.listMatches(query, headers, options(), (error, value) => error ? reject(error) : resolve(value));
+  });
+  await assert.rejects(request(new grpc.Metadata()), { code: grpc.status.UNAUTHENTICATED });
+  assert.equal(list.mock.callCount(), 0);
+  assert.deepEqual(await request(metadata), reply);
+  assert.equal(list.mock.callCount(), 1);
+});
+
+test('unread count, visible IDs and feed use the same authenticated viewer for each client', async t => {
+  const first = 'device-a', second = 'device-b';
+  const calls = [];
+  const item = '9007199254740993';
+  const counted = { count: '9007199254741001' };
+  const read = (viewer, ids = null) => { calls.push({ viewer, ids }); return counted; };
+  const client = await serve(t, {
+    matchViews: { count: read, mark: (viewer, { ids }) => read(viewer, ids) },
+    matchFeed: { list: (_request, viewer) => { read(viewer); return { items: [{ id: item, viewed: true }] }; } },
+  }, { accepts: async value => [first, second].includes(value) });
+  const invoke = (method, credential, value = {}) => {
+    const headers = new grpc.Metadata();
+    if (credential) headers.set('authorization', 'Bearer ' + credential);
+    return new Promise((resolve, reject) => client[method](value, headers, options(),
+      (error, response) => error ? reject(error) : resolve(response)));
+  };
+  for (const method of ['markMatchesViewed', 'getMatchUnreadCount']) {
+    await assert.rejects(invoke(method), { code: grpc.status.UNAUTHENTICATED });
+    await assert.rejects(invoke(method, 'unknown'), { code: grpc.status.UNAUTHENTICATED });
+  }
+  assert.equal(calls.length, 0);
+  assert.deepEqual(await invoke('getMatchUnreadCount', first), counted);
+  await invoke('markMatchesViewed', first, { ids: [item] });
+  assert.deepEqual(await invoke('listMatches', first), { items: [{ id: item, viewed: true }] });
+  await invoke('getMatchUnreadCount', second);
+  await invoke('markMatchesViewed', 'test-token');
+  assert.match(calls[0].viewer, /^[a-f0-9]{64}$/);
+  assert.equal(calls[1].viewer, calls[0].viewer);
+  assert.equal(calls[2].viewer, calls[0].viewer);
+  assert.notEqual(calls[3].viewer, calls[0].viewer);
+  assert.deepEqual(calls[1].ids, [item]);
+  assert.deepEqual(calls[4], { viewer: 'server-admin', ids: [] });
+});
+
+test('catalog RPCs require access and preserve rule IDs and collection membership', async t => {
+  const senderId = '9007199254740997';
+  const edit = { kind: 'sender', value: senderId, priority: 12, collectionId: '8', comment: 'Контакт' };
+  const ruleCatalog = {};
+  const page = { rules: [{ ...edit, id: senderId, enabled: true }], total: 1, collections: [{ id: '8', name: 'Город' }] };
+  const calls = [
+    ['listRules', { offset: 0, limit: 10, collectionId: '8' }, page],
+    ['saveRule', edit, {}],
+    ['deleteRule', { kind: 'sender', id: senderId }, {}],
+    ['saveCollection', { id: '8', name: 'Город' }, {}],
+    ['deleteCollection', { id: '8' }, {}],
+  ];
+  for (const [name, expected, reply] of calls) {
+    ruleCatalog[name] = t.mock.fn(async input => {
+      assert.deepEqual(input, expected);
+      return reply;
+    });
+  }
+  const client = await serve(t, { ruleCatalog });
+  for (const [name, request, reply] of calls) {
+    const invoke = headers => new Promise((resolve, reject) => client[name](request, headers, options(),
+      (error, result) => error ? reject(error) : resolve(result)));
+    await assert.rejects(invoke(new grpc.Metadata()), { code: grpc.status.UNAUTHENTICATED });
+    assert.deepEqual(await invoke(metadata), reply);
+    assert.equal(ruleCatalog[name].mock.callCount(), 1);
+  }
+});
 
 test('deletion authenticates the client and returns the transfer summary', async t => {
   const counts = { accountName: 'work', queuedCount: 3, coveredCount: 2, needsInviteCount: 1 };

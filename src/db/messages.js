@@ -1,7 +1,20 @@
 import { transaction } from './pool.js';
 
 export async function saveMatches(pool, message, matches) {
-  if (!matches.length) return;
+  const discussion = message.details?.discussion;
+  const hasDiscussion = discussion != null && typeof discussion === 'object' && !Array.isArray(discussion);
+  if (!matches.length) {
+    if (hasDiscussion) {
+      await pool.query(`
+        UPDATE captured_messages
+        SET message_details = coalesce(message_details, '{}'::jsonb) || jsonb_build_object('discussion', $4::jsonb)
+        WHERE account = $1 AND chat_id = $2 AND message_id = $3
+          AND message_details->'discussion' IS DISTINCT FROM $4::jsonb`, [
+        message.account, message.chatId, message.messageId, JSON.stringify(discussion),
+      ]);
+    }
+    return;
+  }
   const details = message.details == null ? null : JSON.stringify(message.details);
   await transaction(pool, async client => {
     // The upsert locks this observation until COMMIT. Concurrent redeliveries
@@ -9,22 +22,39 @@ export async function saveMatches(pool, message, matches) {
     const observation = await client.query(`
       INSERT INTO captured_messages (account, chat_id, message_id, sender_id, body, sent_at, message_details)
       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
-      ON CONFLICT (account, chat_id, message_id) DO UPDATE SET account = EXCLUDED.account
+      ON CONFLICT (account, chat_id, message_id) DO UPDATE SET message_details = CASE
+        WHEN jsonb_typeof(EXCLUDED.message_details->'discussion') = 'object'
+          THEN coalesce(captured_messages.message_details, '{}'::jsonb)
+               || jsonb_build_object('discussion', EXCLUDED.message_details->'discussion')
+        ELSE captured_messages.message_details
+      END
       RETURNING id`, [
       message.account, message.chatId, message.messageId,
       message.senderId, message.text, message.sentAt, details,
     ]);
     const id = observation.rows[0].id;
     await client.query(`
-      WITH added AS (
-        INSERT INTO message_matches (captured_message_id, kind, value, priority)
-        SELECT $1, rule.kind, rule.value, max(rule.priority)
-        FROM jsonb_to_recordset($2::jsonb) AS rule(kind text, value text, priority integer)
+      WITH incoming AS (
+        SELECT rule.*, CASE WHEN "ruleId" IS NULL THEN value END AS legacy_value
+        FROM jsonb_to_recordset($2::jsonb) AS rule(
+          kind text, value text, priority integer, "ruleId" bigint,
+          "collectionId" bigint, "collectionName" text, comment text, "matchedText" text
+        )
+      ), added AS (
+        INSERT INTO message_matches (
+          captured_message_id, kind, value, priority, rule_id, collection_id, collection_name, comment, matched_text
+        )
+        SELECT DISTINCT ON (kind, "ruleId", legacy_value)
+          $1, kind, value, priority, "ruleId", "collectionId", "collectionName", comment, "matchedText"
+        FROM incoming AS rule
         WHERE NOT EXISTS (
           SELECT 1 FROM message_matches m
-          WHERE m.captured_message_id = $1 AND m.kind = rule.kind AND m.value = rule.value
+          WHERE m.captured_message_id = $1 AND m.kind = rule.kind AND (
+            m.rule_id = rule."ruleId" OR
+            ((m.rule_id IS NULL OR rule."ruleId" IS NULL) AND m.value = rule.value)
+          )
         )
-        GROUP BY rule.kind, rule.value
+        ORDER BY kind, "ruleId", legacy_value, priority DESC
         RETURNING priority
       )
       UPDATE captured_messages

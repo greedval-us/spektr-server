@@ -1,13 +1,16 @@
 import { createHash } from 'node:crypto';
 import { Api, Logger, TelegramClient, utils } from 'teleproto';
-import { NewMessage } from 'teleproto/events';
+import { NewMessage, Raw } from 'teleproto/events';
 import { StringSession } from 'teleproto/sessions';
 import { telegramConfig } from '../config/telegram.js';
 import { captureMessageDetails } from './message-dto.js';
 import { createDialogCleanup } from './cleanup.js';
 import { leaveGroup } from './leave-group.js';
 import { readMembershipDetails } from './membership-details.js';
-import { createTargetMembership, readDialogMemberships } from './targets.js';
+import { createTargetMembership, dialogMembership, readDialogMemberships } from './targets.js';
+import { createUnreadHistory } from './unread-history.js';
+import { createDiscussionUpdates } from './discussion-updates.js';
+import { startUnreadReader } from './unread-reader.js';
 
 export function normalizeMessage(account, message) {
   if (!(message instanceof Api.Message)) return null;
@@ -60,20 +63,41 @@ async function parseSession(session) {
   }
 }
 
-export function createTelegramMonitor({ apiId, apiHash, onMessage }) {
+export function createTelegramMonitor({ apiId, apiHash, onMessage, unreadWaits, discussionStore, shouldRead = () => true }) {
   const entries = new Map();
   const pending = new Set();
   let stopping = false;
   let stopped;
 
+  function processMessage(entry, message, discussion) {
+    const chat = message.chat;
+    if (!discussion && chat && !dialogMembership(chat)) return;
+    if (!discussion && chat instanceof Api.Channel && !chat.min && chat.date > message.date) return;
+    const normalized = normalizeMessage(entry.name, message);
+    if (!normalized) return;
+    if (discussion) {
+      if (normalized.chatId !== discussion.discussionChatId) return;
+      entry.discussions?.rememberThread(discussion);
+      const postUrl = `https://t.me/c/${discussion.channelId.slice('-100'.length)}/${discussion.postId}`;
+      normalized.details.discussion = { ...discussion, postUrl, commentUrl: `${postUrl}?comment=${message.id}` };
+    }
+    normalized.details.sessionUserId = entry.userId;
+    return onMessage(normalized);
+  }
+
   async function receive(entry, { message }) {
     if (stopping || entry.closing) return;
     let work;
     try {
-      const normalized = normalizeMessage(entry.name, message);
-      if (!normalized) return;
+      if (!(message instanceof Api.Message) ||
+          !(message.peerId instanceof Api.PeerChat || message.peerId instanceof Api.PeerChannel)) return;
       work = entry.verified.promise.then(accepted => {
-        if (accepted) return onMessage(normalized);
+        if (accepted) {
+          entry.reader?.wake();
+          const origin = shouldRead() && message.chat && dialogMembership(message.chat)
+            ? entry.discussions?.liveOrigin(message) : undefined;
+          return processMessage(entry, message, origin);
+        }
       });
       pending.add(work);
       await work;
@@ -88,7 +112,7 @@ export function createTelegramMonitor({ apiId, apiHash, onMessage }) {
     if (entry.closing) return entry.closing;
     entry.verified.resolve(false);
     entry.cancel.resolve();
-    entry.closing = Promise.resolve().then(() => entry.client.destroy()).finally(() => {
+    entry.closing = Promise.all([entry.reader?.stop(), Promise.resolve().then(() => entry.client.destroy())]).finally(() => {
       entries.delete(entry.name);
     });
     return entry.closing;
@@ -119,6 +143,12 @@ export function createTelegramMonitor({ apiId, apiHash, onMessage }) {
     };
     try {
       client.addEventHandler(event => receive(entry, event), new NewMessage({}));
+      if (discussionStore) {
+        entry.discussions = createDiscussionUpdates();
+        client.addEventHandler(update => {
+          if (shouldRead() && entry.discussions.postUpdated(update.message)) entry.reader?.wake();
+        }, new Raw({ types: [Api.UpdateEditChannelMessage] }));
+      }
       const self = await Promise.race([identify(entry), entry.cancel.promise]);
       if (stopping) throw stoppingError();
       if (!(self instanceof Api.User) || self.bot || !(self.id > 0n) || client.updates.authorizationError) throw invalidSession();
@@ -127,6 +157,14 @@ export function createTelegramMonitor({ apiId, apiHash, onMessage }) {
         throw new MonitorError('ALREADY_EXISTS', 'Duplicate Telegram user already connected under another account.');
       }
       entry.userId = userId;
+      if (unreadWaits) {
+        entry.reader = startUnreadReader({
+          userId, waits: unreadWaits, scan: createUnreadHistory(client, { userId, discussionStore,
+            getHintedPosts: entry.discussions?.hintedPosts }),
+          isActive: () => active(entry) && shouldRead(),
+          processMessage: (message, discussion) => processMessage(entry, message, discussion),
+        });
+      }
       entry.verified.resolve(true);
       console.info(`Telegram account ${label} connected.`);
       return Object.freeze({ accountName: name, userId });
@@ -155,6 +193,7 @@ export function createTelegramMonitor({ apiId, apiHash, onMessage }) {
     const client = new TelegramClient(saved, apiId, apiHash, {
       baseLogger: new Logger('none'),
       connectionRetries: telegramConfig.connectionRetries,
+      floodSleepThreshold: 0,
     });
     const entry = { name, keyId, client, verified: Promise.withResolvers(), cancel: Promise.withResolvers() };
     entries.set(name, entry);
@@ -208,7 +247,14 @@ export function createTelegramMonitor({ apiId, apiHash, onMessage }) {
       requireActive();
       return entry.client.invoke(request, undefined, { maxRetryCount: 0, floodSleepThreshold: 0, timeout: 10_000 });
     }
-    return { userId: entry.userId, ...createTargetMembership(invoke), cleanup: createDialogCleanup(entry.client, requireActive),
+    const membership = createTargetMembership(invoke);
+    return { userId: entry.userId, inspect: membership.inspect,
+      async join(target) {
+        const result = await membership.join(target);
+        if (result.status === 'joined') entry.reader?.wake();
+        return result;
+      },
+      cleanup: createDialogCleanup(entry.client, requireActive),
       leaveGroup: (chatId, beforeLeave) => leaveGroup(entry.client, requireActive, invoke, chatId, beforeLeave),
       getMembershipDetails: chatId => readMembershipDetails(entry.client, invoke, chatId),
       listMemberships: () => readDialogMemberships(entry.client, requireActive) };

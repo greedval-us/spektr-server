@@ -21,8 +21,8 @@ export async function startGrpcServer({ host, port, token, handlers, credentials
 
   function secured(invoke, formatError) {
     return unary(async call => {
-      await authorize(call);
-      return invoke(call.request);
+      const viewer = await authorize(call);
+      return invoke(call.request, viewer);
     }, formatError);
   }
 
@@ -32,6 +32,14 @@ export async function startGrpcServer({ host, port, token, handlers, credentials
     });
   }
   server.addService(TelegramSessions.service, {
+    listMatches: secured((request, viewer) => handlers.matchFeed.list(request, viewer)),
+    getMatchUnreadCount: secured((_request, viewer) => handlers.matchViews.count(viewer)),
+    markMatchesViewed: secured(({ ids = [] }, viewer) => handlers.matchViews.mark(viewer, { ids })),
+    listRules: secured(request => handlers.ruleCatalog.listRules(request)),
+    saveRule: secured(request => handlers.ruleCatalog.saveRule(request)),
+    deleteRule: secured(request => handlers.ruleCatalog.deleteRule(request)),
+    saveCollection: secured(request => handlers.ruleCatalog.saveCollection(request)),
+    deleteCollection: secured(request => handlers.ruleCatalog.deleteCollection(request)),
     createSession: logins.handle,
     connectSession: secured(({ accountName }) => {
       if (!validField(accountName, telegramConfig.maxAccountNameLength)) throw Object.assign(new Error(), { code: 'INVALID_ARGUMENT' });

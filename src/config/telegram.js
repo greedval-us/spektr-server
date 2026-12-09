@@ -14,3 +14,17 @@ export const joinRetry = Object.freeze({
   maxDelaySeconds: 3600,
   defaultFloodWaitSeconds: 60,
 });
+
+export const unreadSchedule = Object.freeze({
+  sweepMs: 60_000,
+  minimumSweepGapMs: 15_000,
+  requestGapMs: 1_000,
+  retryMs: 30_000,
+});
+
+export const discussionSchedule = Object.freeze({
+  postsPerPage: 8,
+  commentsPerPage: 100,
+  maxPendingPostUpdates: 256,
+  maxRecentThreads: 512,
+});

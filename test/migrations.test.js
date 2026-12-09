@@ -88,9 +88,10 @@ test('PostgreSQL creates the monitoring schema in an empty database', {
     const phrases = await pool.query(`
       INSERT INTO monitored_phrases (phrase, phrase_key, priority)
       VALUES ('Перекрыто движение', 'перекрыто движение', 20)
-      RETURNING priority, enabled
+      RETURNING id, priority, enabled
     `);
-    assert.deepEqual(phrases.rows, [{ priority: 20, enabled: true }]);
+    const [{ id: firstPhraseId }] = phrases.rows;
+    assert.deepEqual(phrases.rows, [{ id: firstPhraseId, priority: 20, enabled: true }]);
     await assert.rejects(pool.query(`
       INSERT INTO monitored_phrases (phrase, phrase_key)
       VALUES ('перекрыто движение', 'перекрыто движение')
@@ -110,26 +111,28 @@ test('PostgreSQL creates the monitoring schema in an empty database', {
     await assert.rejects(pool.query('INSERT INTO monitored_telegram_users (user_id) VALUES (0)'), { code: '23514' });
 
     await t.test('loads enabled rules for exact sender and Unicode matching', async () => {
-      await pool.query(`
+      const { rows: [cafe] } = await pool.query(`
         INSERT INTO monitored_phrases (phrase, phrase_key, priority, enabled)
         VALUES ('Café', 'café', 11, true), ('закрыто', 'закрыто', 30, false)
+        RETURNING id
       `);
       await pool.query(`
         INSERT INTO monitored_telegram_users (user_id, priority, enabled)
         VALUES (99, 30, false), (100, 21, true)
       `);
       const rules = await loadStoredRules(pool);
+      const metadata = { comment: '', collectionId: null, collectionName: null };
       assert.deepEqual(rules, [
-        { kind: 'phrase', value: 'Перекрыто движение', priority: 20 },
-        { kind: 'phrase', value: 'Café', priority: 11 },
-        { kind: 'sender', value: '100', priority: 21 },
-        { kind: 'sender', value: '9007199254740993', priority: 0 },
+        { ...metadata, ruleId: firstPhraseId, kind: 'phrase', value: 'Перекрыто движение', priority: 20 },
+        { ...metadata, ruleId: cafe.id, kind: 'phrase', value: 'Café', priority: 11 },
+        { ...metadata, ruleId: '100', kind: 'sender', value: '100', priority: 21 },
+        { ...metadata, ruleId: '9007199254740993', kind: 'sender', value: '9007199254740993', priority: 0 },
       ]);
-      const match = compileRules(rules);
+      const match = compileRules(rules, { combineDuplicates: true });
       assert.deepEqual(match({ text: 'ПЕРЕКРЫТО ДВИЖЕНИЕ у CAFE\u0301', senderId: '9007199254740993' }), [
-        { kind: 'phrase', value: 'Перекрыто движение', priority: 20 },
-        { kind: 'phrase', value: 'Café', priority: 11 },
-        { kind: 'sender', value: '9007199254740993', priority: 0 },
+        { ...rules[0], matchedText: 'ПЕРЕКРЫТО ДВИЖЕНИЕ' },
+        { ...rules[1], matchedText: 'CAFE\u0301' },
+        { ...rules[3], matchedText: '9007199254740993' },
       ]);
       assert.deepEqual(match({ text: 'закрыто', senderId: '99' }), []);
       assert.deepEqual(match({ senderId: '9007199254740992' }), []);

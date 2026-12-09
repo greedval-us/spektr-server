@@ -177,6 +177,12 @@ export function captureMessageDetails(message, chatId, senderId) {
     viaBotId: decimal(message.viaBotId),
     views: message.views ?? null,
     forwards: message.forwards ?? null,
+    reactions: message.reactions?.results?.map(({ reaction, count }) => ({
+      type: tlType(reaction.className, 'Reaction'),
+      emoji: reaction.emoticon ?? null,
+      documentId: decimal(reaction.documentId),
+      count,
+    })) ?? null,
     replyCount: message.replies?.replies ?? null,
     ttlSeconds: message.ttlPeriod ?? null,
     outgoing: Boolean(message.out),

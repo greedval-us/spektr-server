@@ -4,6 +4,7 @@ export function createMessageCollector({ loadRules, fallbackMatchRules, saveMess
   let matchRules = fallbackMatchRules;
 
   return {
+    hasRules: () => matchRules?.ruleCount > 0,
     async refreshRules() {
       const stored = await loadRules();
       matchRules = stored === null ? fallbackMatchRules : compileRules(stored, { combineDuplicates: true });
@@ -11,7 +12,7 @@ export function createMessageCollector({ loadRules, fallbackMatchRules, saveMess
 
     async receive(message) {
       const matches = matchRules(message);
-      if (matches.length) await saveMessage(message, matches);
+      if (matches.length || message.details?.discussion) await saveMessage(message, matches);
     },
   };
 }

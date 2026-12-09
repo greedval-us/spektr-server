@@ -87,6 +87,19 @@ test('PostgreSQL stores matched observations atomically across concurrent delive
     });
     assert.equal((await pool.query('SELECT id FROM captured_messages')).rowCount, 3);
     assert.equal((await pool.query('SELECT captured_message_id FROM message_matches')).rowCount, 4);
+
+    const sameText = { ...phrase, value: 'Срочно', matchedText: 'Срочно' };
+    const first = { ...sameText, ruleId: '1', collectionId: '7', collectionName: 'Заявки', comment: 'Первая причина' };
+    const second = { ...sameText, ruleId: '2', collectionId: '8', collectionName: 'Новости', comment: 'Вторая причина', priority: 12 };
+    const repeated = { ...message, messageId: '126' };
+    await Promise.all([saveMatches(pool, repeated, [first, second, second]), saveMatches(pool, repeated, [second])]);
+    const distinct = await pool.query(`
+      SELECT m.kind, m.value, m.priority, m.rule_id AS "ruleId", m.comment, m.collection_id AS "collectionId",
+             m.collection_name AS "collectionName", m.matched_text AS "matchedText"
+      FROM message_matches m JOIN captured_messages c ON m.captured_message_id = c.id
+      WHERE c.message_id = 126 ORDER BY m.rule_id
+    `);
+    assert.deepEqual(distinct.rows, [first, second]);
   } finally {
     await pool.end();
     await admin.query(`DROP SCHEMA ${schema} CASCADE`);

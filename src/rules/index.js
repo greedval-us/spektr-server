@@ -1,14 +1,60 @@
 const fields = new Set(['kind', 'value', 'priority']);
+const storedFields = new Set([...fields, 'ruleId', 'collectionId', 'collectionName', 'comment']);
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
-function phraseKey(value) {
+export function phraseKey(value) {
   return value.normalize('NFC').toLowerCase().normalize('NFC');
 }
 
+function russianStem(key) {
+  if (!/^[а-яё]+$/u.test(key)) return null;
+  const stem = key.replace(/[аяоеьй]$/u, '');
+  return stem.length >= 4 ? stem : null;
+}
+
+// Lowercasing or NFC can change the length of the text (e.g. İ or е + ◌̈).
+// Map changed graphemes back to the original evidence, including combining marks.
+function originalOffsets(source) {
+  const starts = [];
+  const ends = [];
+  for (const { segment, index } of graphemes.segment(source)) {
+    const key = phraseKey(segment);
+    const positional = key.length === segment.length && key === segment.toLowerCase();
+    for (let offset = 0; offset < key.length; offset++) {
+      starts.push(positional ? index + offset : index);
+      ends.push(positional ? index + offset + 1 : index + segment.length);
+    }
+  }
+  return { starts, ends };
+}
+
+function phraseSearch(source) {
+  const body = phraseKey(source);
+  const positional = body.length === source.length && body === source.toLowerCase();
+  let offsets;
+  let words;
+  return (key, stem) => {
+    let start = body.indexOf(key);
+    let length = key.length;
+    if (stem) {
+      words ??= [...body.matchAll(/(?<![\p{L}\p{N}\p{M}_])[а-яё]{4,}(?![\p{L}\p{N}\p{M}_])/gu)];
+      const word = words.find(match => match[0].startsWith(stem));
+      if (word && (start < 0 || word.index <= start)) {
+        start = word.index;
+        length = word[0].length;
+      }
+    }
+    if (start < 0) return null;
+    if (positional) return source.slice(start, start + length);
+    offsets ??= originalOffsets(source);
+    return source.slice(offsets.starts[start], offsets.ends[start + length - 1]);
+  };
+}
+
 /**
- * Compile rules in configuration order. Phrases are literal substrings in the
- * text or media caption, including inside words. Both sides use Unicode NFC
- * and JavaScript's locale-independent lowercase mapping. Internal spaces and
- * punctuation are significant. Sender IDs are compared as exact strings.
+ * Match literal substrings or the start of a Russian word sharing a stem of
+ * at least four letters with a single-word rule. Preserve the original text
+ * of the earliest match. Sender IDs are always exact strings.
  */
 export function compileRules(rawRules, { combineDuplicates = false } = {}) {
   if (!Array.isArray(rawRules)) {
@@ -16,11 +62,12 @@ export function compileRules(rawRules, { combineDuplicates = false } = {}) {
   }
 
   const seen = { phrase: new Map(), sender: new Map() };
+  const allowedFields = combineDuplicates ? storedFields : fields;
   const compiled = [];
   for (const [index, input] of rawRules.entries()) {
     const label = `rules[${index}]`;
     if (!input || typeof input !== 'object' || Array.isArray(input) ||
-        Object.keys(input).some(field => !fields.has(field))) {
+        Object.keys(input).some(field => !allowedFields.has(field))) {
       throw new TypeError(`${label} must be an object with kind, value and priority`);
     }
     const { kind, value, priority } = input;
@@ -41,24 +88,30 @@ export function compileRules(rawRules, { combineDuplicates = false } = {}) {
       throw new TypeError(`${label}.value must be a positive decimal ID without leading zeros`);
     }
     const key = kind === 'phrase' ? phraseKey(canonicalValue) : canonicalValue;
-    const previous = seen[kind].get(key);
+    // Catalog rows carry a stable identity; two collections can explain the
+    // same occurrence independently. Legacy rows without identity still merge.
+    const anonymous = input.ruleId == null && input.collectionId == null;
+    const previous = anonymous && seen[kind].get(key);
     if (previous) {
       if (!combineDuplicates) throw new TypeError(`${label} is a duplicate ${kind} rule`);
       previous.priority = Math.max(previous.priority, priority);
       continue;
     }
-    const rule = { kind, value: canonicalValue, priority };
-    seen[kind].set(key, rule);
-    compiled.push({ key, rule });
+    const rule = { ...input, value: canonicalValue };
+    if (anonymous) seen[kind].set(key, rule);
+    compiled.push({ key, rule, stem: kind === 'phrase' ? russianStem(key) : null });
   }
 
-  return function matchRules(message) {
-    const body = phraseKey(message.text || message.caption || '');
+  function matchRules(message) {
+    const findPhrase = phraseSearch(message.text || message.caption || '');
     const matches = [];
-    for (const { key, rule } of compiled) {
-      const matchesRule = rule.kind === 'phrase' ? body.includes(key) : message.senderId === key;
-      if (matchesRule) matches.push({ ...rule });
+    for (const { key, rule, stem } of compiled) {
+      const matchedText = rule.kind === 'phrase' ? findPhrase(key, stem) : message.senderId;
+      if (rule.kind === 'sender' ? matchedText === key : matchedText !== null) {
+        matches.push({ ...rule, matchedText });
+      }
     }
     return matches;
-  };
+  }
+  return Object.assign(matchRules, { ruleCount: compiled.length });
 }

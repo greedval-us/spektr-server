@@ -1,0 +1,223 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { Api, Logger, TelegramClient, utils } from 'teleproto';
+import { StringSession } from 'teleproto/sessions';
+import { scanDiscussionFeed } from '../src/telegram/discussion-feed.js';
+
+const channel = new Api.Channel({ id: 1999999001n, accessHash: 10n, broadcast: true, hasLink: true, date: 20 });
+const group = new Api.Channel({ id: 1999999002n, accessHash: 11n, megagroup: true, left: true });
+const user = new Api.User({ id: 7001n, firstName: 'Author' });
+const key = { channelId: utils.getPeerId(channel), groupId: utils.getPeerId(group), userId: '7002' };
+
+function msg(id, date, fields) {
+  return new Api.Message({ id, date, message: String(id), peerId: utils.getPeer(group), fromId: utils.getPeer(user), ...fields });
+}
+
+function root(id, postId) {
+  const fromId = utils.getPeer(channel);
+  return msg(id, 30, { fromId, fwdFrom: new Api.MessageFwdHeader({ date: 29, fromId, channelPost: postId,
+    savedFromPeer: fromId, savedFromMsgId: postId }) });
+}
+
+function reply(id, date, replyToMsgId, replyToTopId) {
+  return msg(id, date, { replyTo: new Api.MessageReplyHeader({ replyToMsgId, replyToTopId }) });
+}
+
+function fixture(history, intercept) {
+  const client = new TelegramClient(new StringSession(''), 123, 'x'.repeat(32), { floodSleepThreshold: 0, baseLogger: new Logger('none') });
+  const calls = [];
+  const saved = [];
+  const state = { cursor: 0, startedAt: 100 };
+  const chats = [channel, group];
+  let paced = false;
+  client.invoke = async rpc => {
+    assert.ok(paced, 'each RPC must pass the session rate gate');
+    paced = false;
+    calls.push(rpc);
+    const override = intercept?.(rpc);
+    if (override !== undefined) return override;
+    if (rpc instanceof Api.channels.GetFullChannel) {
+      return new Api.messages.ChatFull({ fullChat: new Api.ChannelFull({ id: channel.id, linkedChatId: group.id }), chats, users: [] });
+    }
+    if (rpc instanceof Api.messages.ReadDiscussion) return true;
+    let messages;
+    if (rpc instanceof Api.channels.GetMessages) {
+      messages = rpc.id.map(id => history.find(m => m.id === id) ?? new Api.MessageEmpty({ id }));
+    } else if (rpc instanceof Api.messages.GetHistory) {
+      const ordered = history.filter(m => !rpc.offsetDate || m.date < rpc.offsetDate).sort((a, b) => b.id - a.id);
+      const offset = rpc.offsetId ? ordered.filter(m => m.id >= rpc.offsetId).length : 0;
+      const first = Math.max(0, offset + rpc.addOffset);
+      messages = ordered.slice(first, first + rpc.limit);
+    } else assert.fail('Unexpected RPC ' + rpc.className);
+    return new Api.messages.Messages({ messages, chats, users: [user] });
+  };
+  async function request(fn) {
+    paced = true;
+    return fn();
+  }
+  const options = { channel, client, userId: key.userId, isActive: () => true, request,
+    invoke: rpc => request(() => client.invoke(rpc)),
+    processMessage: async (message, origin) => saved.push({ id: message.id, sender: message.sender?.firstName, origin }),
+    store: {
+      open: async k => { assert.deepEqual(k, key); return { ...state }; },
+      rotation: async k => { assert.deepEqual(k, key); return 0; },
+      advance: async ({ cursor, ...k }) => { assert.deepEqual(k, key); assert.ok(cursor > state.cursor); state.cursor = cursor; },
+    },
+  };
+  return { calls, state, saved, scan: extra => scanDiscussionFeed({ ...options, ...extra }) };
+}
+
+test('reads new direct and nested comments on old posts in an unjoined linked group', async () => {
+  const prior = Array.from({ length: 110 }, (_, n) => msg(11 + n, 80));
+  const f = fixture([root(5, 15), root(8, 99), msg(10, 50), ...prior, reply(150, 98, 5),
+    reply(151, 100, 5), reply(152, 101, 151, 5), reply(153, 102, 10), reply(154, 103, 8), msg(155, 105)]);
+  await f.scan();
+  assert.deepEqual(f.saved, [[151, '15', '5'], [152, '15', '5'], [154, '99', '8']].map(([id, postId, rootId]) => ({
+    id, sender: 'Author', origin: { channelId: key.channelId, discussionChatId: key.groupId, postId, rootId },
+  })));
+  assert.equal(f.state.cursor, 155);
+  assert.equal(f.calls.filter(rpc => rpc instanceof Api.channels.GetMessages).length, 1);
+  const receipts = f.calls.filter(rpc => rpc instanceof Api.messages.ReadDiscussion);
+  assert.deepEqual(receipts.map(r => [utils.getPeerId(r.peer), r.msgId, r.readMaxId]), [[key.groupId, 5, 152], [key.groupId, 8, 154]]);
+  await f.scan();
+  assert.equal(f.saved.length, 3);
+});
+
+test('advances at most one chronological page at a time even when the cursor ID was deleted', async () => {
+  const f = fixture([root(5, 15), ...Array.from({ length: 110 }, (_, n) => reply(101 + n, 101, 5))]);
+  f.state.cursor = 90;
+  assert.equal(await f.scan(), true);
+  assert.equal(f.state.cursor, 200);
+  await f.scan();
+  assert.deepEqual(f.saved.map(m => m.id), Array.from({ length: 110 }, (_, n) => 101 + n));
+  assert.equal(f.state.cursor, 210);
+});
+
+test('failed writes and Telegram access, lookup, and receipt errors preserve the checkpoint', async () => {
+  for (const failed of ['GetHistory', 'GetMessages', 'ReadDiscussion', 'write']) {
+    const error = Object.assign(new Error('RPC failed'), { errorMessage: failed === 'GetHistory' ? 'CHANNEL_PRIVATE' : 'FLOOD_WAIT_60' });
+    const old = Array.from({ length: 105 }, (_, n) => msg(n + 6, 70));
+    const f = fixture([root(5, 15), ...old, reply(200, 101, 5)], rpc => {
+      if (rpc.className.endsWith('.' + failed)) throw error;
+    });
+    f.state.cursor = 110;
+    const extra = failed === 'write' ? { processMessage: async () => { throw error; } } : {};
+    await assert.rejects(f.scan(extra), err => err === error);
+    assert.equal(f.state.cursor, 110);
+    if (failed !== 'ReadDiscussion') assert.ok(!f.calls.some(rpc => rpc instanceof Api.messages.ReadDiscussion));
+    if (failed === 'GetHistory') {
+      assert.deepEqual(f.calls.filter(rpc => rpc instanceof Api.messages.GetHistory).map(rpc => utils.getPeerId(rpc.peer)),
+        [key.groupId, key.channelId]);
+    }
+  }
+});
+
+test('a minimal linked group uses channel posts while an explicit view ban ends the scan', async () => {
+  for (const banned of [true, false]) {
+    const error = Object.assign(new Error(), { errorMessage: 'CHANNEL_PRIVATE' });
+    const linked = new Api.Channel({ id: group.id, megagroup: true, min: true,
+      bannedRights: banned ? new Api.ChatBannedRights({ viewMessages: true }) : undefined });
+    const f = fixture([], rpc => {
+      if (rpc instanceof Api.channels.GetFullChannel) return new Api.messages.ChatFull({
+        fullChat: new Api.ChannelFull({ id: channel.id, linkedChatId: group.id }), chats: [channel, linked], users: [],
+      });
+      if (rpc instanceof Api.messages.GetHistory) throw error;
+    });
+    if (banned) await f.scan();
+    else await assert.rejects(f.scan(), err => err === error);
+    assert.deepEqual(f.calls.filter(rpc => rpc instanceof Api.messages.GetHistory).map(rpc => utils.getPeerId(rpc.peer)),
+      banned ? [] : [key.channelId]);
+  }
+});
+
+test('reads an available post thread when Telegram withholds the linked group timeline', async () => {
+  const post = new Api.Message({ peerId: utils.getPeer(channel), id: 15, date: 105, post: true, message: 'post',
+    replies: new Api.MessageReplies({ comments: true, channelId: group.id, replies: 1, maxId: 100 }) });
+  const f = fixture([], rpc => {
+    if (rpc instanceof Api.messages.GetHistory) {
+      if (utils.getPeerId(rpc.peer) === key.groupId) throw Object.assign(new Error(), { errorMessage: 'CHANNEL_PRIVATE' });
+      return new Api.messages.Messages({ messages: [post], chats: [channel], users: [] });
+    }
+    if (rpc instanceof Api.messages.GetDiscussionMessage) {
+      assert.equal(rpc.msgId, post.id);
+      return new Api.messages.DiscussionMessage({ messages: [root(5, post.id)], chats: [group, channel], users: [] });
+    }
+    if (rpc instanceof Api.messages.GetReplies) {
+      assert.equal(utils.getPeerId(rpc.peer), key.channelId);
+      assert.equal(rpc.msgId, post.id);
+      return new Api.messages.Messages({ messages: [reply(100, 106, 5)], chats: [group], users: [user] });
+    }
+  });
+  const advances = [];
+  await f.scan({ store: { open: async () => f.state, rotation: async () => 0,
+    threadCursor: async () => 0, advanceThread: async value => { advances.push(value); } } });
+  assert.deepEqual(f.saved.map(({ id, origin }) => [id, origin]), [[100, {
+    channelId: key.channelId, discussionChatId: key.groupId, postId: '15', rootId: '5',
+  }]]);
+  assert.deepEqual(advances, [{ ...key, postId: 15, cursor: 100 }]);
+  assert.equal(f.state.cursor, 0);
+});
+
+test('a Telegram read-receipt membership restriction for visitors allows collection to continue', async () => {
+  const f = fixture([root(5, 15), reply(100, 101, 5)], rpc => {
+    if (rpc instanceof Api.messages.ReadDiscussion) throw Object.assign(new Error(), { errorMessage: 'USER_NOT_PARTICIPANT' });
+  });
+  await f.scan();
+  assert.equal(f.saved[0].id, 100);
+  assert.equal(f.state.cursor, 100);
+});
+
+test('legacy forwards require Telegram to confirm the same root in the linked discussion group', async () => {
+  for (const match of [true, false]) {
+    const legacy = root(5, 15);
+    legacy.fwdFrom.savedFromPeer = undefined;
+    legacy.fwdFrom.savedFromMsgId = undefined;
+    const f = fixture([legacy, reply(100, 101, 5)], rpc => {
+      if (rpc instanceof Api.messages.GetDiscussionMessage) {
+        assert.equal(utils.getPeerId(rpc.peer), key.channelId);
+        assert.equal(rpc.msgId, 15);
+        return new Api.messages.DiscussionMessage({ messages: [match ? legacy : msg(6, 35)], chats: [group], users: [] });
+      }
+    });
+    await f.scan();
+    assert.equal(f.calls.filter(rpc => rpc instanceof Api.messages.GetDiscussionMessage).length, 1);
+    assert.equal(f.saved.length, match ? 1 : 0);
+  }
+});
+
+test('a deleted post cannot block the next comment, while failed verification RPCs leave the checkpoint for retry', async () => {
+  for (const reason of ['MSG_ID_INVALID', 'TOPIC_ID_INVALID', 'FLOOD_WAIT_61', 'offline']) {
+    const error = reason === 'offline' ? new Error(reason) : Object.assign(new Error(), { errorMessage: reason });
+    const legacy = root(5, 15);
+    legacy.fwdFrom.savedFromPeer = undefined;
+    legacy.fwdFrom.savedFromMsgId = undefined;
+    const f = fixture([legacy, root(6, 16), reply(100, 101, 5), reply(101, 101, 6)], rpc => {
+      if (rpc instanceof Api.messages.GetDiscussionMessage) throw error;
+    });
+    if (reason === 'MSG_ID_INVALID' || reason === 'TOPIC_ID_INVALID') {
+      await f.scan();
+      assert.deepEqual(f.saved.map(m => m.id), [101]);
+      assert.equal(f.state.cursor, 101);
+    } else {
+      await assert.rejects(f.scan(), err => err === error);
+      assert.equal(f.state.cursor, 0);
+      assert.deepEqual(f.saved, []);
+    }
+  }
+});
+
+test('stopping after a successful write sends no receipt and leaves the page for replay', async () => {
+  const f = fixture([root(5, 15), reply(100, 101, 5)]);
+  let active = true;
+  await f.scan({ isActive: () => active, processMessage: async () => { active = false; } });
+  assert.equal(f.state.cursor, 0);
+  assert.ok(!f.calls.some(rpc => rpc instanceof Api.messages.ReadDiscussion));
+});
+
+test('requires a joined, full broadcast channel with a discussion link', async () => {
+  const f = fixture([]);
+  for (const flags of [{ left: true }, { min: true }, { hasLink: false }, { broadcast: false }]) {
+    await f.scan({ channel: new Api.Channel({ id: channel.id, accessHash: 10n, hasLink: true, broadcast: true, ...flags }) });
+  }
+  assert.deepEqual(f.calls, []);
+});

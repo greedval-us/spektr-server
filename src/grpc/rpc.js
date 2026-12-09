@@ -34,7 +34,9 @@ export function requireAuthorization(token, clientAccess) {
     const values = call.metadata.get('authorization');
     const [header] = values;
     if (values.length === 1 && typeof header === 'string' && header.startsWith(bearerPrefix)) {
-      if (timingSafeEqual(digest(header), expected) || await clientAccess?.accepts(header.slice(bearerPrefix.length))) return;
+      const credentialHash = digest(header);
+      if (timingSafeEqual(credentialHash, expected)) return 'server-admin';
+      if (await clientAccess?.accepts(header.slice(bearerPrefix.length))) return credentialHash.toString('hex');
     }
     throw Object.assign(new Error(rpcErrorMessages.UNAUTHENTICATED), { code: 'UNAUTHENTICATED' });
   };

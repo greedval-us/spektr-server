@@ -1,0 +1,74 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { joinRetry, unreadSchedule } from '../config/telegram.js';
+import { safeError } from './group-errors.js';
+
+// One reader per verified Telegram identity. Push events can bring a sweep forward
+// but can neither start overlapping scans nor shorten a Telegram wait.
+export function startUnreadReader({ userId, waits, scan, isActive, processMessage, schedule = unreadSchedule }) {
+  const controller = new AbortController();
+  let timer, running;
+  let earliest = 0;
+  let scheduledAt = Infinity;
+  let wakeRequested = false;
+  const active = () => !controller.signal.aborted && isActive();
+
+  function arm(at) {
+    if (controller.signal.aborted || at >= scheduledAt) return;
+    clearTimeout(timer);
+    scheduledAt = at;
+    timer = setTimeout(() => {
+      scheduledAt = Infinity;
+      if (Date.now() < at) {
+        arm(at);
+        return;
+      }
+      running = run().finally(() => {
+        running = undefined;
+        arm(Math.max(earliest, Date.now() + (wakeRequested ? schedule.minimumSweepGapMs : schedule.sweepMs)));
+        wakeRequested = false;
+      });
+    }, Math.min(2_147_483_647, Math.max(0, at - Date.now())));
+    timer.unref();
+  }
+
+  async function run() {
+    if (!active() || Date.now() < earliest) return;
+    try {
+      const remaining = await waits.remaining(userId);
+      if (remaining > 0) {
+        earliest = Date.now() + remaining;
+        wakeRequested = true;
+        return;
+      }
+      if (!active()) return;
+      await scan({ processMessage, isActive: active,
+        pause: () => delay(schedule.requestGapMs, undefined, { signal: controller.signal }) });
+      earliest = Date.now() + schedule.minimumSweepGapMs;
+    } catch (error) {
+      const failure = error?.code === 'RESOURCE_EXHAUSTED' ? error : safeError(error);
+      if (failure.code === 'RESOURCE_EXHAUSTED') {
+        const seconds = failure.retryAfterSeconds ?? joinRetry.defaultFloodWaitSeconds;
+        earliest = Date.now() + Math.max(1, seconds) * 1000;
+        try { await waits.postpone(userId, seconds); }
+        catch { console.warn('Не удалось сохранить срок паузы Telegram для чтения.'); }
+      } else if (!controller.signal.aborted) {
+        earliest = Date.now() + schedule.retryMs;
+        console.warn('Не удалось завершить проверку непрочитанных сообщений. Сервер повторит проверку.');
+      }
+      wakeRequested = true;
+    }
+  }
+
+  arm(Date.now());
+  return {
+    wake() {
+      if (running) wakeRequested = true;
+      else arm(Math.max(Date.now(), earliest));
+    },
+    async stop() {
+      controller.abort();
+      clearTimeout(timer);
+      await running;
+    },
+  };
+}

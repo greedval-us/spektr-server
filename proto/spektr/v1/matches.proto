@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package spektr.v1;
+
+message MatchFeedRequest {
+  string search = 1;
+  string kind = 2;
+  string collection = 3;
+  string min_priority = 4;
+  string before_id = 5;
+  uint32 limit = 6;
+}
+
+message MatchReason {
+  string kind = 1;
+  string value = 2;
+  string matched_text = 3;
+  int32 priority = 4;
+  string collection = 5;
+  string comment = 6;
+}
+
+message MatchObservation {
+  string id = 1;
+  string account = 2;
+  string chat_title = 3;
+  string sender = 4;
+  string text = 5;
+  string sent_at = 6;
+  string kind = 7;
+  string post_url = 8;
+  string comment_url = 9;
+  int32 priority = 10;
+  repeated MatchReason reasons = 11;
+  bool viewed = 12;
+}
+
+message MatchViewRequest {
+  repeated string ids = 1;
+}
+
+message MatchUnreadCount {
+  string count = 1;
+}
+
+message MatchFeedPage {
+  repeated MatchObservation items = 1;
+  string next_before_id = 2;
+  repeated string collections = 3;
+}
