@@ -1,143 +1,72 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import grpc from '@grpc/grpc-js';
 import loader from '@grpc/proto-loader';
+import { grpcLimits } from '../config/network.js';
+import { telegramConfig } from '../config/telegram.js';
+import { createLoginStreams } from './session-login.js';
+import { participationError, requireAuthorization, unary, validField } from './rpc.js';
 
-const protoFile = fileURLToPath(new URL('../../proto/spektr/v1/telegram_sessions.proto', import.meta.url));
-const { TelegramSessions } = grpc.loadPackageDefinition(loader.loadSync(protoFile, { oneofs: true })).spektr.v1;
-const challengeKinds = new Set(['PHONE_CODE', 'PASSWORD', 'EMAIL_ADDRESS', 'EMAIL_CODE']);
-const safeMessages = {
-  INVALID_ARGUMENT: 'Invalid session request.',
-  UNAUTHENTICATED: 'Authentication failed.',
-  PERMISSION_DENIED: 'Permission denied.',
-  ALREADY_EXISTS: 'Session already exists.',
-  NOT_FOUND: 'Session not found.',
-  FAILED_PRECONDITION: 'Session cannot be used.',
-  ABORTED: 'Session operation interrupted.',
-  RESOURCE_EXHAUSTED: 'Session request limit reached.',
-  UNAVAILABLE: 'Session service unavailable.',
-  CANCELLED: 'Session request cancelled.',
-  DEADLINE_EXCEEDED: 'Session request expired.',
-  INTERNAL: 'Session operation failed.',
-};
-
-function rpcError(code) {
-  const key = typeof code === 'string' && Object.hasOwn(safeMessages, code) ? code : 'INTERNAL';
-  return { code: grpc.status[key], details: safeMessages[key] };
+function loadProtocol(filename, options) {
+  const file = fileURLToPath(new URL('../../proto/spektr/v1/' + filename, import.meta.url));
+  return grpc.loadPackageDefinition(loader.loadSync(file, options)).spektr.v1;
 }
 
-function digest(value) {
-  return createHash('sha256').update(value).digest();
-}
+const { TelegramSessions } = loadProtocol('telegram_sessions.proto', { oneofs: true });
+const { ClientAccess } = loadProtocol('client_access.proto');
 
-function validField(value, maxBytes) {
-  return typeof value === 'string' && value.length > 0 && Buffer.byteLength(value) <= maxBytes;
-}
+export async function startGrpcServer({ host, port, token, handlers, credentials, clientAccess }) {
+  const authorize = requireAuthorization(token, clientAccess);
+  const logins = createLoginStreams(handlers, authorize);
+  const server = new grpc.Server({ 'grpc.max_receive_message_length': grpcLimits.maxRequestBytes });
 
-function createSession(call, handlers, activeLogins) {
-  const controller = new AbortController();
-  let started = false;
-  let ended = false;
-  let finished = false;
-  let question;
-
-  function finish() {
-    finished = true;
-    clearTimeout(deadline);
-    activeLogins.delete(fail);
+  function secured(invoke, formatError) {
+    return unary(async call => {
+      await authorize(call);
+      return invoke(call.request);
+    }, formatError);
   }
 
-  function fail(code) {
-    if (finished) return;
-    finish();
-    const error = Object.assign(new Error('Login interrupted.'), { code });
-    controller.abort(error);
-    question?.reject(error);
-    question = undefined;
-    if (!call.cancelled) call.emit('error', rpcError(code));
+  if (clientAccess) {
+    server.addService(ClientAccess.service, {
+      requestAccess: unary(call => clientAccess.request(call.request, call.getPeer())),
+    });
   }
-
-  async function ask(kind) {
-    controller.signal.throwIfAborted();
-    if (finished || question || !challengeKinds.has(kind)) {
-      throw Object.assign(new Error('Invalid challenge.'), { code: 'INTERNAL' });
-    }
-    if (ended) throw Object.assign(new Error('Request stream ended.'), { code: 'INVALID_ARGUMENT' });
-    const pending = Promise.withResolvers();
-    question = pending;
-    call.write({ challenge: { kind } });
-    return pending.promise;
-  }
-
-  async function run(start) {
-    try {
-      const result = await handlers.create({
-        accountName: start.accountName, phoneNumber: start.phoneNumber, ask, signal: controller.signal,
-      });
-      if (finished) return;
-      if (question) return fail('INTERNAL');
-      call.write({ connected: result });
-      finish();
-      call.end();
-    } catch (error) {
-      fail(error?.code);
-    }
-  }
-
-  const deadline = setTimeout(() => fail('DEADLINE_EXCEEDED'), 5 * 60_000);
-  deadline.unref();
-  activeLogins.add(fail);
-  call.on('cancelled', () => fail('CANCELLED'));
-  call.on('error', () => fail('CANCELLED'));
-  call.on('end', () => {
-    ended = true;
-    if (!started || question) fail('INVALID_ARGUMENT');
-  });
-  call.on('data', request => {
-    if (finished) return;
-    if (!started && request.payload === 'start' &&
-        validField(request.start.accountName, 64) && validField(request.start.phoneNumber, 64)) {
-      started = true;
-      void run(request.start);
-    } else if (request.payload === 'answer' && question && validField(request.answer.value, 4096)) {
-      const pending = question;
-      question = undefined;
-      pending.resolve(request.answer.value);
-    } else {
-      fail('INVALID_ARGUMENT');
-    }
-  });
-}
-
-export async function startGrpcServer({ host, port, token, handlers, credentials }) {
-  if (typeof token !== 'string' || !token.trim()) throw new Error('A gRPC authentication token is required.');
-  const expected = digest('Bearer ' + token);
-  function authenticated(call) {
-    const values = call.metadata.get('authorization');
-    return values.length === 1 && typeof values[0] === 'string' && timingSafeEqual(digest(values[0]), expected);
-  }
-
-  const activeLogins = new Set();
-  const server = new grpc.Server({ 'grpc.max_receive_message_length': 8192 });
   server.addService(TelegramSessions.service, {
-    createSession(call) {
-      if (!authenticated(call)) {
-        call.emit('error', rpcError('UNAUTHENTICATED'));
-        return;
+    createSession: logins.handle,
+    connectSession: secured(({ accountName }) => {
+      if (!validField(accountName, telegramConfig.maxAccountNameLength)) throw Object.assign(new Error(), { code: 'INVALID_ARGUMENT' });
+      return handlers.connect({ accountName });
+    }),
+    deleteSession: secured(request => handlers.remove(request)),
+    listSessions: secured(() => handlers.listSessions()),
+    previewSessionCleanup: secured(request => handlers.cleanup.preview(request)),
+    cleanSession: secured(request => handlers.cleanup.start(request)),
+    getSessionCleanup: secured(request => handlers.cleanup.status(request)),
+    listTargets: secured(request => handlers.targets.list(request)),
+    listSessionTargets: secured(request => handlers.targets.listSession(request)),
+    listSessionMemberships: secured(request => handlers.listSessionMemberships(request)),
+    getSessionMembership: secured(request => handlers.getSessionMembership(request)),
+    addTarget: secured(request => handlers.targets.add(request)),
+    retryTarget: secured(request => handlers.targets.retry(request)),
+    deleteTarget: secured(request => {
+      const { id, expectedAccountName, expectedChatId } = request;
+      if (request.selection === 'id') {
+        const selection = { id };
+        if (expectedAccountName !== undefined) selection.expectedAccountName = expectedAccountName;
+        if (expectedChatId !== undefined) selection.expectedChatId = expectedChatId;
+        return handlers.targets.remove(selection);
       }
-      createSession(call, handlers, activeLogins);
-    },
-    async connectSession(call, callback) {
-      if (!authenticated(call)) return callback(rpcError('UNAUTHENTICATED'));
-      const { accountName } = call.request;
-      if (!validField(accountName, 64)) return callback(rpcError('INVALID_ARGUMENT'));
-      try {
-        const result = await handlers.connect({ accountName });
-        callback(null, result);
-      } catch (error) {
-        callback(rpcError(error?.code));
+      if (request.selection === 'membership' && expectedAccountName === undefined && expectedChatId === undefined) {
+        return handlers.targets.remove(request.membership);
       }
-    },
+      throw Object.assign(new Error(), { code: 'INVALID_ARGUMENT' });
+    }),
+    setParticipation: secured(request => {
+      if (typeof request.enabled !== 'boolean' || !validField(request.accountName, telegramConfig.maxAccountNameLength)) {
+        throw Object.assign(new Error(), { code: 'INVALID_ARGUMENT' });
+      }
+      return handlers.setParticipation(request);
+    }, participationError),
   });
   const hostname = host.includes(':') && !host.startsWith('[') ? '[' + host + ']' : host;
   const boundPort = await new Promise((resolve, reject) => {
@@ -148,11 +77,11 @@ export async function startGrpcServer({ host, port, token, handlers, credentials
   let shutdown;
   function stop() {
     return shutdown ??= new Promise(resolve => {
-      for (const fail of activeLogins) fail('UNAVAILABLE');
+      logins.stop();
       const timer = setTimeout(() => {
         server.forceShutdown();
         resolve();
-      }, 2000);
+      }, grpcLimits.shutdownGraceMs);
       server.tryShutdown(() => {
         clearTimeout(timer);
         resolve();

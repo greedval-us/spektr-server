@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createSessionService } from '../src/sessions/service.js';
+import { listAccountNames, removingSessionSuffix, sessionSuffix } from '../src/config/index.js';
 import { grpcToken } from '../src/config/secrets.js';
 
 async function fixture(t, overrides = {}) {
@@ -45,6 +46,7 @@ test('a pending login reserves only its own name and cancellation leaves it reus
   const first = service.create({ ...input, signal: abort.signal });
   await started.promise;
   await assert.rejects(service.create(input), { code: 'ALREADY_EXISTS' });
+  await assert.rejects(service.remove(input), { code: 'FAILED_PRECONDITION' });
   const other = { ...input, accountName: 'second', phoneNumber: '+15555550124' };
   await service.create(other);
   abort.abort();
@@ -52,6 +54,83 @@ test('a pending login reserves only its own name and cancellation leaves it reus
   await assert.rejects(first, { code: 'CANCELLED' });
   assert.deepEqual(await readdir(directory), ['second.session']);
   await service.create({ ...other, accountName: 'work' });
+});
+
+test('inactive deletion shares concurrent requests and reserves its name while transferring channels', async t => {
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const counts = { queuedCount: 2, coveredCount: 3, needsInviteCount: 1 };
+  const prepareRemoval = t.mock.fn();
+  const removeData = t.mock.fn(async (accountName, remaining) => {
+    assert.equal(accountName, 'work');
+    assert.deepEqual(remaining, ['other']);
+    entered.resolve();
+    await resume.promise;
+    return counts;
+  });
+  const { directory, service } = await fixture(t, { prepareRemoval, removeData });
+  await Promise.all(['work', 'other'].map(name => writeFile(join(directory, name + sessionSuffix), name)));
+  const first = service.remove(input);
+  const second = service.remove(input);
+  await entered.promise;
+  try {
+    assert.deepEqual(await listAccountNames(directory), ['other']);
+    assert.deepEqual((await listAccountNames(directory, 'all')).sort(), ['other', 'work']);
+    await assert.rejects(service.create(input), { code: 'FAILED_PRECONDITION' });
+    await assert.rejects(service.connect(input), { code: 'FAILED_PRECONDITION' });
+    await assert.rejects(service.setParticipation(input), { code: 'FAILED_PRECONDITION' });
+    assert.equal((await service.connect({ accountName: 'other' })).accountName, 'other');
+  } finally { resume.resolve(); }
+  const result = { accountName: 'work', ...counts };
+  assert.deepEqual(await Promise.all([first, second]), [result, result]);
+  assert.deepEqual(await readdir(directory), ['other.session']);
+  assert.equal(prepareRemoval.mock.callCount(), 1);
+  assert.equal(removeData.mock.callCount(), 1);
+  await assert.rejects(service.remove(input), { code: 'NOT_FOUND' });
+  await assert.rejects(service.remove({ accountName: '../other' }), { code: 'INVALID_ARGUMENT' });
+});
+
+test('in-flight connects and connected sessions keep their original key and assignments', async t => {
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const removeData = t.mock.fn();
+  const { directory, service } = await fixture(t, {
+    connect: async () => { entered.resolve(); await resume.promise; },
+    prepareRemoval() { throw Object.assign(new Error(), { code: 'FAILED_PRECONDITION' }); },
+    removeData,
+  });
+  await writeFile(join(directory, 'work.session'), 'original');
+  const connecting = service.connect(input);
+  await entered.promise;
+  await assert.rejects(service.remove(input), { code: 'FAILED_PRECONDITION' });
+  resume.resolve();
+  await connecting;
+  await assert.rejects(service.remove(input), { code: 'FAILED_PRECONDITION' });
+  assert.equal(await readFile(join(directory, 'work.session'), 'utf8'), 'original');
+  assert.deepEqual(await readdir(directory), ['work.session']);
+  assert.equal(removeData.mock.callCount(), 0);
+});
+
+test('interrupted removal recovers before restore and preserves a separately installed replacement key', async t => {
+  const { directory, service } = await fixture(t, {
+    prepareRemoval() {},
+    removeData() { throw new Error('database connection lost'); },
+  });
+  await writeFile(join(directory, 'work.session'), 'old');
+  await assert.rejects(service.remove(input), /database connection lost/);
+  assert.deepEqual(await listAccountNames(directory), []);
+  assert.equal(await readFile(join(directory, 'work' + removingSessionSuffix), 'utf8'), 'old');
+  await assert.rejects(service.connect(input), { code: 'FAILED_PRECONDITION' });
+  await assert.rejects(service.create(input), { code: 'FAILED_PRECONDITION' });
+  await writeFile(join(directory, 'work.session'), 'replacement');
+  assert.deepEqual(await listAccountNames(directory), []);
+  const removeData = t.mock.fn(async () => ({}));
+  const restarted = createSessionService({ directory, prepareRemoval() {}, removeData });
+  await restarted.recoverRemovals();
+  await restarted.recoverRemovals();
+  assert.deepEqual(removeData.mock.calls.map(call => call.arguments), [['work', []]]);
+  assert.deepEqual(await readdir(directory), ['work.session']);
+  assert.equal(await readFile(join(directory, 'work.session'), 'utf8'), 'replacement');
 });
 
 test('saved keys survive temporary monitor failure, conflicting identities are rolled back', async t => {

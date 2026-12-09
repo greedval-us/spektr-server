@@ -1,0 +1,65 @@
+import { transaction } from './pool.js';
+import { clearance } from './join-queue.js';
+
+function unavailableAccount(participationReason) {
+  return Object.assign(new Error('Account unavailable for assignment.'), { code: 'FAILED_PRECONDITION', participationReason });
+}
+
+export async function listSessionInfo(pool, names, onlineSessions) {
+  if (names.length === 0) return [];
+  const online = new Map(onlineSessions.map(session => [session.accountName, session.userId]));
+  const { rows } = await pool.query(`
+    SELECT requested.account, a.telegram_user_id, a.accepts_joins AND ${clearance} AS accepts_joins,
+      CASE WHEN snapshot.account IS NOT NULL THEN count(m.chat_id) END AS joined_count
+    FROM unnest($1::text[], $2::bigint[]) AS requested(account, online_id)
+    LEFT JOIN telegram_accounts a ON a.account = requested.account
+    LEFT JOIN telegram_membership_snapshots snapshot ON snapshot.account = requested.account
+      AND (requested.online_id IS NULL OR requested.online_id = snapshot.telegram_user_id)
+    LEFT JOIN telegram_memberships m ON m.account = snapshot.account
+    GROUP BY requested.account, a.account, snapshot.account
+    ORDER BY requested.account COLLATE "C"`, [names, names.map(name => online.get(name) ?? null)]);
+  return rows.map(row => {
+    const accountName = row.account;
+    const userId = online.get(accountName) ?? '';
+    const connected = Boolean(userId);
+    const acceptsJoins = row.telegram_user_id === null
+      ? connected : row.accepts_joins && (!connected || row.telegram_user_id === userId);
+    const session = { accountName, userId, connected, acceptsJoins };
+    if (row.joined_count !== null) session.joinedCount = Number(row.joined_count);
+    return session;
+  });
+}
+
+export async function setSessionParticipation(pool, monitor, { accountName, enabled }) {
+  const session = monitor.connectedSessions().find(item => item.accountName === accountName);
+  if (!session) throw unavailableAccount('session_offline');
+  try {
+    return await transaction(pool, async client => {
+      if (enabled) {
+        const { rows: [state] } = await client.query(`SELECT pg_try_advisory_xact_lock(
+          hashtextextended(current_schema() || ':spektr-account:' || $1::text, 0)) AS acquired,
+          EXISTS (SELECT 1 FROM telegram_cleanup_runs WHERE account = $1 AND status IN ('queued', 'running')) AS cleaning`,
+        [accountName]);
+        if (state.cleaning) throw unavailableAccount('cleanup_running');
+        if (!state.acquired) throw unavailableAccount('session_busy');
+      }
+      const result = await client.query(`
+      INSERT INTO telegram_accounts (account, telegram_user_id, accepts_joins) VALUES ($1, $2, $3)
+      ON CONFLICT (account) DO UPDATE SET accepts_joins = EXCLUDED.accepts_joins,
+        join_capacity_reached = telegram_accounts.join_capacity_reached AND NOT EXCLUDED.accepts_joins
+      WHERE telegram_accounts.telegram_user_id = EXCLUDED.telegram_user_id`,
+      [accountName, session.userId, enabled]);
+      if (!result.rowCount) throw unavailableAccount('identity_conflict');
+      if (enabled) {
+        await client.query(`UPDATE telegram_cleanup_runs SET joins_resumed_at = now()
+          WHERE id = (SELECT id FROM telegram_cleanup_runs WHERE account = $1 ORDER BY id DESC LIMIT 1)
+            AND status IN ('partial', 'failed') AND joins_resumed_at IS NULL`, [accountName]);
+      }
+      const [updated] = await listSessionInfo(client, [accountName], [session]);
+      return updated;
+    });
+  } catch (error) {
+    if (error.code === '23505') throw unavailableAccount('identity_conflict');
+    throw error;
+  }
+}

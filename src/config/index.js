@@ -1,5 +1,9 @@
 import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { compileRules } from '../rules/index.js';
+import { networkDefaults, readPort } from './network.js';
+import { telegramConfig } from './telegram.js';
+
+export const ruleRefreshIntervalMs = 30_000;
 
 export function telegramCredentials(env) {
   const apiId = Number(env.TELEGRAM_API_ID);
@@ -11,9 +15,9 @@ export function telegramCredentials(env) {
 }
 
 export function validateAccountName(name) {
-  if (typeof name !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name) ||
+  if (typeof name !== 'string' || name.length > telegramConfig.maxAccountNameLength || !/^[a-z0-9][a-z0-9_-]*$/.test(name) ||
       /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(name)) {
-    throw new Error('Имя аккаунта должно содержать 1–64 символа a–z, 0–9, _ или - и подходить для имени файла');
+    throw new Error(`Имя аккаунта должно содержать 1–${telegramConfig.maxAccountNameLength} символа a–z, 0–9, _ или - и подходить для имени файла`);
   }
   return name;
 }
@@ -22,25 +26,33 @@ export function sessionDirectory(env) {
   return env.SESSION_DIR || './sessions';
 }
 
-async function listAccountNames(directory) {
+export const sessionSuffix = '.session';
+export const removingSessionSuffix = '.session.removing';
+
+export async function listAccountNames(directory, state = 'saved') {
   const files = await readdir(directory, { withFileTypes: true });
-  const accounts = [];
+  const saved = new Set();
+  const removing = new Set();
   for (const file of files) {
-    if (!file.isFile() || !file.name.endsWith('.session')) continue;
+    if (!file.isFile()) continue;
+    const pending = file.name.endsWith(removingSessionSuffix);
+    const suffix = pending ? removingSessionSuffix : sessionSuffix;
+    if (!file.name.endsWith(suffix)) continue;
     try {
-      accounts.push(validateAccountName(file.name.slice(0, -'.session'.length)));
+      const accounts = pending ? removing : saved;
+      accounts.add(validateAccountName(file.name.slice(0, -suffix.length)));
     } catch {
       console.warn('Пропущен файл сессии с недопустимым именем.');
     }
   }
-  return accounts;
+  if (state === 'removing') return [...removing];
+  if (state === 'all') return [...new Set([...saved, ...removing])];
+  return [...saved].filter(name => !removing.has(name));
 }
 
 export async function loadConfig(env) {
-  const port = Number(env.PORT || 3000);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error('PORT должен быть целым числом от 1 до 65535');
-  }
+  const port = readPort(env, 'PORT', networkDefaults.httpPort);
+  const host = env.HOST || networkDefaults.host;
   let rulesFile = env.RULES_FILE || './config/rules.json';
   let raw;
   try {
@@ -61,5 +73,5 @@ export async function loadConfig(env) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const accounts = await listAccountNames(directory);
   const credentials = env.TELEGRAM_API_ID || env.TELEGRAM_API_HASH ? telegramCredentials(env) : {};
-  return { port, accounts, directory, matchRules, ...credentials };
+  return { host, port, accounts, directory, matchRules, ...credentials };
 }

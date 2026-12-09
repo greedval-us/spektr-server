@@ -18,6 +18,11 @@ test('PostgreSQL stores matched observations atomically across concurrent delive
   try {
     await Promise.all([migrate(pool), migrate(pool)]);
     await migrate(pool);
+    const details = {
+      version: 1,
+      chat: { id: '-1001234567890', kind: 'supergroup', title: 'Новости района', username: 'local_news' },
+      author: { id: '9007199254740993', kind: 'user', username: 'reporter' },
+    };
     const message = {
       account: 'watcher-a',
       chatId: '-1001234567890',
@@ -25,6 +30,7 @@ test('PostgreSQL stores matched observations atomically across concurrent delive
       senderId: '9007199254740993',
       sentAt: new Date('2026-01-01T10:00:00.000Z'),
       text: 'Срочно: приём заявок',
+      details,
     };
     const phrase = { kind: 'phrase', value: 'срочно', priority: 2 };
     const sender = { kind: 'sender', value: message.senderId, priority: 8 };
@@ -37,9 +43,13 @@ test('PostgreSQL stores matched observations atomically across concurrent delive
       saveMatches(pool, message, [sender]),
       saveMatches(pool, message, [phrase, sender]),
     ]);
-    await saveMatches(pool, { ...message, text: 'изменено' }, [{ ...phrase, priority: 99 }]);
+    await saveMatches(pool, {
+      ...message,
+      text: 'изменено',
+      details: { ...details, chat: { ...details.chat, title: 'Новое название' } },
+    }, [{ ...phrase, priority: 99 }]);
     const { rows: observations } = await pool.query(
-      'SELECT account, chat_id, message_id, sender_id, body, sent_at, priority FROM captured_messages',
+      'SELECT account, chat_id, message_id, sender_id, body, sent_at, priority, message_details FROM captured_messages',
     );
     assert.deepEqual(observations, [{
       account: message.account,
@@ -49,17 +59,32 @@ test('PostgreSQL stores matched observations atomically across concurrent delive
       body: message.text,
       sent_at: message.sentAt,
       priority: 8,
+      message_details: details,
     }]);
     const snapshots = await pool.query('SELECT kind, value, priority FROM message_matches ORDER BY kind');
     assert.deepEqual(snapshots.rows, [phrase, sender]);
 
-    await saveMatches(pool, { ...message, account: 'watcher-b', senderId: null }, [phrase]);
-    await saveMatches(pool, { ...message, chatId: '-1009999999999' }, [phrase]);
+    const legacyMessage = {
+      account: 'watcher-b',
+      chatId: message.chatId,
+      messageId: message.messageId,
+      senderId: null,
+      sentAt: message.sentAt,
+      text: message.text,
+    };
+    await saveMatches(pool, legacyMessage, [phrase]);
+    await saveMatches(pool, { ...legacyMessage, details }, [phrase]);
+    const legacy = await pool.query("SELECT message_details FROM captured_messages WHERE account = 'watcher-b'");
+    assert.deepEqual(legacy.rows, [{ message_details: null }]);
+    await saveMatches(pool, { ...message, chatId: '-1009999999999', details: null }, [phrase]);
     assert.equal((await pool.query('SELECT id FROM captured_messages')).rowCount, 3);
     assert.equal((await pool.query('SELECT captured_message_id FROM message_matches')).rowCount, 4);
 
     const invalid = { ...phrase, kind: 'unknown' };
     await assert.rejects(saveMatches(pool, { ...message, messageId: '124' }, [phrase, invalid]));
+    await assert.rejects(saveMatches(pool, { ...message, messageId: '125', details: '{"version":1}' }, [phrase]), {
+      code: '23514',
+    });
     assert.equal((await pool.query('SELECT id FROM captured_messages')).rowCount, 3);
     assert.equal((await pool.query('SELECT captured_message_id FROM message_matches')).rowCount, 4);
   } finally {

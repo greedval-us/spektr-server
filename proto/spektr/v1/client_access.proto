@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package spektr.v1;
+
+service ClientAccess {
+  rpc RequestAccess(RequestAccessRequest) returns (RequestAccessReply);
+}
+
+message RequestAccessRequest {
+  string proof = 1;
+}
+
+message RequestAccessReply {
+  oneof result {
+    string approval_code = 1;
+    string token = 2;
+  }
+}

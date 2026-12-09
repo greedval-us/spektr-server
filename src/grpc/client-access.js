@@ -1,0 +1,91 @@
+import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { transaction } from '../db/pool.js';
+
+const maxRequests = 64;
+const maxRequestsPerPeer = 8;
+const proofPattern = /^[a-f0-9]{64}$/;
+const codePattern = /^[A-F0-9]{8}$/;
+const tokenPattern = /^sc1\.[A-Za-z0-9_-]{43}$/;
+
+function digest(value) {
+  return createHash('sha256').update(value).digest();
+}
+
+function problem(code) {
+  return Object.assign(new Error('Не удалось получить доступ к серверу.'), { code });
+}
+
+async function findRequest(client, proofHash) {
+  const result = await client.query(`
+    SELECT approval_code, nonce, approved FROM client_access_requests
+    WHERE proof_hash = $1 AND expires_at > now()
+  `, [proofHash]);
+  return result.rows[0];
+}
+
+async function newRequest(pool, proofHash, peerHash) {
+  return transaction(pool, async client => {
+    // Serialize admission, including simultaneous polls with the same proof.
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended('spektr-client-access-admission', 0))");
+    await client.query('DELETE FROM client_access_requests WHERE expires_at <= now()');
+    const existing = await findRequest(client, proofHash);
+    if (existing) return existing;
+    const limits = await client.query(`
+      SELECT count(*)::integer AS total, (count(*) FILTER (WHERE peer_hash = $1))::integer AS peer
+      FROM client_access_requests
+    `, [peerHash]);
+    if (limits.rows[0].total >= maxRequests || limits.rows[0].peer >= maxRequestsPerPeer) {
+      throw problem('RESOURCE_EXHAUSTED');
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const code = randomBytes(4).toString('hex').toUpperCase();
+      const result = await client.query(`
+        INSERT INTO client_access_requests (proof_hash, peer_hash, approval_code, nonce)
+        VALUES ($1, $2, $3, $4) ON CONFLICT (approval_code) DO NOTHING
+        RETURNING approval_code, nonce, approved
+      `, [proofHash, peerHash, code, randomBytes(32)]);
+      if (result.rowCount) return result.rows[0];
+    }
+    throw problem('UNAVAILABLE');
+  });
+}
+
+export function createClientAccess(pool) {
+  let pendingCalls = 0;
+  return {
+    async request({ proof }, peer) {
+      if (typeof proof !== 'string' || !proofPattern.test(proof)) throw problem('INVALID_ARGUMENT');
+      if (pendingCalls >= 8) throw problem('RESOURCE_EXHAUSTED');
+      pendingCalls++;
+      try {
+        const proofHash = digest(proof);
+        const row = await findRequest(pool, proofHash) ??
+          await newRequest(pool, proofHash, digest(peer.replace(/:\d+$/, '')));
+        if (!row.approved) return { approvalCode: row.approval_code };
+        // A lost reply can be reissued using the requesting client's secret. Only the
+        // verifier and a per-request nonce cross the database boundary.
+        const token = 'sc1.' + createHmac('sha256', Buffer.from(proof, 'hex')).update(row.nonce).digest('base64url');
+        await pool.query('INSERT INTO client_access_tokens (token_hash) VALUES ($1) ON CONFLICT DO NOTHING', [digest(token)]);
+        return { token };
+      } finally {
+        pendingCalls--;
+      }
+    },
+    async accepts(token) {
+      if (!tokenPattern.test(token)) return false;
+      const result = await pool.query('SELECT 1 FROM client_access_tokens WHERE token_hash = $1', [digest(token)]);
+      return result.rowCount === 1;
+    },
+    async approve(code, expectedProofHash) {
+      if (!codePattern.test(code) || (expectedProofHash !== undefined && !proofPattern.test(expectedProofHash))) {
+        throw problem('INVALID_ARGUMENT');
+      }
+      const result = await pool.query(`
+        UPDATE client_access_requests SET approved = true, expires_at = now() + interval '10 minutes'
+        WHERE approval_code = $1 AND expires_at > now()
+          AND ($2::bytea IS NULL OR proof_hash = $2)
+      `, [code, expectedProofHash === undefined ? null : Buffer.from(expectedProofHash, 'hex')]);
+      return result.rowCount === 1;
+    },
+  };
+}

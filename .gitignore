@@ -9,6 +9,7 @@ config/tls/
 .grpc-token
 .pending-*
 *.session
+*.session.removing
 *.key
 *.p12
 *.pfx

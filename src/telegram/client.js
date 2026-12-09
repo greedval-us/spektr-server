@@ -2,6 +2,12 @@ import { createHash } from 'node:crypto';
 import { Api, Logger, TelegramClient, utils } from 'teleproto';
 import { NewMessage } from 'teleproto/events';
 import { StringSession } from 'teleproto/sessions';
+import { telegramConfig } from '../config/telegram.js';
+import { captureMessageDetails } from './message-dto.js';
+import { createDialogCleanup } from './cleanup.js';
+import { leaveGroup } from './leave-group.js';
+import { readMembershipDetails } from './membership-details.js';
+import { createTargetMembership, readDialogMemberships } from './targets.js';
 
 export function normalizeMessage(account, message) {
   if (!(message instanceof Api.Message)) return null;
@@ -9,13 +15,16 @@ export function normalizeMessage(account, message) {
   if (!(peerId instanceof Api.PeerChat || peerId instanceof Api.PeerChannel)) return null;
 
   const userId = fromId instanceof Api.PeerUser ? fromId.userId : null;
+  const chatId = utils.getPeerId(peerId);
+  const senderId = userId > 0n ? String(userId) : null;
   return {
     account,
-    chatId: utils.getPeerId(peerId),
+    chatId,
     messageId: String(message.id),
-    senderId: userId > 0n ? String(userId) : null,
+    senderId,
     text: message.message ?? '',
     sentAt: new Date(message.date * 1000),
+    details: captureMessageDetails(message, chatId, senderId),
   };
 }
 
@@ -143,7 +152,10 @@ export function createTelegramMonitor({ apiId, apiHash, onMessage }) {
       if (previous.name === name && previous.keyId === keyId) return previous.ready;
       throw new MonitorError('ALREADY_EXISTS', 'A different connection already uses this account name or session key.');
     }
-    const client = new TelegramClient(saved, apiId, apiHash, { baseLogger: new Logger('none'), connectionRetries: 3 });
+    const client = new TelegramClient(saved, apiId, apiHash, {
+      baseLogger: new Logger('none'),
+      connectionRetries: telegramConfig.connectionRetries,
+    });
     const entry = { name, keyId, client, verified: Promise.withResolvers(), cancel: Promise.withResolvers() };
     entries.set(name, entry);
     entry.ready = activate(entry);
@@ -164,7 +176,44 @@ export function createTelegramMonitor({ apiId, apiHash, onMessage }) {
     stopping = true;
     return stopped ??= shutdown();
   }
-  return { connect, stop };
+
+  function active(entry) {
+    return !stopping && entry?.userId && entries.get(entry.name) === entry &&
+      !entry.closing && entry.client.connected && !entry.client.updates.authorizationError;
+  }
+
+  function connectedSessions() {
+    return Array.from(entries.values()).filter(active).map(({ name, userId }) => ({ accountName: name, userId }));
+  }
+
+  async function releaseInactive(accountName) {
+    if (stopping) throw stoppingError();
+    const entry = entries.get(accountName);
+    if (active(entry) || (entry && !entry.userId && !entry.closing)) {
+      throw new MonitorError('FAILED_PRECONDITION', 'The session is connecting or connected.');
+    }
+    // An offline transport can reconnect by itself until its client is destroyed.
+    if (entry) await close(entry);
+  }
+
+  function targetAccount(accountName) {
+    const entry = entries.get(accountName);
+    function requireActive() {
+      if (!active(entry)) {
+        throw Object.assign(new MonitorError('UNAVAILABLE', 'The selected Telegram account is offline.'), { retryable: true });
+      }
+    }
+    requireActive();
+    function invoke(request) {
+      requireActive();
+      return entry.client.invoke(request, undefined, { maxRetryCount: 0, floodSleepThreshold: 0, timeout: 10_000 });
+    }
+    return { userId: entry.userId, ...createTargetMembership(invoke), cleanup: createDialogCleanup(entry.client, requireActive),
+      leaveGroup: (chatId, beforeLeave) => leaveGroup(entry.client, requireActive, invoke, chatId, beforeLeave),
+      getMembershipDetails: chatId => readMembershipDetails(entry.client, invoke, chatId),
+      listMemberships: () => readDialogMemberships(entry.client, requireActive) };
+  }
+  return { connect, connectedSessions, releaseInactive, targetAccount, stop };
 }
 
 /** Keep successful accounts online when another saved session fails at startup. */

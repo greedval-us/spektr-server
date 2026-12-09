@@ -10,12 +10,12 @@ function phraseKey(value) {
  * and JavaScript's locale-independent lowercase mapping. Internal spaces and
  * punctuation are significant. Sender IDs are compared as exact strings.
  */
-export function compileRules(rawRules) {
+export function compileRules(rawRules, { combineDuplicates = false } = {}) {
   if (!Array.isArray(rawRules)) {
     throw new TypeError('Rules must be an array');
   }
 
-  const seen = { phrase: new Set(), sender: new Set() };
+  const seen = { phrase: new Map(), sender: new Map() };
   const compiled = [];
   for (const [index, input] of rawRules.entries()) {
     const label = `rules[${index}]`;
@@ -41,11 +41,15 @@ export function compileRules(rawRules) {
       throw new TypeError(`${label}.value must be a positive decimal ID without leading zeros`);
     }
     const key = kind === 'phrase' ? phraseKey(canonicalValue) : canonicalValue;
-    if (seen[kind].has(key)) {
-      throw new TypeError(`${label} is a duplicate ${kind} rule`);
+    const previous = seen[kind].get(key);
+    if (previous) {
+      if (!combineDuplicates) throw new TypeError(`${label} is a duplicate ${kind} rule`);
+      previous.priority = Math.max(previous.priority, priority);
+      continue;
     }
-    seen[kind].add(key);
-    compiled.push({ key, rule: { kind, value: canonicalValue, priority } });
+    const rule = { kind, value: canonicalValue, priority };
+    seen[kind].set(key, rule);
+    compiled.push({ key, rule });
   }
 
   return function matchRules(message) {

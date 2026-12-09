@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Api, TelegramClient } from 'teleproto';
+import { NewMessage } from 'teleproto/events';
+import { BinaryReader } from 'teleproto/extensions';
 import { StringSession } from 'teleproto/sessions';
 import { createTelegramMonitor, normalizeMessage, startTelegram } from '../src/telegram/client.js';
 
@@ -25,6 +27,27 @@ function fakeSession(keyByte) {
 }
 
 const monitorOptions = { apiId: 12345, apiHash: 'x'.repeat(32), onMessage() {} };
+
+test('deletion guards a connected client and releases an offline transport before it can reconnect', async t => {
+  let online = true;
+  t.mock.method(TelegramClient.prototype, 'connect', async function () {
+    Object.defineProperty(this, 'connected', { get: () => online });
+  });
+  t.mock.method(TelegramClient.prototype, 'getMe', async () => new Api.User({ id: 62n }));
+  const destroy = t.mock.method(TelegramClient.prototype, 'destroy', async () => {});
+  t.mock.method(console, 'info', () => {});
+  const monitor = createTelegramMonitor(monitorOptions);
+  t.after(() => monitor.stop());
+  await monitor.connect({ name: 'work', session: fakeSession(1) });
+  await assert.rejects(monitor.releaseInactive('work'), { code: 'FAILED_PRECONDITION' });
+  assert.equal(destroy.mock.callCount(), 0);
+  online = false;
+  await monitor.releaseInactive('work');
+  online = true;
+  assert.deepEqual(monitor.connectedSessions(), []);
+  assert.throws(() => monitor.targetAccount('work'), { code: 'UNAVAILABLE' });
+  assert.equal(destroy.mock.callCount(), 1);
+});
 
 test('runtime connects share a client per name and key, including concurrent requests', async (t) => {
   const connect = t.mock.method(TelegramClient.prototype, 'connect', async () => {});
@@ -108,7 +131,8 @@ test('a replacement session reconnects the same name after a running account los
 });
 
 test('normalizes group message identity, timestamp and unformatted text', () => {
-  assert.deepEqual(normalizeMessage('primary', message()), {
+  const { details, ...observation } = normalizeMessage('primary', message());
+  assert.deepEqual(observation, {
     account: 'primary',
     chatId: '-7654321',
     messageId: '37',
@@ -116,6 +140,110 @@ test('normalizes group message identity, timestamp and unformatted text', () => 
     text: 'текст',
     sentAt: new Date('2023-11-14T22:13:20.000Z'),
   });
+  assert.deepEqual(details.chat, { id: '-7654321', kind: 'group', title: null, username: null });
+  assert.equal(details.sender.id, '9007199254740993');
+});
+
+test('captures chat and sender fields from the update without resolving entities', () => {
+  const incoming = message({ peerId: channel });
+  const update = new Api.UpdateNewChannelMessage({ message: incoming, pts: 1, ptsCount: 1 });
+  update._entities = new Map([
+    ['-1001987654321', new Api.Channel({
+      id: 1987654321n, title: 'Группа', username: 'local_group', megagroup: true, accessHash: 6789n,
+    })],
+    ['9007199254740993', new Api.User({
+      id: 9007199254740993n, firstName: 'Анна', lastName: 'Иванова', username: 'local_sender',
+      phone: 'private-phone', accessHash: 987654321n,
+    })],
+  ]);
+  const event = new NewMessage().build(update);
+  event._setClient({ _entityCache: new Map() });
+  incoming.getChat = incoming.getSender = () => assert.fail('Entity resolution would make a Telegram request');
+
+  const { details } = normalizeMessage('primary', event.message);
+  assert.equal(details.version, 1);
+  assert.deepEqual(details.chat, {
+    id: '-1001987654321', kind: 'supergroup', title: 'Группа', username: 'local_group',
+  });
+  assert.deepEqual(details.sender, {
+    id: '9007199254740993', kind: 'user', firstName: 'Анна', lastName: 'Иванова',
+    title: null, username: 'local_sender', isBot: false,
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(details)), details);
+});
+
+test('retains message text and locally supplied edit, forum reply, forward and formatting metadata', () => {
+  const fullText = `😀 Ссылка ${'продолжение '.repeat(300)}`;
+  const incoming = message({
+    message: fullText,
+    editDate: 1700000001,
+    replyTo: new Api.MessageReplyHeader({
+      replyToMsgId: 31, replyToTopId: 9, replyToPeerId: channel, forumTopic: true,
+      quoteText: 'цитата', quoteOffset: 2,
+      quoteEntities: [new Api.MessageEntityItalic({ offset: 0, length: 6 })],
+    }),
+    fwdFrom: new Api.MessageFwdHeader({
+      fromId: channel, date: 1699999999, channelPost: 11, postAuthor: 'редактор',
+    }),
+    entities: [new Api.MessageEntityTextUrl({ offset: 3, length: 6, url: 'https://example.org/article' })],
+    views: 105,
+    forwards: 4,
+    replies: new Api.MessageReplies({ replies: 2, repliesPts: 99 }),
+    pinned: true,
+  });
+
+  const { details, text } = normalizeMessage('primary', incoming);
+  assert.equal(text, fullText);
+  assert.equal(details.editedAt, '2023-11-14T22:13:21.000Z');
+  assert.equal(details.topicId, '9');
+  assert.equal(details.reply.messageId, '31');
+  assert.equal(details.reply.peerId, '-1001987654321');
+  assert.equal(details.reply.quoteText, 'цитата');
+  assert.equal(details.reply.quoteOffset, 2);
+  assert.deepEqual(details.reply.quoteEntities, [{ type: 'italic', offset: 0, length: 6 }]);
+  assert.equal(details.forward.fromId, '-1001987654321');
+  assert.equal(details.forward.messageId, '11');
+  assert.equal(details.forward.sentAt, '2023-11-14T22:13:19.000Z');
+  assert.equal(details.forward.postAuthor, 'редактор');
+  assert.deepEqual(details.entities, [{ type: 'textUrl', offset: 3, length: 6, url: 'https://example.org/article' }]);
+  assert.equal(details.views, 105);
+  assert.equal(details.forwards, 4);
+  assert.equal(details.replyCount, 2);
+  assert.equal(details.pinned, true);
+});
+
+test('converts wire media and album IDs to strings while omitting file credentials and bytes', () => {
+  const incoming = message({
+    groupedId: 9007199254740995n,
+    media: new Api.MessageMediaDocument({
+      document: new Api.Document({
+        id: 9007199254740996n, accessHash: 987654321n, fileReference: Buffer.from([1, 2, 3]),
+        date: 1700000000, mimeType: 'video/mp4', size: 9007199254740997n, dcId: 2,
+        attributes: [
+          new Api.DocumentAttributeFilename({ fileName: 'report.mp4' }),
+          new Api.DocumentAttributeVideo({ w: 640, h: 480, duration: 2.5 }),
+        ],
+      }),
+      video: true,
+      spoiler: true,
+    }),
+  });
+  const decoded = new BinaryReader(incoming.getBytes()).tgReadObject();
+  const { details } = normalizeMessage('primary', decoded);
+  assert.equal(details.groupedId, '9007199254740995');
+  assert.deepEqual(details.media, {
+    type: 'document', id: '9007199254740996', mimeType: 'video/mp4', size: '9007199254740997',
+    fileName: 'report.mp4', width: 640, height: 480, duration: 2.5, spoiler: true, ttlSeconds: null,
+    video: true, voice: false, round: false, sticker: false, animated: false,
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(details)), details);
+});
+
+test('retains contact attachment type without serializing its phone or vCard', () => {
+  const media = new Api.MessageMediaContact({
+    phoneNumber: 'private-phone', firstName: 'Example', lastName: 'Contact', vcard: 'private-vcard', userId: 3n,
+  });
+  assert.deepEqual(normalizeMessage('primary', message({ media })).details.media, { type: 'contact' });
 });
 
 test('keeps channel posts when Telegram supplies only a display signature', () => {
@@ -124,6 +252,11 @@ test('keeps channel posts when Telegram supplies only a display signature', () =
   assert.equal(normalized.chatId, '-1001987654321');
   assert.equal(normalized.senderId, null);
   assert.equal(normalized.text, 'текст');
+  assert.deepEqual(normalized.details.chat, {
+    id: '-1001987654321', kind: 'channel_or_supergroup', title: null, username: null,
+  });
+  assert.equal(normalized.details.sender.id, '-1001987654321');
+  assert.equal(normalized.details.postAuthor, 'editor');
 });
 
 test('messages sent on behalf of a channel have no user ID', () => {
@@ -136,10 +269,19 @@ test('a zero sender ID cannot match a user rule', () => {
 });
 
 test('media without a caption keeps its user ID for matching', () => {
-  const photo = message({ peerId: channel, message: '', media: new Api.MessageMediaPhoto({}) });
+  const photo = message({ peerId: channel, message: '', media: new Api.MessageMediaPhoto({
+    photo: new Api.Photo({
+      id: 9007199254740996n, accessHash: 987654321n, fileReference: Buffer.from([1, 2, 3]),
+      sizes: [new Api.PhotoSize({ type: 'm', w: 200, h: 300, size: 123 })],
+    }),
+  }) });
   const normalized = normalizeMessage('primary', photo);
   assert.equal(normalized.senderId, '9007199254740993');
   assert.equal(normalized.text, '');
+  assert.deepEqual(normalized.details.media, {
+    type: 'photo', id: '9007199254740996', spoiler: false, ttlSeconds: null,
+    sizes: [{ width: 200, height: 300, size: 123 }],
+  });
 });
 
 test('skips private dialogs and service updates', () => {

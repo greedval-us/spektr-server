@@ -1,0 +1,119 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { Api } from 'teleproto';
+import { createCleanupService } from '../src/sessions/cleanup.js';
+import { createDialogCleanup } from '../src/telegram/cleanup.js';
+
+test('normal and archived conversations, including Saved Messages, use self-only removal operations', async () => {
+  const requests = [];
+  const dialogs = [
+    { id: '4', entity: new Api.User({ id: 4n, self: true }), inputEntity: new Api.InputPeerSelf() },
+    { id: '-8', entity: new Api.Chat({ id: 8n }), inputEntity: new Api.InputPeerChat({ chatId: 8n }) },
+    { id: '-1000000000008', entity: new Api.Channel({ id: 8n }), inputEntity: new Api.InputPeerChannel({ channelId: 8n, accessHash: 5n }) },
+    { id: '-1000000000009', entity: new Api.Channel({ id: 9n, creator: true, megagroup: true }) },
+  ];
+  const api = createDialogCleanup({
+    async *iterDialogs(options) {
+      assert.equal(options.folder, undefined);
+      for (const dialog of dialogs) yield { ...dialog, dialog: { topMessage: 72 } };
+    },
+    async invoke(request) {
+      requests.push(request);
+      return { offset: requests.length === 1 ? 1 : 0 };
+    },
+  }, () => {});
+  const rows = await api.list();
+  assert.deepEqual(rows.map(d => d.kind), ['private','group','channel','supergroup']);
+  for (const row of rows) await api.remove(row, 60);
+  assert.deepEqual(requests.map(r => r.className), [
+    'messages.DeleteHistory','messages.DeleteHistory','messages.DeleteChatUser','messages.DeleteHistory','channels.LeaveChannel',
+  ]);
+  for (const r of requests.filter(r => r instanceof Api.messages.DeleteHistory)) {
+    assert.equal(r.maxId, 60);
+    assert.equal(r.revoke, false);
+  }
+  assert(requests[2].userId instanceof Api.InputUserSelf);
+  assert.equal(requests[2].revokeHistory, false);
+  assert.equal(requests[4].channel.channelId, 8n);
+});
+
+function setup() {
+  const source = new Map([
+    ['1', { peerId: '1', kind: 'private', topId: 7 }],
+    ['-2', { peerId: '-2', kind: 'group', owned: true, topId: 9 }],
+  ]);
+  let data;
+  let userId = '13';
+  let clock = 0;
+  let leases = 0;
+  let refreshed = 0;
+  const finished = Promise.withResolvers();
+  const records = [];
+  const cleanup = {
+    list: async () => [...source.values()],
+    async remove(d, maxId) { assert.equal(maxId, 7); source.delete(d.peerId); return 'removed'; },
+  };
+  const store = {
+    async status(accountName, id) {
+      return data?.accountName === accountName && (!id || id === data.jobId) ? { ...data } : { status: 'idle' };
+    },
+    async begin(accountName, id, jobId) {
+      assert.equal(id, userId);
+      leases++;
+      data = { accountName, jobId, status: 'running' };
+      return {
+        check() {},
+        async record(peerId, result) { records.push([peerId, result]); },
+        async finish(result) { Object.assign(data, result, { status: result.incomplete || result.live?.length ? 'partial' : 'succeeded' }); },
+        async release() { finished.resolve(); },
+      };
+    },
+  };
+  const service = createCleanupService({ store, monitor: { targetAccount: () => ({ userId, cleanup }) },
+    refreshMemberships: async () => { refreshed++; return true; }, now: () => clock });
+  return { service, source, finished: finished.promise, records, leases: () => leases, refreshed: () => refreshed,
+    cleanup, changeUser: () => { userId = '14'; }, expire: () => { clock += 600001; } };
+}
+
+test('confirmation is bound to the previewed account, membership snapshot and expiry; repeats share one job', async () => {
+  const t = setup();
+  const plan = await t.service.preview({ accountName: 'work' });
+  assert.equal(plan.total, 2);
+  assert.equal(plan.owned, 1);
+  await assert.rejects(t.service.start({ ...plan, accountName: 'other' }), { code: 'FAILED_PRECONDITION' });
+  assert.equal(t.leases(), 0);
+  t.source.get('1').title = 'renamed';
+  t.source.set('3', { peerId: '3', kind: 'private', topId: 56 });
+  await Promise.all([t.service.start(plan), t.service.start(plan)]);
+  await t.finished;
+  await nextTurn();
+  const result = await t.service.start(plan);
+  assert.equal(result.status, 'partial');
+  assert.equal(result.jobId, plan.previewId);
+  assert.equal(t.leases(), 1);
+  assert.deepEqual(t.records, [['1','removed'], ['-2','blocked']]);
+  assert.deepEqual(result.live.map(d => d.peerId), ['-2','3']);
+  assert.equal(t.refreshed(), 1);
+  const next = await t.service.preview({ accountName: 'work' });
+  t.changeUser();
+  await assert.rejects(t.service.start(next), { code: 'FAILED_PRECONDITION' });
+  t.expire();
+  await assert.rejects(t.service.start(next), { code: 'FAILED_PRECONDITION' });
+});
+
+test('Telegram flood wait stops immediately and reports the remaining wait instead of a clean result', async () => {
+  const t = setup();
+  const plan = await t.service.preview({ accountName: 'work' });
+  t.cleanup.remove = async () => { throw Object.assign(new Error('private RPC data'), { code: 'RESOURCE_EXHAUSTED', retryAfterSeconds: 88 }); };
+  await t.service.start(plan);
+  await t.finished;
+  await nextTurn();
+  const result = await t.service.status({ accountName: 'work', jobId: plan.previewId });
+  assert.equal(result.status, 'partial');
+  assert.equal(result.retryAfterSeconds, 88);
+  assert.equal(result.live, null);
+  assert.doesNotMatch(result.reason, /private/);
+  assert.deepEqual(t.records, []);
+  await assert.rejects(t.service.preview({ accountName: 'work' }), { code: 'RESOURCE_EXHAUSTED' });
+});

@@ -1,0 +1,154 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import test from 'node:test';
+import { createPool, migrate } from '../src/db/index.js';
+import { loadStoredRules } from '../src/db/rules.js';
+import { compileRules } from '../src/rules/index.js';
+
+const databaseUrl = process.env.TEST_DATABASE_URL;
+
+test('PostgreSQL creates the monitoring schema in an empty database', {
+  skip: !databaseUrl && 'Set TEST_DATABASE_URL to run the PostgreSQL migration test',
+}, async t => {
+  const schema = 'spektr_test_' + randomUUID().replaceAll('-', '');
+  const admin = createPool(databaseUrl);
+  t.after(() => admin.end());
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const url = new URL(databaseUrl);
+  url.searchParams.set('options', `-c search_path=${schema}`);
+  const pool = createPool(url.toString());
+
+  try {
+    await migrate(pool);
+    await migrate(pool);
+    assert.equal(await loadStoredRules(pool), null);
+
+    const logs = await pool.query(`
+      INSERT INTO server_logs (level, event, message, account)
+      VALUES ('info', 'chat.join', 'Вступление выполнено', 'reader')
+      RETURNING context, created_at
+    `);
+    assert.deepEqual(logs.rows[0].context, {});
+    assert.ok(logs.rows[0].created_at instanceof Date);
+
+    const accounts = await pool.query(`
+      INSERT INTO telegram_accounts (account, telegram_user_id)
+      VALUES ('reader', 101), ('reader-b', 102)
+      RETURNING accepts_joins
+    `);
+    assert.deepEqual(accounts.rows, [{ accepts_joins: false }, { accepts_joins: false }]);
+    await assert.rejects(pool.query(`
+      INSERT INTO telegram_accounts (account, telegram_user_id) VALUES ('reader-c', 101)
+    `), { code: '23505' });
+
+    const targets = await pool.query(`
+      INSERT INTO telegram_join_targets (target_kind, target_value)
+      VALUES ('username', 'public_group'), ('invite_hash', 'Ab_c-123'), ('invite_hash', 'ab_c-123')
+      RETURNING account, chat_id, status
+    `);
+    assert.deepEqual(targets.rows, Array.from({ length: 3 }, () => ({ account: null, chat_id: null, status: 'pending' })));
+    await assert.rejects(pool.query(`
+      UPDATE telegram_join_targets SET status = 'awaiting_approval' WHERE target_kind = 'username'
+    `), { code: '23514' });
+    const joined = await pool.query(`
+      UPDATE telegram_join_targets SET account = 'reader', chat_id = -1001234567890, status = 'joined'
+      WHERE target_kind = 'username'
+      RETURNING account, chat_id, status
+    `);
+    assert.deepEqual(joined.rows, [{ account: 'reader', chat_id: '-1001234567890', status: 'joined' }]);
+    await assert.rejects(pool.query(`
+      INSERT INTO telegram_join_targets (account, target_kind, target_value, status)
+      VALUES ('reader-b', 'username', 'public_group', 'assigned')
+    `), { code: '23505' });
+    await assert.rejects(pool.query(`
+      UPDATE telegram_join_targets SET chat_id = -1001234567890
+      WHERE target_kind = 'invite_hash'
+    `), { code: '23505' });
+
+    const cleanup = await pool.query(`
+      INSERT INTO telegram_cleanup_runs (account) VALUES ('reader'), ('reader-b')
+      RETURNING id, account, status
+    `);
+    const { id: cleanupId, ...firstRun } = cleanup.rows[0];
+    assert.deepEqual(firstRun, { account: 'reader', status: 'queued' });
+    await assert.rejects(pool.query("INSERT INTO telegram_cleanup_runs (account) VALUES ('reader')"), { code: '23505' });
+
+    const dialogs = await pool.query(`
+      INSERT INTO telegram_cleanup_dialogs (cleanup_id, peer_id, kind, status)
+      VALUES ($1, 9007199254740993, 'private', 'removed'), ($1, -1001234567890, 'channel', 'blocked')
+      RETURNING peer_id, kind, status
+    `, [cleanupId]);
+    assert.deepEqual(dialogs.rows, [
+      { peer_id: '9007199254740993', kind: 'private', status: 'removed' },
+      { peer_id: '-1001234567890', kind: 'channel', status: 'blocked' },
+    ]);
+    await pool.query("UPDATE telegram_cleanup_runs SET status = 'partial', finished_at = now() WHERE id = $1", [cleanupId]);
+    await pool.query("INSERT INTO telegram_cleanup_runs (account) VALUES ('reader')");
+
+    const phrases = await pool.query(`
+      INSERT INTO monitored_phrases (phrase, phrase_key, priority)
+      VALUES ('Перекрыто движение', 'перекрыто движение', 20)
+      RETURNING priority, enabled
+    `);
+    assert.deepEqual(phrases.rows, [{ priority: 20, enabled: true }]);
+    await assert.rejects(pool.query(`
+      INSERT INTO monitored_phrases (phrase, phrase_key)
+      VALUES ('перекрыто движение', 'перекрыто движение')
+    `), { code: '23505' });
+    await assert.rejects(pool.query(`
+      INSERT INTO monitored_phrases (phrase, phrase_key, priority) VALUES ('новости', 'новости', -1)
+    `), { code: '23514' });
+    await assert.rejects(pool.query(`
+      INSERT INTO monitored_phrases (phrase, phrase_key) VALUES ('   ', '')
+    `), { code: '23514' });
+
+    const users = await pool.query(`
+      INSERT INTO monitored_telegram_users (user_id) VALUES (9007199254740993)
+      RETURNING user_id, priority, enabled
+    `);
+    assert.deepEqual(users.rows, [{ user_id: '9007199254740993', priority: 0, enabled: true }]);
+    await assert.rejects(pool.query('INSERT INTO monitored_telegram_users (user_id) VALUES (0)'), { code: '23514' });
+
+    await t.test('loads enabled rules for exact sender and Unicode matching', async () => {
+      await pool.query(`
+        INSERT INTO monitored_phrases (phrase, phrase_key, priority, enabled)
+        VALUES ('Café', 'café', 11, true), ('закрыто', 'закрыто', 30, false)
+      `);
+      await pool.query(`
+        INSERT INTO monitored_telegram_users (user_id, priority, enabled)
+        VALUES (99, 30, false), (100, 21, true)
+      `);
+      const rules = await loadStoredRules(pool);
+      assert.deepEqual(rules, [
+        { kind: 'phrase', value: 'Перекрыто движение', priority: 20 },
+        { kind: 'phrase', value: 'Café', priority: 11 },
+        { kind: 'sender', value: '100', priority: 21 },
+        { kind: 'sender', value: '9007199254740993', priority: 0 },
+      ]);
+      const match = compileRules(rules);
+      assert.deepEqual(match({ text: 'ПЕРЕКРЫТО ДВИЖЕНИЕ у CAFE\u0301', senderId: '9007199254740993' }), [
+        { kind: 'phrase', value: 'Перекрыто движение', priority: 20 },
+        { kind: 'phrase', value: 'Café', priority: 11 },
+        { kind: 'sender', value: '9007199254740993', priority: 0 },
+      ]);
+      assert.deepEqual(match({ text: 'закрыто', senderId: '99' }), []);
+      assert.deepEqual(match({ senderId: '9007199254740992' }), []);
+    });
+
+    await t.test('disabled database rules suppress the file fallback', async () => {
+      const fallback = [{ kind: 'phrase', value: 'Перекрыто движение', priority: 20 }];
+      await pool.query('UPDATE monitored_phrases SET enabled = false');
+      await pool.query('DELETE FROM monitored_telegram_users');
+      assert.deepEqual(await loadStoredRules(pool), []);
+
+      await pool.query('DELETE FROM monitored_phrases');
+      await pool.query('INSERT INTO monitored_telegram_users (user_id, enabled) VALUES (99, false)');
+      const rules = await loadStoredRules(pool);
+      assert.deepEqual(rules, []);
+      assert.deepEqual(compileRules(rules ?? fallback)({ text: 'Перекрыто движение' }), []);
+    });
+  } finally {
+    await pool.end();
+    await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+  }
+});

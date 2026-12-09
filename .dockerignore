@@ -6,6 +6,8 @@ node_modules
 sessions
 *.session
 **/*.session
+*.session.removing
+**/*.session.removing
 .grpc-token
 **/.grpc-token
 .pending-*

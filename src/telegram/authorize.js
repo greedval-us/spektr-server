@@ -1,23 +1,14 @@
 import { Logger, TelegramClient } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
-
-const descriptions = {
-  INVALID_ARGUMENT: 'Проверьте номер телефона или адрес электронной почты.',
-  UNAUTHENTICATED: 'Telegram отклонил код или пароль. Начните вход заново.',
-  DEADLINE_EXCEEDED: 'Срок действия запроса истёк. Начните вход заново.',
-  RESOURCE_EXHAUSTED: 'Telegram ограничил число попыток. Повторите вход позже.',
-  PERMISSION_DENIED: 'Telegram запретил вход для этого аккаунта.',
-  FAILED_PRECONDITION: 'Проверьте регистрацию аккаунта и параметры приложения Telegram.',
-  UNAVAILABLE: 'Не удалось завершить вход через Telegram. Повторите попытку позже.',
-  CANCELLED: 'Вход отменён.',
-};
+import { telegramConfig } from '../config/telegram.js';
+import { loginErrorMessages } from '../resources/errors.js';
 
 function failure(code) {
-  return Object.assign(new Error(descriptions[code]), { code });
+  return Object.assign(new Error(loginErrorMessages[code]), { code });
 }
 
 function fromTelegram(error) {
-  if (typeof error?.code === 'string' && Object.hasOwn(descriptions, error.code)) return failure(error.code);
+  if (typeof error?.code === 'string' && Object.hasOwn(loginErrorMessages, error.code)) return failure(error.code);
   if (error?.code === 420 || error?.code === 429) return failure('RESOURCE_EXHAUSTED');
   switch (error?.errorMessage) {
     case 'PHONE_NUMBER_FLOOD':
@@ -56,14 +47,14 @@ function aborted(signal) {
     ? 'DEADLINE_EXCEEDED' : 'CANCELLED');
 }
 
-export async function authorizeTelegram({ apiId, apiHash, phoneNumber, ask, signal = AbortSignal.timeout(300_000) }) {
+export async function authorizeTelegram({ apiId, apiHash, phoneNumber, ask, signal = AbortSignal.timeout(telegramConfig.loginTimeoutMs) }) {
   if (signal.aborted) throw aborted(signal);
   if (!phoneNumber || typeof phoneNumber !== 'string') throw failure('INVALID_ARGUMENT');
   if (!apiId || !apiHash) throw failure('FAILED_PRECONDITION');
   const session = new StringSession('');
   const client = new TelegramClient(session, apiId, apiHash, {
     baseLogger: new Logger('none'),
-    connectionRetries: 3,
+    connectionRetries: telegramConfig.connectionRetries,
     floodSleepThreshold: 0,
   });
   const interrupted = Promise.withResolvers();

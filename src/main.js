@@ -1,10 +1,23 @@
 import { once } from 'node:events';
-import { loadConfig } from './config/index.js';
+import { createMessageCollector } from './collector.js';
+import { listAccountNames, loadConfig, ruleRefreshIntervalMs } from './config/index.js';
+import { telegramConfig } from './config/telegram.js';
 import { createPool, migrate, saveMatches } from './db/index.js';
+import { createMembershipStore } from './db/memberships.js';
+import { createMembershipDetailsStore } from './db/membership-details.js';
+import { createCleanupStore } from './db/cleanup.js';
+import { listSessionInfo, setSessionParticipation } from './db/participation.js';
+import { removeSessionData } from './db/remove-session.js';
+import { loadStoredRules } from './db/rules.js';
+import { createTargetService } from './db/targets.js';
 import { grpcConfig } from './grpc/config.js';
+import { createClientAccess } from './grpc/client-access.js';
 import { startGrpcServer } from './grpc/server.js';
 import { createHealthServer } from './http/health.js';
+import { createJoinWorker } from './join-worker.js';
 import { createSessionService } from './sessions/service.js';
+import { createCleanupService } from './sessions/cleanup.js';
+import { createMembershipService } from './session-memberships.js';
 import { authorizeTelegram } from './telegram/authorize.js';
 import { createTelegramMonitor } from './telegram/client.js';
 
@@ -21,22 +34,80 @@ async function restoreAccounts(accounts, sessions, signal) {
     }
   }
   // Bound simultaneous MTProto handshakes while the API already accepts requests.
-  await Promise.all(Array.from({ length: Math.min(8, accounts.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(telegramConfig.maxConcurrentRestores, accounts.length) }, worker));
 }
 
 async function main() {
-  const { accounts, apiId, apiHash, directory, matchRules, port } = await loadConfig(process.env);
+  const { accounts, apiId, apiHash, directory, matchRules, host, port } = await loadConfig(process.env);
   const rpcConfig = await grpcConfig(process.env, directory);
   const pool = createPool(process.env.DATABASE_URL || undefined);
   const server = createHealthServer(pool);
-  const monitor = createTelegramMonitor({
-    apiId, apiHash,
-    async onMessage(message) {
-      const matches = matchRules(message);
-      if (matches.length) await saveMatches(pool, message, matches);
+  const collector = createMessageCollector({
+    loadRules: () => loadStoredRules(pool),
+    fallbackMatchRules: matchRules,
+    saveMessage: (message, matches) => saveMatches(pool, message, matches),
+  });
+  const monitor = createTelegramMonitor({ apiId, apiHash, onMessage: collector.receive });
+  const memberships = createMembershipService({
+    monitor, store: createMembershipStore(pool), detailsStore: createMembershipDetailsStore(pool),
+    onSynchronized: () => worker.wake(),
+  });
+  const targets = createTargetService({
+    refreshSessionMemberships: memberships.connected,
+    pool, monitor, isReadyForAssignment: memberships.isReadyForAssignment,
+    listSavedSessions: () => listAccountNames(directory),
+  });
+  const worker = createJoinWorker({ targets });
+  const cleanupStore = createCleanupStore(pool);
+  const cleanup = createCleanupService({ monitor, store: cleanupStore, refreshMemberships: memberships.refreshAfterCleanup });
+  const sessions = createSessionService({
+    directory, apiId, apiHash, authorize: authorizeTelegram,
+    async prepareRemoval(accountName) {
+      await monitor.releaseInactive(accountName);
+      await cleanup.forget(accountName);
+      await memberships.forget(accountName);
+    },
+    async removeData(accountName, remaining) {
+      const result = await removeSessionData(pool, accountName, remaining);
+      worker.wake();
+      return result;
+    },
+    async changeParticipation(request) {
+      const session = await setSessionParticipation(pool, monitor, request);
+      worker.wake();
+      return session;
+    },
+    async connect(account) {
+      const connected = await monitor.connect(account);
+      memberships.connected(connected);
+      worker.wake();
+      return connected;
     },
   });
-  const handlers = createSessionService({ directory, apiId, apiHash, authorize: authorizeTelegram, connect: monitor.connect });
+  const handlers = {
+    ...sessions,
+    cleanup,
+    listSessionMemberships: memberships.list,
+    getSessionMembership: memberships.get,
+    targets: {
+      list: targets.list,
+      listSession: targets.listSession,
+      add: updateTargets(targets.add),
+      retry: updateTargets(targets.retry),
+      remove: updateTargets(targets.remove),
+    },
+    async listSessions() {
+      const names = await listAccountNames(directory, 'all');
+      return { sessions: await listSessionInfo(pool, names, monitor.connectedSessions()) };
+    },
+  };
+  function updateTargets(operation) {
+    return async request => {
+      const result = await operation(request);
+      worker.wake();
+      return result;
+    };
+  }
   const shutdown = new AbortController();
   const stopped = once(shutdown.signal, 'abort');
   const stop = () => shutdown.abort();
@@ -44,16 +115,34 @@ async function main() {
   process.once('SIGTERM', stop);
   let rpc;
   let restoring;
+  let ruleRefreshTimer;
+  let refreshingRules;
   let stage = 'миграции PostgreSQL';
   try {
     await migrate(pool);
+    await cleanupStore.recover();
+    stage = 'завершение удаления сессий';
+    const removals = await sessions.recoverRemovals();
+    const restorableAccounts = removals ? await listAccountNames(directory) : accounts;
+    stage = 'загрузка правил сбора';
+    await collector.refreshRules();
+    ruleRefreshTimer = setInterval(() => {
+      refreshingRules ??= collector.refreshRules().catch(() => {
+        console.warn('Не удалось обновить правила сбора. Продолжаем с последним загруженным набором.');
+      }).finally(() => {
+        refreshingRules = undefined;
+      });
+    }, ruleRefreshIntervalMs);
+    ruleRefreshTimer.unref();
     stage = 'запуск gRPC';
-    rpc = await startGrpcServer({ ...rpcConfig, handlers });
+    rpc = await startGrpcServer({ ...rpcConfig, handlers, clientAccess: createClientAccess(pool) });
     stage = 'запуск HTTP';
-    server.listen(port, process.env.HOST || '127.0.0.1');
+    server.listen(port, host);
     await once(server, 'listening');
-    console.info(`Spektr запущен. HTTP ${port}, gRPC ${rpc.port}. Сохранено сессий: ${accounts.length}.`);
-    restoring = restoreAccounts(accounts, handlers, shutdown.signal);
+    console.info(`Spektr запущен. HTTP ${port}, gRPC ${rpc.port}. Сохранено сессий: ${restorableAccounts.length}.`);
+    restoring = restoreAccounts(restorableAccounts, handlers, shutdown.signal).then(() => {
+      if (!shutdown.signal.aborted) worker.start();
+    });
     await stopped;
   } catch (error) {
     // External clients can embed connection details in error messages.
@@ -61,14 +150,20 @@ async function main() {
     throw new Error(`Ошибка на этапе «${stage}»${code}`);
   } finally {
     stop();
+    clearInterval(ruleRefreshTimer);
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
     await rpc?.stop();
+    await cleanup.stop();
+    await worker.stop();
     if (server.listening) await new Promise(resolve => server.close(resolve));
+    const stoppedMemberships = memberships.stop();
     try {
       await monitor.stop();
       await restoring;
     } finally {
+      await stoppedMemberships;
+      await refreshingRules;
       await pool.end();
     }
   }

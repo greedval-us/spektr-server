@@ -7,6 +7,19 @@ service TelegramSessions {
   rpc CreateSession(stream CreateSessionRequest) returns (stream CreateSessionEvent);
   // Attach a previously saved session to the running listener.
   rpc ConnectSession(ConnectSessionRequest) returns (ConnectedSession);
+  rpc DeleteSession(ConnectSessionRequest) returns (DeleteSessionResult);
+  rpc ListSessions(EmptyRequest) returns (SessionList);
+  rpc AddTarget(AddTargetRequest) returns (JoinTargetInfo);
+  rpc DeleteTarget(DeleteTargetRequest) returns (DeleteTargetResult);
+  rpc RetryTarget(TargetIdRequest) returns (JoinTargetInfo);
+  rpc ListTargets(ListTargetsRequest) returns (TargetList);
+  rpc ListSessionTargets(ListSessionTargetsRequest) returns (TargetList);
+  rpc ListSessionMemberships(ListSessionMembershipsRequest) returns (MembershipPage);
+  rpc GetSessionMembership(SessionMembershipRequest) returns (MembershipDetails);
+  rpc SetParticipation(ParticipationRequest) returns (SessionInfo);
+  rpc PreviewSessionCleanup(ConnectSessionRequest) returns (CleanupPreview);
+  rpc CleanSession(CleanSessionRequest) returns (CleanupProgress);
+  rpc GetSessionCleanup(CleanupStatusRequest) returns (CleanupProgress);
 }
 
 message CreateSessionRequest {
@@ -47,7 +60,160 @@ message ConnectSessionRequest {
   string account_name = 1;
 }
 
+message DeleteSessionResult {
+  string account_name = 1;
+  uint32 queued_count = 2;
+  uint32 covered_count = 3;
+  uint32 needs_invite_count = 4;
+}
+
 message ConnectedSession {
   string account_name = 1;
   string user_id = 2;
+}
+
+message EmptyRequest {}
+
+message CleanSessionRequest {
+  string account_name = 1;
+  string preview_id = 2;
+}
+
+message CleanupStatusRequest {
+  string account_name = 1;
+  string job_id = 2;
+}
+
+message CleanupPreview {
+  string account_name = 1;
+  string preview_id = 2;
+  uint32 total = 3;
+  uint32 groups = 4;
+  uint32 channels = 5;
+  uint32 private_chats = 6;
+  uint32 owned = 7;
+}
+
+message CleanupProgress {
+  string account_name = 1;
+  string job_id = 2;
+  string status = 3;
+  uint32 total = 4;
+  uint32 removed = 5;
+  uint32 skipped = 6;
+  uint32 failed = 7;
+  uint32 remaining_dialogs = 8;
+  uint32 unresolved_requests = 9;
+  string reason = 10;
+  uint32 retry_after_seconds = 11;
+  bool verified = 12;
+}
+
+message SessionInfo {
+  string account_name = 1;
+  string user_id = 2;
+  bool connected = 3;
+  bool accepts_joins = 4;
+  // Absent until a complete membership snapshot exists for this account.
+  optional uint32 joined_count = 5;
+}
+
+message SessionList {
+  repeated SessionInfo sessions = 1;
+}
+
+message AddTargetRequest {
+  string reference = 1;
+  bool refresh_memberships = 2;
+}
+
+message ListTargetsRequest {
+  string before_id = 1;
+  uint32 limit = 2;
+}
+
+message TargetIdRequest {
+  string id = 1;
+}
+
+message DeleteTargetRequest {
+  oneof selection {
+    string id = 1;
+    SessionMembershipRequest membership = 2;
+  }
+  // Compare the queue row with the assignment shown in the confirmation dialog.
+  // An explicitly empty account means the row had no assigned session.
+  optional string expected_account_name = 3;
+  optional string expected_chat_id = 4;
+}
+
+message DeleteTargetResult {
+  string id = 1;
+  string status = 2;
+}
+
+message ListSessionTargetsRequest {
+  string account_name = 1;
+  string category = 2;
+  string before_id = 3;
+  uint32 limit = 4;
+}
+
+message ListSessionMembershipsRequest {
+  string account_name = 1;
+  string before_id = 2;
+  uint32 limit = 3;
+  bool refresh = 4;
+}
+
+message MembershipInfo {
+  string chat_id = 1;
+  string title = 2;
+  string username = 3;
+  string kind = 4;
+}
+
+message SessionMembershipRequest {
+  string account_name = 1;
+  string chat_id = 2;
+}
+
+message MembershipDetails {
+  MembershipInfo membership = 1;
+  optional string description = 2;
+  optional uint32 participant_count = 3;
+  optional string role = 4;
+  optional bool forum = 5;
+  optional bool verified = 6;
+  string source = 7;
+  string updated_at = 8;
+}
+
+message MembershipPage {
+  repeated MembershipInfo memberships = 1;
+  string next_before_id = 2;
+  string synced_at = 3;
+  string sync_state = 4;
+}
+
+message ParticipationRequest {
+  string account_name = 1;
+  optional bool enabled = 2;
+}
+
+message JoinTargetInfo {
+  string id = 1;
+  string reference = 2;
+  string account_name = 3;
+  string status = 4;
+  string chat_id = 5;
+  optional uint32 attempt_count = 6;
+  optional string next_attempt_at = 7;
+  optional string failure_reason = 8;
+  optional string next_check_at = 9;
+}
+
+message TargetList {
+  repeated JoinTargetInfo targets = 1;
+  string next_before_id = 2;
 }

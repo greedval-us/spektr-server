@@ -1,0 +1,633 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createPool, migrate } from '../src/db/index.js';
+import { createMembershipStore } from '../src/db/memberships.js';
+import { listSessionInfo, setSessionParticipation } from '../src/db/participation.js';
+import { createTargetService } from '../src/db/targets.js';
+import { createJoinWorker } from '../src/join-worker.js';
+import { Api } from 'teleproto';
+import { RPCMessageToError } from 'teleproto/errors';
+import { createTargetMembership } from '../src/telegram/targets.js';
+
+test('worker coalesces wake-ups, drains an active operation on stop, and leaves the queue idle afterwards', async () => {
+  const release = Promise.withResolvers();
+  let calls = 0;
+  const worker = createJoinWorker({ targets: {
+    async processNext() { calls++; await release.promise; return true; },
+  } });
+  worker.start();
+  worker.start();
+  await delay(20);
+  worker.wake();
+  worker.wake();
+  assert.equal(calls, 1);
+  let stopped = false;
+  const stopping = worker.stop().then(() => { stopped = true; });
+  await delay(10);
+  assert.equal(stopped, false);
+  release.resolve();
+  await stopping;
+  worker.wake();
+  await delay(10);
+  assert.equal(calls, 1);
+});
+
+const databaseUrl = process.env.TEST_DATABASE_URL;
+
+function databaseTest(name, run) {
+  test(name, { skip: !databaseUrl && 'Set TEST_DATABASE_URL to run the distribution test' }, async () => {
+    const schema = 'spektr_queue_' + randomUUID().replaceAll('-', '');
+    const admin = createPool(databaseUrl);
+    const url = new URL(databaseUrl);
+    url.searchParams.set('options', `-c search_path=${schema}`);
+    const pool = createPool(url.toString());
+    try {
+      await admin.query(`CREATE SCHEMA ${schema}`);
+      await migrate(pool);
+      await run(pool);
+    } finally {
+      await pool.end();
+      try {
+        await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+      } finally {
+        await admin.end();
+      }
+    }
+  });
+}
+
+function fixture(pool) {
+  const online = new Map();
+  const members = new Map();
+  const outcomes = new Map();
+  const submissions = [];
+  const monitor = {
+    connectedSessions: () => Array.from(online, ([accountName, userId]) => ({ accountName, userId })),
+    targetAccount(accountName) {
+      return {
+        userId: online.get(accountName),
+        async inspect({ value }) {
+          const chatId = members.get(accountName + ':' + value);
+          return { status: chatId ? 'joined' : 'not_joined', chatId: chatId || '' };
+        },
+        async join({ value }) {
+          submissions.push([accountName, value]);
+          const reply = outcomes.get(value);
+          if (reply) return reply(accountName);
+          const chatId = '-' + (1000 + submissions.length);
+          members.set(accountName + ':' + value, chatId);
+          return { status: 'joined', chatId };
+        },
+      };
+    },
+  };
+  return { online, monitor, members, outcomes, submissions, service: () => createTargetService({ pool, monitor }) };
+}
+
+databaseTest('stores actionable private invite errors from Telegram without retrying permanent failures', async pool => {
+  const reader = { accountName: 'reader', userId: '17' };
+  const outcomes = new Map([['Expired', 'INVITE_HASH_EXPIRED'], ['Paid', 'STARS_PAYMENT_REQUIRED'], ['Full', 'USERS_TOO_MUCH']]);
+  const membership = createTargetMembership(request => {
+    assert.ok(request instanceof Api.messages.CheckChatInvite);
+    throw RPCMessageToError({ errorCode: 400, errorMessage: outcomes.get(request.hash) }, request);
+  });
+  const monitor = { connectedSessions: () => [reader], targetAccount: () => ({ ...membership, userId: reader.userId }) };
+  const service = createTargetService({ pool, monitor });
+  for (const hash of outcomes.keys()) await service.add({ reference: 'https://t.me/+' + hash });
+  for (let index = 0; index < outcomes.size; index++) assert.equal(await service.processNext(), true);
+  assert.equal(await service.processNext(), false);
+  const { targets } = await service.list();
+  assert.deepEqual(targets.map(t => [t.status, t.failureReason]), [
+    ['failed', 'group_full'], ['failed', 'payment_required'], ['failed', 'expired_invite'],
+  ]);
+});
+
+databaseTest('session pages separate confirmed memberships from waiting assignments before pagination', async pool => {
+  const targets = createTargetService({ pool });
+  await pool.query("INSERT INTO telegram_accounts (account, telegram_user_id) VALUES ('alpha', 11), ('beta', 22)");
+  await pool.query(`
+    INSERT INTO telegram_join_targets (target_kind, target_value, account, status, chat_id) VALUES
+      ('username', 'old_joined', 'alpha', 'joined', -11),
+      ('username', 'assigned', 'alpha', 'assigned', NULL),
+      ('username', 'joining', 'alpha', 'joining', NULL),
+      ('username', 'other_joined', 'beta', 'joined', -22),
+      ('username', 'new_joined', 'alpha', 'joined', -33),
+      ('username', 'other_waiting', 'beta', 'assigned', NULL),
+      ('username', 'approval', 'alpha', 'awaiting_approval', NULL),
+      ('username', 'denied', 'alpha', 'failed', NULL),
+      ('username', 'unassigned', NULL, 'pending', NULL)`);
+  const page = (category, beforeId) => targets.listSession({ accountName: 'alpha', category, beforeId, limit: 2 });
+  const joined = await page('joined');
+  assert.deepEqual(joined.targets.map(row => row.reference), ['@new_joined', '@old_joined']);
+  assert.equal(joined.nextBeforeId, '');
+  const first = await page('waiting');
+  assert.deepEqual(first.targets.map(row => row.reference), ['@approval', '@joining']);
+  assert.equal(first.nextBeforeId, first.targets[1].id);
+  const last = await page('waiting', first.nextBeforeId);
+  assert.deepEqual(last.targets.map(row => row.reference), ['@assigned']);
+  assert.equal(last.nextBeforeId, '');
+
+  await pool.query("UPDATE telegram_join_targets SET status = 'joined', chat_id = -44 WHERE target_value = 'approval'");
+  assert.equal((await page('joined')).targets[0].reference, '@approval');
+  assert.deepEqual((await page('waiting')).targets.map(row => row.reference), ['@joining', '@assigned']);
+});
+
+databaseTest('distribution survives restart, balances membership loads and excludes paused, changed or unclean accounts', async pool => {
+  const { online, service, submissions } = fixture(pool);
+  const initial = service();
+  for (let i = 0; i < 10; i++) await initial.add({ reference: '@group_' + i });
+  assert.equal(await initial.processNext(), false);
+  assert.ok((await initial.list()).targets.every(t => t.status === 'pending'));
+  await pool.query(`
+    INSERT INTO telegram_accounts (account, telegram_user_id, accepts_joins)
+    VALUES ('paused', 91, false), ('cleanup', 92, true), ('replaced', 93, true)`);
+  await pool.query("INSERT INTO telegram_cleanup_runs (account, status, finished_at) VALUES ('cleanup','partial',now())");
+  for (const [name, id] of [['c','3'], ['a','1'], ['b','2'], ['paused','91'], ['cleanup','92'], ['replaced','94']]) {
+    online.set(name, id);
+  }
+  const restarted = service();
+  for (let i = 0; i < 10; i++) assert.equal(await restarted.processNext(), true);
+  assert.equal(await restarted.processNext(), false);
+  assert.deepEqual(submissions.map(([name]) => name), ['a','b','c','a','b','c','a','b','c','a']);
+  assert.equal(new Set(submissions.map(([, reference]) => reference)).size, 10);
+  assert.ok((await initial.list()).targets.every(t => t.status === 'joined'));
+});
+
+databaseTest('the operator can resume after a terminal cleanup, and each new cleanup requires a new decision', async pool => {
+  const { online, monitor, service, submissions } = fixture(pool);
+  const queue = service();
+  const accountName = 'reader';
+  online.set(accountName, '91');
+  await pool.query("INSERT INTO telegram_accounts (account, telegram_user_id, accepts_joins) VALUES ('reader', 91, true)");
+  const summaries = () => listSessionInfo(pool, [accountName], monitor.connectedSessions());
+  for (const status of ['partial', 'failed']) {
+    await pool.query("INSERT INTO telegram_cleanup_runs (account, status, finished_at) VALUES ($1, $2, now())", [accountName, status]);
+    const target = await queue.add({ reference: '@group_' + status });
+    assert.equal((await summaries())[0].acceptsJoins, false);
+    assert.equal(await queue.processNext(), false);
+    const updated = await setSessionParticipation(pool, monitor, { accountName, enabled: true });
+    assert.equal(updated.acceptsJoins, true);
+    assert.equal(await queue.processNext(), true);
+    const completed = (await queue.list()).targets.find(row => row.id === target.id);
+    assert.deepEqual([completed.accountName, completed.status], [accountName, 'joined']);
+    const latest = (await pool.query('SELECT status, joins_resumed_at FROM telegram_cleanup_runs ORDER BY id DESC LIMIT 1')).rows[0];
+    assert.equal(latest.status, status);
+    assert.ok(latest.joins_resumed_at);
+  }
+  assert.deepEqual(submissions, [[accountName, 'group_partial'], [accountName, 'group_failed']]);
+});
+
+databaseTest('a flood wait blocks all calls on the assigned account, while approvals are checked without resubmitting', async pool => {
+  const { online, members, outcomes, submissions, service, monitor } = fixture(pool);
+  online.set('a', '1');
+  online.set('b', '2');
+  const queue = service();
+  const slow = await queue.add({ reference: '@after_wait' });
+  const moderated = await queue.add({ reference: '@moderated_group' });
+  const lookup = monitor.targetAccount;
+  monitor.targetAccount = name => {
+    const account = lookup(name);
+    return { ...account, async inspect(ref) {
+      const result = await account.inspect(ref);
+      return ref.value === 'moderated_group' ? { ...result, chatId: '-252' } : result;
+    } };
+  };
+  outcomes.set('after_wait', () => {
+    throw Object.assign(new Error(), { code: 'RESOURCE_EXHAUSTED', retryable: true, retryAfterSeconds: 7200 });
+  });
+  outcomes.set('moderated_group', () => ({ status: 'awaiting_approval', chatId: '' }));
+  await queue.processNext();
+  const block = await pool.query("SELECT join_blocked_until > now() + interval '119 minutes' AS honored FROM telegram_accounts WHERE account = 'a'");
+  assert.equal(block.rows[0].honored, true);
+  await assert.rejects(queue.join({ id: slow.id, accountName: 'a' }), { code: 'RESOURCE_EXHAUSTED' });
+  await queue.processNext();
+  assert.deepEqual(submissions, [['a','after_wait'], ['b','moderated_group']]);
+  await pool.query("UPDATE telegram_join_targets SET next_join_at = now() - interval '1 minute'");
+  assert.equal(await service().processNext(), true);
+  assert.equal(await service().processNext(), false);
+  assert.equal(submissions.length, 2);
+  members.set('b:moderated_group', '-252');
+  await pool.query('UPDATE telegram_join_targets SET next_join_at = now() WHERE id = $1', [moderated.id]);
+  await queue.processNext();
+  assert.equal((await queue.list()).targets.find(t => t.id === moderated.id).status, 'joined');
+  await pool.query("UPDATE telegram_accounts SET join_blocked_until = now() WHERE account = 'a'");
+  outcomes.delete('after_wait');
+  await queue.processNext();
+  assert.deepEqual(submissions.at(-1), ['a','after_wait']);
+  assert.equal(submissions.length, 3);
+});
+
+databaseTest('only an expired and unstarted offline or paused reservation moves to another session', async pool => {
+  const { online, submissions, service } = fixture(pool);
+  online.set('new', '1');
+  online.set('paused', '2');
+  const queue = service();
+  await pool.query(`
+    INSERT INTO telegram_accounts (account, telegram_user_id, accepts_joins, join_blocked_until, join_capacity_reached)
+    VALUES ('paused',2,false,NULL,false), ('offline',3,true,NULL,false), ('waiting',4,true,now() + interval '1 hour',false),
+      ('full',5,false,NULL,true)`);
+  for (const [name, account, status, due] of [
+    ['paused_move','paused','assigned',true], ['offline_move','offline','assigned',true],
+    ['reserved','offline','assigned',false], ['submitted','offline','joining',true],
+    ['moderated','offline','awaiting_approval',true], ['blocked','waiting','assigned',true], ['at_limit','full','assigned',true],
+  ]) {
+    await pool.query(`
+      INSERT INTO telegram_join_targets (target_kind, target_value, account, status, next_join_at)
+      VALUES ('username', $1, $2, $3, now() + CASE WHEN $4::boolean THEN -1 ELSE 1 END * interval '1 minute')`,
+      [name, account, status, due]);
+  }
+  assert.equal(await queue.processNext(), true);
+  assert.equal(await queue.processNext(), true);
+  assert.equal(await queue.processNext(), false);
+  assert.deepEqual(submissions, [['new','paused_move'], ['new','offline_move']]);
+});
+
+databaseTest('concurrent workers and an expired reservation send one request; transient errors back off and denials are final', async pool => {
+  const { online, outcomes, submissions, service } = fixture(pool);
+  online.set('one', '1');
+  const queue = service();
+  const item = await queue.add({ reference: '@single_flight' });
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  outcomes.set('single_flight', async () => {
+    entered.resolve();
+    await release.promise;
+    throw Object.assign(new Error(), { code: 'UNAVAILABLE', retryable: true });
+  });
+  const first = queue.processNext();
+  try {
+    await Promise.race([entered.promise, first]);
+    await pool.query('UPDATE telegram_join_targets SET next_join_at = now() WHERE id = $1', [item.id]);
+    await service().processNext();
+    assert.equal(submissions.length, 1);
+  } finally {
+    release.resolve();
+    await first;
+  }
+  const retry = await pool.query('SELECT join_failures, next_join_at > now() AS deferred FROM telegram_join_targets WHERE id = $1', [item.id]);
+  assert.deepEqual(retry.rows[0], { join_failures: 1, deferred: true });
+  assert.equal(await queue.processNext(), false);
+  outcomes.set('single_flight', () => { throw Object.assign(new Error(), { code: 'PERMISSION_DENIED', retryable: false }); });
+  await pool.query('UPDATE telegram_join_targets SET next_join_at = now() WHERE id = $1', [item.id]);
+  await service().processNext();
+  assert.equal((await queue.list()).targets[0].status, 'failed');
+  await pool.query('UPDATE telegram_join_targets SET next_join_at = now() WHERE id = $1', [item.id]);
+  assert.equal(await queue.processNext(), false);
+  assert.equal(submissions.length, 2);
+});
+
+databaseTest('inspection failures back off before assignment and an explicit retry keeps the original session', async pool => {
+  let failure = { code: 'UNAVAILABLE', retryable: true };
+  const inspected = [];
+  const joined = [];
+  const online = [{ accountName: 'reader', userId: '42' }];
+  const monitor = {
+    connectedSessions: () => online,
+    targetAccount(accountName) {
+      return {
+        userId: online.find(session => session.accountName === accountName).userId,
+        async inspect() {
+          inspected.push(accountName);
+          if (failure) throw Object.assign(new Error('sensitive'), failure);
+          return { status: 'not_joined', chatId: '-4142' };
+        },
+        async join() { joined.push(accountName); return { status: 'joined', chatId: '-4142' }; },
+      };
+    },
+  };
+  const queue = createTargetService({ pool, monitor });
+  const { id } = await queue.add({ reference: '@recover_later' });
+  const state = async () => (await queue.list()).targets[0];
+  const makeDue = () => pool.query('UPDATE telegram_join_targets SET next_join_at = now() WHERE id = $1', [id]);
+  await queue.processNext();
+  let row = await state();
+  assert.deepEqual([row.status, row.attemptCount, row.failureReason], ['pending', 1, 'temporary']);
+  assert.ok(Date.parse(row.nextAttemptAt) > Date.now());
+  assert.equal(await queue.processNext(), false);
+  failure = { code: 'RESOURCE_EXHAUSTED', retryAfterSeconds: 120, retryable: true };
+  await makeDue();
+  await queue.processNext();
+  row = await state();
+  assert.deepEqual([row.attemptCount, row.failureReason], [2, 'telegram_wait']);
+  assert.ok(Date.parse(row.nextAttemptAt) > Date.now() + 110000);
+  online.push({ accountName: 'secondary', userId: '43' });
+  assert.equal(await queue.processNext(), false);
+  assert.deepEqual(inspected, ['reader','reader']);
+  failure = { code: 'NOT_FOUND', retryable: false };
+  await pool.query("UPDATE telegram_accounts SET join_blocked_until = now() WHERE account = 'reader'");
+  await makeDue();
+  await queue.processNext();
+  row = await state();
+  assert.deepEqual([row.status, row.failureReason, row.accountName, row.nextAttemptAt],
+    ['failed', 'invalid_link', 'reader', undefined]);
+  assert.equal(await queue.processNext(), false);
+  assert.deepEqual(joined, []);
+  failure = null;
+  const retried = await queue.retry({ id });
+  assert.deepEqual([retried.id, retried.accountName, retried.failureReason], [id, 'reader', undefined]);
+  online.shift();
+  assert.equal(await queue.processNext(), false);
+  online.push({ accountName: 'reader', userId: '42' });
+  await queue.processNext();
+  assert.deepEqual(joined, ['reader']);
+  assert.equal((await state()).status, 'joined');
+});
+
+databaseTest('upgrading requeues historical failures once and only polls applications already sent', async pool => {
+  const { online, service, outcomes, submissions, members } = fixture(pool);
+  online.set('reader', '4');
+  const queue = service();
+  // This is a data-only migration. Seed the pre-upgrade queue, then run the actual startup migrator.
+  await pool.query("DELETE FROM schema_migrations WHERE filename = '017_retry_failed_joins.sql'");
+  await pool.query("INSERT INTO telegram_accounts (account,telegram_user_id,accepts_joins) VALUES ('reader',4,true)");
+  await pool.query(`INSERT INTO telegram_join_targets
+    (target_kind,target_value,account,status,chat_id,failure_reason,join_failures,next_join_at) VALUES
+    ('username','old_public','reader','failed',NULL,'failed',3,now() + interval '1 day'),
+    ('invite_hash','OldInvite',NULL,'failed',NULL,NULL,2,now() + interval '1 day'),
+    ('username','moderated','reader','awaiting_approval',-44,'temporary',2,now() + interval '1 day'),
+    ('username','poll_error','reader','failed',-45,'restricted',1,now()),
+    ('username','previously_joined','reader','joined',-46,NULL,0,now())`);
+  await pool.query("UPDATE telegram_join_targets SET approval_check_failed=true WHERE target_value='poll_error'");
+  await pool.query("UPDATE telegram_join_targets SET approval_requested_at=now() - interval '1 hour' WHERE target_value='moderated'");
+  const waitingRecord = () => pool.query("SELECT * FROM telegram_join_targets WHERE target_value='moderated'").then(result => result.rows[0]);
+  const waitingBefore = await waitingRecord();
+  await migrate(pool);
+  assert.deepEqual(await waitingRecord(), waitingBefore);
+  const targetStates = async () => new Map((await queue.list()).targets.map(row => [row.reference, row]));
+  const restored = await targetStates();
+  assert.equal(restored.get('@old_public').accountName, 'reader');
+  assert.equal(restored.get('https://t.me/+OldInvite').status, 'pending');
+  assert.equal(restored.get('@poll_error').status, 'awaiting_approval');
+  assert.equal(restored.get('@previously_joined').status, 'joined');
+
+  members.set('reader:moderated', '-44');
+  members.set('reader:poll_error', '-45');
+  outcomes.set('OldInvite', () => { throw Object.assign(new Error(), { code: 'NOT_FOUND' }); });
+  await pool.query("UPDATE telegram_join_targets SET next_join_at=now() WHERE status='awaiting_approval'");
+  for (let i = 0; i < 4; i++) assert.equal(await queue.processNext(), true);
+  assert.equal(await queue.processNext(), false);
+  assert.deepEqual(submissions.sort(), [['reader','OldInvite'], ['reader','old_public']]);
+  const results = await targetStates();
+  assert.equal(results.get('@moderated').status, 'joined');
+  assert.equal(results.get('@poll_error').status, 'joined');
+  assert.equal(results.get('@old_public').status, 'joined');
+  assert.equal(results.get('https://t.me/+OldInvite').failureReason, 'invalid_link');
+
+  await pool.query("INSERT INTO telegram_join_targets (target_kind,target_value,status) VALUES ('username','new_error','failed')");
+  await migrate(pool);
+  assert.equal(await service().processNext(), false);
+  const restarted = await targetStates();
+  assert.equal(restarted.get('@new_error').status, 'failed');
+  assert.equal(restarted.get('https://t.me/+OldInvite').status, 'failed');
+  assert.equal(submissions.length, 2);
+});
+
+databaseTest('a failed approval check keeps polling without a second application; newer terminal failures stay manual', async pool => {
+  const { monitor, online, service, submissions } = fixture(pool);
+  online.set('reader', '4');
+  await pool.query("INSERT INTO telegram_accounts (account,telegram_user_id,accepts_joins) VALUES ('reader',4,true)");
+  const { rows: [approval, legacy] } = await pool.query(`INSERT INTO telegram_join_targets
+    (target_kind,target_value,account,status,chat_id) VALUES
+    ('username','moderated','reader','awaiting_approval',-93),('username','old_error',NULL,'failed',NULL) RETURNING id`);
+  let approved = false;
+  const account = monitor.targetAccount;
+  monitor.targetAccount = name => ({ ...account(name), inspect: async ({ value }) => {
+    if (value === 'moderated' && !approved) throw Object.assign(new Error(), { code: 'PERMISSION_DENIED' });
+    return { status: value === 'moderated' ? 'joined' : 'not_joined', chatId: value === 'moderated' ? '-93' : '' };
+  } });
+  const queue = service();
+  await queue.processNext();
+  const waiting = (await queue.list()).targets.find(row => row.id === approval.id);
+  assert.equal(waiting.failureReason, 'restricted');
+  assert.equal(waiting.status, 'awaiting_approval');
+  assert.equal(waiting.nextAttemptAt, undefined);
+  assert.ok(Date.parse(waiting.nextCheckAt) > Date.now());
+  assert.equal(await queue.processNext(), false);
+  approved = true;
+  await assert.rejects(queue.retry(approval), { code: 'FAILED_PRECONDITION' });
+  await pool.query('UPDATE telegram_join_targets SET next_join_at=now() WHERE id=$1', [approval.id]);
+  await queue.processNext();
+  assert.deepEqual(submissions, []);
+  assert.equal((await queue.retry(legacy)).status, 'pending');
+  await queue.processNext();
+  assert.deepEqual(submissions, [['reader','old_error']]);
+  assert.ok((await queue.list()).targets.every(row => row.status === 'joined'));
+});
+
+databaseTest('a paused applicant tracks the original chat after a public name moves; only its post-request snapshot confirms approval', async pool => {
+  const peer = { chatId: '-894', title: 'Moderated', username: 'moderated', kind: 'group' };
+  const memberships = createMembershipStore(pool);
+  const { online, monitor, outcomes, submissions, service } = fixture(pool);
+  online.set('applicant', '1');
+  const originalAccount = monitor.targetAccount;
+  let resolvedPeer = peer.chatId;
+  let joined = false;
+  let inspections = 0;
+  monitor.targetAccount = name => ({ ...originalAccount(name), async inspect() {
+    assert.equal(name, 'applicant');
+    inspections++;
+    return { status: joined ? 'joined' : 'not_joined', chatId: resolvedPeer };
+  } });
+  outcomes.set('moderated', () => ({ status: 'awaiting_approval', chatId: peer.chatId }));
+  const queue = service();
+  const { id } = await queue.add({ reference: '@moderated' });
+  assert.equal(await queue.processNext(), true);
+  await setSessionParticipation(pool, monitor, { accountName: 'applicant', enabled: false });
+  online.set('writer', '2');
+  const state = async () => (await queue.list()).targets[0];
+  await memberships.replace('writer', '2', [peer]);
+  await memberships.replace('applicant', '1', [peer], '2001-01-01T00:00:00Z');
+  joined = true;
+  resolvedPeer = '-900';
+  await pool.query('UPDATE telegram_join_targets SET next_join_at = now() WHERE id = $1', [id]);
+  assert.equal(await queue.processNext(), true);
+  const waiting = await state();
+  assert.deepEqual([waiting.status, waiting.accountName, waiting.chatId], ['awaiting_approval', 'applicant', peer.chatId]);
+  assert.equal(waiting.nextAttemptAt, undefined);
+  assert.ok(Date.parse(waiting.nextCheckAt) > Date.now());
+
+  // Even a post-request snapshot can be old when the worker restarts.
+  await pool.query("UPDATE telegram_join_targets SET approval_requested_at=now() - interval '2 days', next_join_at=now() WHERE id=$1", [id]);
+  await pool.query("UPDATE telegram_membership_snapshots SET scan_started_at=now() - interval '1 day', synced_at=now() - interval '1 day' WHERE account='applicant'");
+  assert.equal(await queue.processNext(), true);
+  assert.equal((await state()).status, 'awaiting_approval');
+
+  // A newer snapshot of a different identity saved under the same name is also insufficient.
+  await memberships.replace('applicant', '99', [peer]);
+  await pool.query('UPDATE telegram_join_targets SET next_join_at = now() WHERE id = $1', [id]);
+  assert.equal(await queue.processNext(), true);
+  assert.equal((await state()).status, 'awaiting_approval');
+  const before = inspections;
+  await memberships.replace('applicant', '1', [peer]);
+  assert.equal(await service().processNext(), true);
+  assert.deepEqual([ (await state()).status, (await state()).chatId ], ['joined', peer.chatId]);
+  assert.equal(inspections, before);
+  assert.deepEqual(submissions, [['applicant', 'moderated']]);
+});
+
+databaseTest('an expired opaque invite preserves the submitted request across restarts and still observes flood waits', async pool => {
+  const { monitor, online, service, submissions, outcomes } = fixture(pool);
+  online.set('reader', '7');
+  const account = monitor.targetAccount;
+  let problem;
+  let approved = false;
+  let inspected = 0;
+  monitor.targetAccount = name => ({ ...account(name), async inspect() {
+    inspected++;
+    if (problem) throw problem;
+    return { status: approved ? 'joined' : 'not_joined', chatId: approved ? '-75' : '' };
+  } });
+  outcomes.set('Opaque', () => ({ status: 'awaiting_approval', chatId: '' }));
+  const { id } = await service().add({ reference: 'https://t.me/+Opaque' });
+  assert.equal(await service().processNext(), true);
+  const state = async () => (await service().list()).targets[0];
+  const due = () => pool.query('UPDATE telegram_join_targets SET next_join_at=now() WHERE id=$1', [id]);
+  for (const [code, reason] of [['NOT_FOUND','invalid_link'], ['UNAVAILABLE','temporary'], ['RESOURCE_EXHAUSTED','telegram_wait']]) {
+    problem = Object.assign(new Error(), { code, retryable: code !== 'NOT_FOUND', retryAfterSeconds: code === 'RESOURCE_EXHAUSTED' ? 3600 : undefined });
+    await due();
+    assert.equal(await service().processNext(), true);
+    assert.deepEqual([(await state()).status, (await state()).chatId, (await state()).failureReason], ['awaiting_approval', '', reason]);
+    assert.ok(Date.parse((await state()).nextCheckAt) > Date.now());
+    assert.equal((await state()).nextAttemptAt, undefined);
+    assert.equal(await service().processNext(), false);
+  }
+  const before = inspected;
+  await due();
+  assert.equal(await service().processNext(), false);
+  assert.equal(inspected, before);
+  await pool.query("UPDATE telegram_accounts SET join_blocked_until=now() WHERE account='reader'");
+  problem = null;
+  approved = true;
+  // A second opaque reference can already own the unique peer reservation.
+  await pool.query(`INSERT INTO telegram_join_targets (target_kind,target_value,account,status,chat_id)
+    VALUES ('username','another_ref','reader','joined',-75)`);
+  assert.equal(await service().processNext(), true);
+  const completed = (await service().list()).targets.find(row => row.id === id);
+  assert.deepEqual([completed.status, completed.chatId], ['already_member', '-75']);
+  assert.deepEqual(submissions, [['reader','Opaque']]);
+});
+
+databaseTest('a private invite revealing a reserved peer before approval retains its identity after the invite expires', async pool => {
+  const { monitor, online, service, submissions, outcomes } = fixture(pool);
+  online.set('reader', '7');
+  const peer = { chatId: '-77', title: 'Moderated', kind: 'group', username: '' };
+  let inspectedId = '';
+  const account = monitor.targetAccount;
+  monitor.targetAccount = name => ({ ...account(name), async inspect() {
+    assert.notEqual(inspectedId, null, 'a fresh snapshot can confirm the recorded peer without inspecting the expired invite');
+    return { status: 'not_joined', chatId: inspectedId };
+  } });
+  const queue = service();
+  outcomes.set('Peek', () => ({ status: 'awaiting_approval', chatId: '' }));
+  const { id } = await queue.add({ reference: 'https://t.me/+Peek' });
+  assert.equal(await queue.processNext(), true);
+  await pool.query(`INSERT INTO telegram_join_targets (target_kind,target_value,account,status,chat_id)
+    VALUES ('username','previous_name','reader','joined',-77)`);
+  inspectedId = peer.chatId;
+  await pool.query('UPDATE telegram_join_targets SET next_join_at=now() WHERE id=$1', [id]);
+  assert.equal(await queue.processNext(), true);
+  const state = async () => (await queue.list()).targets.find(t => t.id === id);
+  assert.deepEqual([(await state()).status, (await state()).chatId], ['awaiting_approval', peer.chatId]);
+  inspectedId = null;
+  await createMembershipStore(pool).replace('reader', '7', [peer]);
+  assert.equal(await service().processNext(), true);
+  assert.deepEqual([(await state()).status, (await state()).chatId], ['already_member', peer.chatId]);
+  assert.deepEqual(submissions, [['reader', 'Peek']]);
+});
+
+async function membershipFixture(pool) {
+  const state = { holderOnline: false, ready: true, joins: [] };
+  await pool.query(`INSERT INTO telegram_accounts (account, telegram_user_id, accepts_joins)
+    VALUES ('writer', 11, true), ('holder', 22, false)`);
+  const store = createMembershipStore(pool);
+  await store.replace('writer', '11', []);
+  await store.replace('holder', '22', [
+    { chatId: '-451', title: 'Public channel', kind: 'channel', username: 'Known_Public' },
+    { chatId: '-721', title: 'Private group', kind: 'group', username: '' },
+  ]);
+  const monitor = {
+    connectedSessions() {
+      const online = [{ accountName: 'writer', userId: '11' }];
+      if (state.holderOnline) online.push({ accountName: 'holder', userId: '22' });
+      return online;
+    },
+    targetAccount(accountName) {
+      assert.ok(accountName === 'writer' || (accountName === 'holder' && state.holderOnline));
+      return {
+        userId: accountName === 'holder' ? '22' : '11',
+        async inspect({ kind, value }) {
+          const member = accountName === 'holder' && value !== 'new_public';
+          const chatId = kind === 'invite_hash' ? (member ? '-721' : '')
+            : value === 'new_public' ? '-901' : '-451';
+          return { status: member ? 'joined' : 'not_joined', chatId };
+        },
+        async join({ value }) {
+          state.joins.push([accountName, value]);
+          return { status: 'joined', chatId: '-901' };
+        },
+      };
+    },
+  };
+  const queue = createTargetService({ pool, monitor, isReadyForAssignment: () => state.ready,
+    listSavedSessions: async () => ['writer', 'holder'] });
+  return { queue, state, get: async id => (await queue.list()).targets.find(target => target.id === id) };
+}
+
+databaseTest('import recognizes an offline owner by username and a second public alias by chat ID before joining', async pool => {
+  const { queue, state, get } = await membershipFixture(pool);
+  const known = await queue.add({ reference: 't.me/KNOWN_Public' });
+  assert.equal(known.status, 'already_member');
+  assert.equal(known.accountName, 'holder');
+  assert.equal(known.chatId, '-451');
+  assert.equal((await queue.add({ reference: '@known_public' })).id, known.id);
+  const alias = await queue.add({ reference: '@alternate_name' });
+  await queue.processNext();
+  const covered = await get(alias.id);
+  assert.deepEqual([covered.status, covered.accountName, covered.chatId], ['already_member', 'holder', '-451']);
+  assert.deepEqual(state.joins, []);
+
+  state.ready = false;
+  const fresh = await queue.add({ reference: '@new_public' });
+  await queue.processNext();
+  const waiting = await get(fresh.id);
+  assert.deepEqual([waiting.status, waiting.accountName], ['pending', '']);
+  assert.deepEqual(state.joins, []);
+  state.ready = true;
+  await queue.processNext();
+  await queue.processNext();
+  assert.equal((await get(fresh.id)).status, 'joined');
+  assert.deepEqual(state.joins, [['writer', 'new_public']]);
+});
+
+databaseTest('an opaque invitation remains unassigned until its offline owner can confirm membership', async pool => {
+  const { queue, state, get } = await membershipFixture(pool);
+  const invite = await queue.add({ reference: 't.me/+SeCrEt' });
+  await queue.processNext();
+  const waiting = await get(invite.id);
+  assert.deepEqual([waiting.status, waiting.accountName], ['pending', '']);
+  assert.deepEqual(state.joins, []);
+
+  state.holderOnline = true;
+  await pool.query('UPDATE telegram_join_targets SET next_join_at = now() WHERE id = $1', [invite.id]);
+  await queue.processNext();
+  const covered = await get(invite.id);
+  assert.deepEqual([covered.status, covered.accountName, covered.chatId], ['already_member', 'holder', '-721']);
+  assert.deepEqual(state.joins, []);
+  const { rows } = await pool.query("SELECT accepts_joins FROM telegram_accounts WHERE account = 'holder'");
+  assert.equal(rows[0].accepts_joins, false);
+});
+
+databaseTest('an offline session that joined after its last empty snapshot can own an opaque invite', async pool => {
+  const { queue, state, get } = await membershipFixture(pool);
+  const store = createMembershipStore(pool);
+  await store.replace('holder', '22', []);
+  await pool.query(`INSERT INTO telegram_join_targets
+    (target_kind, target_value, status, account, chat_id, membership_observed_at)
+    VALUES ('username', 'just_joined', 'joined', 'holder', -721, clock_timestamp())`);
+  const invite = await queue.add({ reference: 't.me/+AnotherInvite' });
+  await queue.processNext();
+  assert.deepEqual([(await get(invite.id)).status, (await get(invite.id)).accountName], ['pending', '']);
+  assert.deepEqual(state.joins, []);
+});
