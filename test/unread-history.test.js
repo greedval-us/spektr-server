@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Api, Logger, TelegramClient, utils } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
+import { createCapturePolicy } from '../src/capture/policy.js';
+import { createMessageCollector } from '../src/collector.js';
+import { createDiscussionUpdates } from '../src/telegram/discussion-updates.js';
+import { createMessageHandler } from '../src/telegram/incoming-messages.js';
 import { createUnreadHistory } from '../src/telegram/unread-history.js';
 import { createRequestScheduler } from '../src/telegram/request-scheduler.js';
 
@@ -71,6 +75,30 @@ function fixture({ rows, chats, messages = [], participant, intercept, scanOptio
     processMessage: async m => { saved.push([utils.getPeerId(m.peerId), m.id]); } };
   return { client, scan: createUnreadHistory(client, scanOptions), options, saved, reads, calls };
 }
+
+test('a comment replayed through group history still obeys the linked channel pause and scenario', async () => {
+  const chat = new Api.Channel({ id: 777n, accessHash: 7n, date: 1, megagroup: true });
+  const entry = { name: 'reader', userId: '923', discussions: createDiscussionUpdates() };
+  const channelId = utils.getPeerId(channel);
+  entry.discussions.rememberThread({ channelId, postId: '9', discussionChatId: utils.getPeerId(chat), rootId: '40' });
+  for (const paused of [true, false]) {
+    const capture = createCapturePolicy([
+      { account: entry.name, userId: entry.userId, chatId: channelId, paused, collectionId: '1', minPriority: 3 },
+    ]);
+    const saved = [];
+    const collector = createMessageCollector({ capture, loadRules: async () => [
+      { kind: 'phrase', value: 'comment', collectionId: '1', priority: 4 },
+      { kind: 'phrase', value: 'comment', collectionId: '2', priority: 5 },
+    ], saveMessage: (message, matches) => saved.push([message.details.discussion?.commentUrl, matches.map(m => m.priority)]) });
+    await collector.refreshRules();
+    const handler = createMessageHandler({ onMessage: collector.receive, shouldRead: collector.hasRules, isStopping: () => false });
+    const comment = msg(chat, 61, 501, { message: 'comment',
+      replyTo: new Api.MessageReplyHeader({ replyToMsgId: 52, replyToTopId: 40 }) });
+    const f = fixture({ rows: [row(chat, 60, 61)], chats: [chat], messages: [comment] });
+    await f.scan({ ...f.options, processMessage: message => handler.processMessage(entry, message) });
+    assert.deepEqual(saved, paused ? [] : [['https://t.me/c/1987654321/9?comment=61', [4]]]);
+  }
+});
 
 test('paused chats keep their unread cursor, including a pause during a page', async () => {
   let enabled = false;

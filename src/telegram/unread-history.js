@@ -2,7 +2,8 @@ import { utils } from 'teleproto';
 import { discussionSchedule, telegramRpc } from '../config/telegram.js';
 import { scanDiscussionFeed } from './discussion-feed.js';
 import { safeError } from './group-errors.js';
-import { unreadDialogs, readUnreadPage } from './unread-pages.js';
+import { unreadDialogs } from './unread-dialogs.js';
+import { readUnreadPage } from './unread-pages.js';
 
 async function readInRounds(dialogs, { discussionOrder, discussionPagesPerSweep, readPage, check }) {
   for (const id of discussionOrder) {
@@ -45,7 +46,7 @@ function pacedRequests(client, pause, check) {
     check();
     await pause();
     check();
-    const result = await run();
+    const result = await (client.withDispatchCheck ? client.withDispatchCheck(check, run) : run());
     check();
     return result;
   }

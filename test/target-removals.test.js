@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { Api } from 'teleproto';
+import { createCaptureService } from '../src/capture/service.js';
 import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
 import { removeSessionData } from '../src/db/remove-session.js';
@@ -54,7 +55,9 @@ test('removing a target cancels only its aliases, waits for Telegram and invalid
   let online = [];
   let approved = false;
   const attempts = [];
-  const targets = createTargetService({ pool, monitor: {
+  const capture = createCaptureService(pool);
+  await capture.assign({ ...reader, chatIds: [peer.chatId], paused: true });
+  const targets = createTargetService({ pool, onMembershipsChanged: capture.refresh, monitor: {
     connectedSessions: () => online,
     targetAccount(name) {
       assert.equal(name, reader.accountName);
@@ -85,8 +88,10 @@ test('removing a target cancels only its aliases, waits for Telegram and invalid
   assert.deepEqual((await targets.list()).targets.map(row => [row.accountName,row.status]), [['other','already_member'],['reader','removing']]);
   await assert.rejects(targets.add({ reference: '@club' }), { code: 'FAILED_PRECONDITION' });
   online = [reader];
+  assert.equal(capture.canRead(reader.accountName, reader.userId, peer.chatId), false);
   assert.equal(await targets.processNext(), true);
   assert.deepEqual(attempts, ['-707']);
+  assert.equal(capture.canRead(reader.accountName, reader.userId, peer.chatId), true);
   assert.deepEqual(await targets.remove({ id }), { id,status:'removed' });
   await memberships.replace('reader','11',[peer,owned], oldScan);
   assert.deepEqual((await memberships.list({ accountName:'reader' })).memberships.map(m => m.chatId), ['-808']);

@@ -1,17 +1,8 @@
 import { phraseKey } from '../rules/index.js';
 import { ruleCatalogLimits, telegramPages } from '../config/telegram.js';
-import { isPositiveId, isRulePriority } from '../validation.js';
-
-function failure(code) {
-  return Object.assign(new Error(code), { code });
-}
-
-function positiveId(id) {
-  if (!isPositiveId(id)) {
-    throw failure('INVALID_ARGUMENT');
-  }
-  return id;
-}
+import { failure } from '../errors.js';
+import { positiveId } from '../request-validation.js';
+import { isRulePriority } from '../validation.js';
 
 function optionalId(id) {
   return id === undefined || id === '' ? null : positiveId(id);

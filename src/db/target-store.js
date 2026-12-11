@@ -1,5 +1,6 @@
 import { telegramPages } from '../config/telegram.js';
-import { failure, positiveId } from '../targets/model.js';
+import { failure } from '../errors.js';
+import { positiveId } from '../request-validation.js';
 import { clearance } from './join-queue.js';
 import { transaction } from './pool.js';
 import { withSessionLocks } from './session-locks.js';

@@ -81,7 +81,7 @@ export function createGuardedLogin(pool, { directory, recordError }) {
     const attempt = randomUUID();
     // A short claim spans the interactive challenge without holding a pool connection.
     // Allow the client time to destroy its transport after the login deadline.
-    const leaseSeconds = Math.ceil(telegramConfig.loginTimeoutMs / 1000) + 30;
+    const leaseSeconds = Math.ceil(telegramConfig.loginTimeoutMs / 1000) + telegramConfig.loginLeaseGraceSeconds;
     const { rowCount } = await query(`
       INSERT INTO telegram_login_guards (phone_key, attempt_id, next_at)
       VALUES ($1, $2, clock_timestamp() + $3 * interval '1 second')

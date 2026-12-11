@@ -44,19 +44,22 @@ function options() {
 test('capture management authenticates every method and preserves explicit reset and pause fields', async t => {
   const calls = [];
   const client = await serve(t, { capture: {
-    list: () => ({ scenarios: [{ id: '7', name: 'Высокий', minPriority: 4, collectionId: '11', usageCount: 2 }] }),
+    list: () => ({ scenarios: [{ id: '7', name: 'Высокий', minPriority: 4, collectionId: '11', usageCount: 2, version: '4' }] }),
+    get: input => ({ memberships: input.chatIds.map(chatId => ({ chatId, paused: true })) }),
     save: input => { calls.push(input.minPriority); return { ...input, id: '7' }; },
     assign: input => { calls.push([input.userId, input.chatIds, input.paused, input.scenarioId]); return {}; },
     remove: input => { calls.push(input.id); return {}; },
   } });
   const rpc = (method, data, auth = metadata) => new Promise((resolve, reject) =>
     client[method](data, auth, options(), (error, reply) => error ? reject(error) : resolve(reply)));
-  for (const method of ['listCaptureScenarios', 'saveCaptureScenario', 'deleteCaptureScenario', 'setChatCapture']) {
+  for (const method of ['listCaptureScenarios', 'saveCaptureScenario', 'deleteCaptureScenario', 'getChatCapture', 'setChatCapture']) {
     await assert.rejects(rpc(method, {}, new grpc.Metadata()), { code: grpc.status.UNAUTHENTICATED });
   }
   assert.equal((await rpc('listCaptureScenarios', {})).scenarios[0].usageCount, 2);
+  assert.equal((await rpc('listCaptureScenarios', {})).scenarios[0].version, '4');
   await rpc('saveCaptureScenario', { name: 'Новый', collectionId: '11', minPriority: 0 });
   const identity = { userId: '9007199254740993', accountName: 'reader', chatIds: ['-12'] };
+  assert.equal((await rpc('getChatCapture', identity)).memberships[0].paused, true);
   await rpc('setChatCapture', { ...identity, paused: false, scenarioId: '' });
   await rpc('setChatCapture', { ...identity, paused: true });
   await rpc('deleteCaptureScenario', { id: '7' });

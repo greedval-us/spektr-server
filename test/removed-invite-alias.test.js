@@ -3,12 +3,29 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
+import { reconcileRemovedJoin } from '../src/db/target-removals/reconciliation.js';
 import { createTargetService } from '../src/db/targets.js';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const reader = { accountName: 'reader', userId: '11' };
 const other = { accountName: 'other', userId: '12' };
 const chatId = '-900';
+
+test('a failed late departure insert rolls back the alias deletion on the locked connection', async () => {
+  const error = new Error('write failed');
+  const commands = [];
+  const stale = { id: '7', account: 'reader', telegram_user_id: '11', status: 'joining',
+    target_kind: 'invite_hash', target_value: 'Alias', same_account: true, wanted: false,
+    title: 'Group', withdrawal: '2026-01-01T00:00:00Z' };
+  const client = { async query(sql) {
+    const command = sql.trim().split(/\s+/)[0];
+    commands.push(command);
+    if (command === 'SELECT') return { rows: commands.length === 1 ? [stale] : [] };
+    if (command === 'INSERT') throw error;
+  } };
+  await assert.rejects(reconcileRemovedJoin(client, '7', chatId, 'joined', true), cause => cause === error);
+  assert.deepEqual(commands, ['SELECT', 'BEGIN', 'DELETE', 'SELECT', 'INSERT', 'ROLLBACK']);
+});
 
 async function fixture(t) {
   const schema = 'test_late_alias_' + randomUUID().replaceAll('-', '');

@@ -1,6 +1,6 @@
+import { maxMatchViewIds } from '../config/telegram.js';
+import { failure } from '../errors.js';
 import { isPositiveId } from '../validation.js';
-
-const maxMatchViewIds = 100;
 
 const countQuery = `
   SELECT count(*)::text AS count
@@ -19,7 +19,7 @@ export function createMatchViews(pool) {
     async mark(viewer, request) {
       const ids = request?.ids;
       if (!Array.isArray(ids) || ids.length > maxMatchViewIds || !ids.every(isPositiveId)) {
-        throw Object.assign(new Error('Invalid match view IDs'), { code: 'INVALID_ARGUMENT' });
+        throw failure('INVALID_ARGUMENT', 'Invalid match view IDs');
       }
       if (ids.length) {
         await pool.query(`

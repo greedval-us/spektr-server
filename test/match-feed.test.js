@@ -99,6 +99,17 @@ test('pages captures once, searches sources and snapshots literally and returns 
     const [publicComment] = (await feed.list({ kind: 'comment' })).items;
     assert.equal(publicComment.postUrl, 'https://t.me/city_news/7');
     assert.equal(publicComment.commentUrl, 'https://t.me/city_news/7?comment=9');
+    // The SQL lookup and the link builder must accept the same canonical signed IDs.
+    const channelId = '-1001234567890123456';
+    await pool.query('UPDATE telegram_memberships SET chat_id=$1 WHERE chat_id=-100456', [channelId]);
+    await pool.query(`UPDATE captured_messages
+      SET message_details=jsonb_set(message_details, '{discussion,channelId}', to_jsonb($1::text))
+      WHERE account='secondary'`, [channelId]);
+    assert.equal((await feed.list({ kind: 'comment' })).items[0].postUrl, 'https://t.me/city_news/7');
+    await pool.query(`UPDATE captured_messages
+      SET message_details=jsonb_set(message_details, '{discussion,channelId}', to_jsonb($1::text))
+      WHERE account='secondary'`, [channelId + '0']);
+    assert.equal((await feed.list({ kind: 'comment' })).items[0].postUrl, '');
   } finally {
     await pool.end();
     await admin.query(`DROP SCHEMA ${schema} CASCADE`);

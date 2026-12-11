@@ -1,44 +1,31 @@
-import { isPositiveId } from '../validation.js';
-import { validateAccountName } from '../config/index.js';
+import { membershipCapture, membershipFilters } from '../config/membership-filters.js';
 import { captureLimits, telegramPages } from '../config/telegram.js';
+import { failure } from '../errors.js';
+import { positiveId, requireAccountName } from '../request-validation.js';
+import { isNegativeId } from '../validation.js';
 import { transaction } from './pool.js';
 import { coverTarget, recheckImportedTargets } from './target-coverage.js';
 
-function invalidArgument() {
-  return Object.assign(new Error('Invalid membership list argument.'), { code: 'INVALID_ARGUMENT' });
-}
+const invalidList = 'Invalid membership list argument.';
 
-function checkAccount(accountName) {
-  try {
-    validateAccountName(accountName);
-  } catch {
-    throw invalidArgument();
-  }
-}
-
-function checkUserId(userId) {
-  if (!isPositiveId(userId)) {
-    throw invalidArgument();
-  }
-}
-
-export function createMembershipStore(pool) {
+export function createMembershipStore(pool, { onMembershipsChanged } = {}) {
   async function identify(accountName, userId) {
-    checkAccount(accountName);
-    checkUserId(userId);
+    requireAccountName(accountName, invalidList);
+    positiveId(userId, invalidList);
     const result = await pool.query(`
       WITH removed AS (
-        DELETE FROM telegram_membership_snapshots WHERE account = $1 AND telegram_user_id <> $2
+        DELETE FROM telegram_membership_snapshots WHERE account = $1 AND telegram_user_id <> $2 RETURNING 1
       )
-      SELECT clock_timestamp()::text AS started_at`, [accountName, userId]);
+      SELECT clock_timestamp()::text AS started_at, EXISTS (SELECT FROM removed) AS removed`, [accountName, userId]);
+    if (result.rows[0].removed) await onMembershipsChanged?.(accountName);
     return result.rows[0].started_at;
   }
 
   async function replace(accountName, userId, memberships, startedAt = null) {
-    checkAccount(accountName);
-    checkUserId(userId);
-    if (!Array.isArray(memberships)) throw invalidArgument();
-    return transaction(pool, async client => {
+    requireAccountName(accountName, invalidList);
+    positiveId(userId, invalidList);
+    if (!Array.isArray(memberships)) throw failure('INVALID_ARGUMENT', invalidList);
+    const published = await transaction(pool, async client => {
       await lockMembershipPublication(client, accountName);
       if (startedAt && (await client.query(`SELECT 1 FROM telegram_membership_snapshots
         WHERE account=$1 AND telegram_user_id=$2 AND last_conflict_exit_at >= $3::timestamptz`,
@@ -80,16 +67,18 @@ export function createMembershipStore(pool) {
       await recheckImportedTargets(client, accountName);
       return true;
     });
+    if (published) await onMembershipsChanged?.(accountName);
+    return published;
   }
 
   async function list({ accountName, userId, beforeId = '', limit = 0, search = '', kind = '', capture = '' } = {}) {
-    checkAccount(accountName);
-    if (userId !== undefined) checkUserId(userId);
-    if (beforeId !== '' && (typeof beforeId !== 'string' || !/^-[1-9]\d{0,18}$/.test(beforeId) ||
-        BigInt(beforeId) < -9223372036854775808n)) throw invalidArgument();
-    if (!Number.isInteger(limit) || limit < 0 || limit > telegramPages.maxSize) throw invalidArgument();
-    if (typeof search !== 'string' || !search.isWellFormed() || search.includes('\0') || search.length > captureLimits.searchLength ||
-        !['', 'group', 'channel'].includes(kind) || !['', 'default', 'paused', 'scenario'].includes(capture)) throw invalidArgument();
+    requireAccountName(accountName, invalidList);
+    if (userId !== undefined) positiveId(userId, invalidList);
+    if ((beforeId !== '' && !isNegativeId(beforeId)) || !Number.isInteger(limit) || limit < 0 || limit > telegramPages.maxSize ||
+        typeof search !== 'string' || !search.isWellFormed() || search.includes('\0') || search.length > captureLimits.searchLength ||
+        !membershipFilters.kind.includes(kind) || !membershipFilters.capture.includes(capture)) {
+      throw failure('INVALID_ARGUMENT', invalidList);
+    }
     const size = limit || telegramPages.defaultSize;
     const result = await pool.query(`
       SELECT s.synced_at, s.telegram_user_id, page.*
@@ -104,8 +93,9 @@ export function createMembershipStore(pool) {
           AND ($5 = '' OR strpos(lower(concat_ws(chr(10), m.title, '@' || m.username, m.chat_id::text, p.name)
             COLLATE pg_catalog.pg_c_utf8), lower($5 COLLATE pg_catalog.pg_c_utf8)) > 0)
           AND ($6 = '' OR m.kind = $6)
-          AND ($7 = '' OR ($7 = 'default' AND c.account IS NULL) OR ($7 = 'paused' AND c.paused)
-            OR ($7 = 'scenario' AND c.scenario_id IS NOT NULL))
+          AND ($7 = '' OR ($7 = '${membershipCapture.default}' AND c.account IS NULL)
+            OR ($7 = '${membershipCapture.paused}' AND c.paused)
+            OR ($7 = '${membershipCapture.scenario}' AND c.scenario_id IS NOT NULL))
         ORDER BY m.chat_id DESC LIMIT $4
       ) page ON true
       WHERE s.account = $1 AND ($2::bigint IS NULL OR s.telegram_user_id = $2)

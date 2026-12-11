@@ -1,4 +1,5 @@
 import { Api, utils } from 'teleproto';
+import { pendingDiscussionCheck } from './discussion-updates.js';
 import { captureMessageDetails, excludesCapture } from './message-dto.js';
 import { dialogMembership } from './targets.js';
 
@@ -28,10 +29,13 @@ export function createMessageHandler({ onMessage, shouldRead, isStopping }) {
   const pending = new Set();
 
   function processMessage(entry, message, discussion) {
-    if (entry.discussions?.isProtectedSource(discussion ?? entry.discussions.liveOrigin(message))) return;
+    // Only a fresh discussion scan verifies access through the channel.
+    // A cached link adds context to a group message after its own access checks.
     const chat = message.chat;
-    if (!discussion && chat && !dialogMembership(chat)) return;
+    if (!discussion && chat && (!dialogMembership(chat) || chat.bannedRights?.viewMessages)) return;
     if (!discussion && chat instanceof Api.Channel && !chat.min && chat.date > message.date) return;
+    discussion ??= entry.discussions?.liveOrigin(message);
+    if (discussion === pendingDiscussionCheck || entry.discussions?.isProtectedSource(discussion)) return;
     const normalized = normalizeMessage(entry.name, message);
     if (!normalized) return;
     if (discussion) {
@@ -50,10 +54,7 @@ export function createMessageHandler({ onMessage, shouldRead, isStopping }) {
     try {
       if (!isGroupMessage(message)) return;
       work = entry.verified.promise.then(accepted => {
-        if (!accepted) return;
-        const origin = shouldRead() && message.chat && dialogMembership(message.chat)
-          ? entry.discussions?.liveOrigin(message) : undefined;
-        return processMessage(entry, message, origin);
+        if (accepted && shouldRead()) return processMessage(entry, message);
       });
       pending.add(work);
       await work;

@@ -2,6 +2,8 @@ export const telegramConfig = Object.freeze({
   connectionRetries: 3,
   maxConcurrentRestores: 2,
   loginTimeoutMs: 5 * 60_000,
+  loginLeaseGraceSeconds: 30,
+  maxFloodWaitSeconds: 2_147_483_647,
   maxAccountNameLength: 64,
   maxPhoneNumberBytes: 64,
   maxChallengeAnswerBytes: 4 * 1024,
@@ -12,6 +14,9 @@ export const telegramConfig = Object.freeze({
 });
 
 export const telegramPages = Object.freeze({ defaultSize: 50, maxSize: 100 });
+
+export const matchKinds = Object.freeze({ message: 'message', comment: 'comment' });
+export const maxMatchViewIds = 100;
 
 export const captureLimits = Object.freeze({ scenarioName: 80, searchLength: 128, maxChats: 100 });
 
@@ -53,6 +58,7 @@ export const joinWorkerSchedule = Object.freeze({
 export const joinAttemptIntervalSeconds = 75 * 60;
 
 export const unreadSchedule = Object.freeze({
+  pageSize: 100,
   sweepMs: 5 * 60_000,
   minimumSweepGapMs: 60_000,
   requestGapMs: 1_000,
@@ -70,4 +76,5 @@ export const discussionSchedule = Object.freeze({
   commentsPerPage: 100,
   maxPendingPostUpdates: 256,
   maxRecentThreads: 512,
+  maxCachedRoots: 512,
 });

@@ -1,0 +1,54 @@
+import { lockMembershipPublication } from '../memberships.js';
+import { withSessionLocks } from '../session-locks.js';
+import { transactionOnClient } from './transaction.js';
+
+async function complete(client, job, chatId) {
+  await lockMembershipPublication(client, job.account);
+  await client.query(`UPDATE telegram_target_removals SET status = 'removed', finished_at = clock_timestamp(),
+    chat_id = $2 WHERE id = $1`, [job.id, chatId]);
+  await client.query(`DELETE FROM telegram_memberships m USING telegram_membership_snapshots s
+    WHERE m.account = $1 AND m.chat_id = $2 AND s.account = m.account AND s.telegram_user_id = $3`,
+  [job.account, chatId, job.telegram_user_id]);
+}
+
+function removalStore(client, job) {
+  return {
+    saveChatId(chatId) {
+      return client.query('UPDATE telegram_target_removals SET chat_id = $2 WHERE id = $1', [job.id, chatId]);
+    },
+    clearApproval() {
+      return client.query('UPDATE telegram_target_removals SET check_approval = false WHERE id = $1', [job.id]);
+    },
+    complete(chatId) {
+      return transactionOnClient(client, () => complete(client, job, chatId));
+    },
+    async reschedule({ status, delay, reason, blockAccount }) {
+      if (blockAccount) {
+        await client.query(`UPDATE telegram_accounts SET join_blocked_until = greatest(join_blocked_until, now() + $2 * interval '1 second')
+          WHERE account = $1`, [job.account, delay]);
+      }
+      await client.query(`UPDATE telegram_target_removals SET status = $2, failure_reason = $4,
+        next_attempt_at = now() + $3 * interval '1 second' WHERE id = $1`, [job.id, status, delay, reason]);
+    },
+  };
+}
+
+export async function withNextRemoval(pool, online, run) {
+  const { rows: [candidate] } = await pool.query(`SELECT r.id,r.account FROM telegram_target_removals r
+    JOIN unnest($1::text[], $2::bigint[]) sessions(name,uid) ON r.account=sessions.name
+    LEFT JOIN telegram_accounts a ON a.account=r.account
+    WHERE r.status='removing' AND r.next_attempt_at <= now()
+      AND (r.telegram_user_id<>sessions.uid OR a.join_blocked_until IS NULL OR a.join_blocked_until <= now())
+    ORDER BY r.next_attempt_at,r.id LIMIT 1`, [online.map(s => s.accountName), online.map(s => s.userId)]);
+  if (!candidate) return false;
+  return withSessionLocks(pool, async (client, _lock, tryLock) => {
+    if (!await tryLock(':spektr-account:' + candidate.account)) return false;
+    const { rows: [job] } = await client.query(`SELECT r.* FROM telegram_target_removals r WHERE r.id = $1
+      AND r.status='removing' AND r.next_attempt_at <= now() AND NOT EXISTS (
+        SELECT 1 FROM telegram_accounts a WHERE a.account=r.account AND a.telegram_user_id=r.telegram_user_id
+        AND a.join_blocked_until > now())`, [candidate.id]);
+    if (!job) return false;
+    await run(job, removalStore(client, job), client.signal);
+    return true;
+  });
+}

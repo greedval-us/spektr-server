@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { safeError } from '../src/telegram/group-errors.js';
+import { effectiveFloodWaitSeconds } from '../src/telegram/flood-wait.js';
+import { floodWait, safeError } from '../src/telegram/group-errors.js';
+
+test('FloodWait preserves valid raw seconds and converts exceptional waits to enforceable pauses', () => {
+  for (const [error, raw, pause] of [
+    [{ errorMessage: 'FLOOD_WAIT_0' }, 0, 1],
+    [{ errorMessage: 'FLOOD_WAIT_2147483647' }, 2_147_483_647, 2_147_483_647],
+    [{ errorMessage: 'FLOOD_WAIT_2147483648' }, undefined, 2_147_483_647],
+    [{ code: 429 }, undefined, 60],
+  ]) {
+    const wait = floodWait(error);
+    assert.equal(wait.retryAfterSeconds, raw);
+    assert.equal(effectiveFloodWaitSeconds(wait), pause);
+  }
+});
 
 test('known Telegram reasons take precedence over fallback codes and never expose raw error text', () => {
   for (const [errorMessage, code, reason] of [

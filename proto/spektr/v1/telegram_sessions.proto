@@ -32,6 +32,7 @@ service TelegramSessions {
   rpc ListCaptureScenarios(EmptyRequest) returns (CaptureCatalog);
   rpc SaveCaptureScenario(SaveCaptureScenarioRequest) returns (CaptureScenario);
   rpc DeleteCaptureScenario(CaptureScenarioKey) returns (EmptyRequest);
+  rpc GetChatCapture(ChatCaptureSelection) returns (SelectedMemberships);
   rpc SetChatCapture(ChatCaptureRequest) returns (EmptyRequest);
   rpc SetParticipation(ParticipationRequest) returns (SessionInfo);
   rpc PreviewSessionCleanup(ConnectSessionRequest) returns (CleanupPreview);
@@ -216,6 +217,7 @@ message MembershipInfo {
   optional bool paused = 5;
   optional string scenario_id = 6;
   optional string scenario_name = 7;
+  optional string scenario_version = 8;
 }
 
 message SessionMembershipRequest {
@@ -244,6 +246,7 @@ message MembershipPage {
 
 message CaptureScenarioKey {
   string id = 1;
+  string version = 2;
 }
 
 message SaveCaptureScenarioRequest {
@@ -251,6 +254,8 @@ message SaveCaptureScenarioRequest {
   string name = 2;
   string collection_id = 3;
   optional int32 min_priority = 4;
+  // Empty for creation. Use the revision returned by the server for edits.
+  string version = 5;
 }
 
 message CaptureScenario {
@@ -259,11 +264,29 @@ message CaptureScenario {
   string collection_id = 3;
   int32 min_priority = 4;
   uint32 usage_count = 5;
+  string version = 6;
 }
 
 message CaptureCatalog {
   repeated CaptureScenario scenarios = 1;
   repeated RuleCollection collections = 2;
+}
+
+message ChatCaptureSelection {
+  string account_name = 1;
+  string user_id = 2;
+  repeated string chat_ids = 3;
+}
+
+message SelectedMemberships {
+  // In request order. Chats that are no longer members are omitted.
+  repeated MembershipInfo memberships = 1;
+}
+
+message ChatCaptureState {
+  string chat_id = 1;
+  bool paused = 2;
+  string scenario_id = 3;
 }
 
 message ChatCaptureRequest {
@@ -273,6 +296,10 @@ message ChatCaptureRequest {
   optional bool paused = 4;
   // Omitted fields keep each chat's setting. An explicit empty ID resets its scenario.
   optional string scenario_id = 5;
+  // If present, one per chat in chat_ids order. Reject the whole batch on conflict.
+  repeated ChatCaptureState expected = 6;
+  // Required only when assigning a non-empty scenario_id. Compare under the assignment lock.
+  string expected_scenario_version = 7;
 }
 
 message ParticipationRequest {

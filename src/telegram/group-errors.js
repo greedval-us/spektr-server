@@ -1,4 +1,5 @@
 import { FloodTestPhoneWaitError, FloodWaitError } from 'teleproto/errors';
+import { validFloodWaitSeconds } from './flood-wait.js';
 
 // Only these errors cross the Telegram boundary. Never retain SDK messages,
 // request objects or invite hashes in a queue error.
@@ -32,7 +33,7 @@ export function floodWait(error) {
   const match = /^FLOOD_(?:PREMIUM_|TEST_PHONE_)?WAIT_(\d+)$/.exec(error?.errorMessage);
   if (typed || match) {
     const seconds = typed ? error.seconds : Number(match[1]);
-    if (Number.isInteger(seconds) && seconds >= 0 && seconds <= 2_147_483_647) {
+    if (validFloodWaitSeconds(seconds)) {
       return new GroupOperationError('RESOURCE_EXHAUSTED', undefined, seconds);
     }
     // Pause the account when the reported wait cannot be represented in storage.

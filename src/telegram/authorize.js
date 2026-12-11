@@ -1,7 +1,8 @@
 import { Logger, TelegramClient } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
-import { joinRetry, telegramConfig, telegramRpc } from '../config/telegram.js';
+import { telegramConfig, telegramRpc } from '../config/telegram.js';
 import { loginErrorMessages } from '../resources/errors.js';
+import { effectiveFloodWaitSeconds } from './flood-wait.js';
 import { accountRestriction, floodWait } from './group-errors.js';
 
 function failure(code) {
@@ -13,8 +14,7 @@ function fromTelegram(error) {
   if (accountRestriction(error)) return failure('PERMISSION_DENIED');
   const wait = floodWait(error);
   if (wait || ['PHONE_NUMBER_FLOOD', 'PHONE_PASSWORD_FLOOD'].includes(error?.errorMessage)) {
-    const seconds = wait?.accountAtCapacity ? 2_147_483_647 : wait?.retryAfterSeconds ?? joinRetry.defaultFloodWaitSeconds;
-    return Object.assign(failure('RESOURCE_EXHAUSTED'), { retryAfterSeconds: Math.max(1, seconds) });
+    return Object.assign(failure('RESOURCE_EXHAUSTED'), { retryAfterSeconds: effectiveFloodWaitSeconds(wait) });
   }
   switch (error?.errorMessage) {
     case 'PHONE_NUMBER_INVALID':

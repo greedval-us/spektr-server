@@ -99,6 +99,33 @@ test('another active session observes persisted write restrictions, and a failed
   assert.equal(sends, 1);
 });
 
+test('a pending freeze survives reconnect without blocking unrelated accounts or other peers', async t => {
+  t.mock.method(console, 'warn', () => {});
+  let offline = true;
+  const saved = [];
+  const waits = {
+    remaining: async () => 0,
+    async restrict(userId, method, reason) {
+      if (offline) throw new Error('offline');
+      saved.push([userId, method, reason]);
+    },
+  };
+  const forAccount = createRequestScheduler(waits, { globalGapMs: 0, accountGapMs: 0 });
+  const connect = id => forAccount(id, new AbortController().signal);
+  const denied = { code: 'PERMISSION_DENIED', failureReason: 'account_frozen' };
+  const read = 'messages.GetHistory';
+  const leave = 'channels.LeaveChannel';
+  const frozen = () => { throw Object.assign(new Error(), { errorMessage: 'FROZEN_PARTICIPANT_MISSING' }); };
+  await assert.rejects(connect('77')(frozen, undefined, read), denied);
+  const reconnected = connect('77');
+  await assert.rejects(reconnected(assert.fail, undefined, leave), denied);
+  assert.equal(await connect('78')(() => 'left', undefined, leave), 'left');
+  offline = false;
+  assert.equal(await reconnected(() => 'history', undefined, read), 'history');
+  assert.deepEqual(saved, [['77', 'account', 'FROZEN_METHOD_INVALID']]);
+  await assert.rejects(reconnected(assert.fail, undefined, 'channels.JoinChannel'), denied);
+});
+
 test('persisted restrictions follow Telegram identity and keep it out of new join assignments', {
   skip: !process.env.TEST_DATABASE_URL && 'Set TEST_DATABASE_URL to run with PostgreSQL',
 }, async () => {

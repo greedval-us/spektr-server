@@ -1,11 +1,13 @@
 import { timingSafeEqual } from 'node:crypto';
 import { lstat, readFile, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { listAccountNames, removingSessionSuffix, sessionSuffix, validateAccountName } from '../config/index.js';
+import { listAccountNames, removingSessionSuffix, sessionSuffix } from '../config/index.js';
 import { writeNewSecret } from '../config/secrets.js';
+import { failure } from '../errors.js';
+import { requireAccountName } from '../request-validation.js';
 
-function failure(code, participationReason) {
-  return Object.assign(new Error(code), { code, participationReason });
+function sessionBusy() {
+  return Object.assign(failure('FAILED_PRECONDITION'), { participationReason: 'session_busy' });
 }
 
 async function hasFile(path) {
@@ -40,18 +42,18 @@ export function createSessionService({ directory, apiId, apiHash, authorize, con
   const operations = new Map();
 
   function run(accountName, kind, perform) {
-    try { validateAccountName(accountName); } catch { throw failure('INVALID_ARGUMENT'); }
+    requireAccountName(accountName);
     const previous = operations.get(accountName);
     if (previous) {
       if (kind === previous.kind && (kind === 'connect' || kind === 'remove')) return previous.work;
       if (kind === 'create' && previous.kind === 'create') throw failure('ALREADY_EXISTS');
-      throw failure('FAILED_PRECONDITION', 'session_busy');
+      throw sessionBusy();
     }
     const path = join(directory, accountName + sessionSuffix);
     const marker = join(directory, accountName + removingSessionSuffix);
     const work = (async () => {
       const removing = await hasFile(marker);
-      if (removing && kind !== 'remove') throw failure('FAILED_PRECONDITION', 'session_busy');
+      if (removing && kind !== 'remove') throw sessionBusy();
       return perform(path, marker, removing);
     })().finally(() => operations.delete(accountName));
     operations.set(accountName, { kind, work });

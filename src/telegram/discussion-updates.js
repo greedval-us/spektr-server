@@ -1,6 +1,9 @@
 import { Api, utils } from 'teleproto';
 import { discussionSchedule } from '../config/telegram.js';
+import { discussionRootId, forwardedPost } from './discussion-origin.js';
 import { excludesCapture } from './message-dto.js';
+
+export const pendingDiscussionCheck = Symbol('pendingDiscussionCheck');
 
 function remember(map, key, value, limit) {
   map.delete(key);
@@ -34,12 +37,17 @@ export function createDiscussionUpdates() {
       remember(threads, origin.discussionChatId + ':' + origin.rootId, origin, discussionSchedule.maxRecentThreads);
     },
     liveOrigin(message) {
-      const reply = message.replyTo;
-      if (!(message.peerId instanceof Api.PeerChannel) || !(reply instanceof Api.MessageReplyHeader) ||
-          reply.forumTopic || reply.replyToScheduled || message.fwdFrom) return;
+      if (!(message.peerId instanceof Api.PeerChannel)) return;
       const groupId = utils.getPeerId(message.peerId);
-      if (reply.replyToPeerId && utils.getPeerId(reply.replyToPeerId) !== groupId) return;
-      return threads.get(groupId + ':' + (reply.replyToTopId ?? reply.replyToMsgId));
+      const rootId = discussionRootId(message, groupId);
+      if (!rootId) return;
+      const origin = threads.get(groupId + ':' + rootId);
+      if (!origin) return;
+      const candidate = forwardedPost(message, origin.channelId);
+      if (!candidate) return origin;
+      // A channel send-as forward needs a history RPC. Do not collect it as an
+      // ordinary group message while the source of a known reply is ambiguous.
+      if (!candidate.verified) return pendingDiscussionCheck;
     },
   };
 }

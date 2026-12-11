@@ -1,10 +1,7 @@
 import { transaction } from './pool.js';
 import { coverTarget, reopenDepartedTarget } from './target-coverage.js';
 import { chatsForTransfer, isCovered, isScheduled, planTransfer } from '../sessions/chat-transfer.js';
-
-function failure(code) {
-  return Object.assign(new Error(code), { code });
-}
+import { failure } from '../errors.js';
 
 async function prepareRemoval(client, accountName) {
   await client.query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':spektr-distribution', 0))");

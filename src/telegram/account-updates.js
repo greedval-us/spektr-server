@@ -1,0 +1,58 @@
+import { Api } from 'teleproto';
+import { NewMessage, Raw } from 'teleproto/events';
+import { unreadSchedule } from '../config/telegram.js';
+import { createDiscussionUpdates } from './discussion-updates.js';
+import { createMessageHandler } from './incoming-messages.js';
+import { listenForMembershipChanges } from './membership-updates.js';
+import { createUnreadHistory } from './unread-history.js';
+import { startUnreadReader } from './unread-reader.js';
+
+export function createAccountUpdates({ onMessage, unreadWaits, discussionStore, recordError, onMembershipChange,
+  shouldRead = () => true, canReadChat = () => true, unreadTiming = unreadSchedule }, { active, isStopping, close }) {
+  const messages = createMessageHandler({ onMessage, shouldRead, isStopping });
+
+  // Subscribe before the handshake so early messages wait for identity verification.
+  function listen(entry) {
+    const { client, name } = entry;
+    const label = JSON.stringify(name);
+    client.onError = async error => {
+      if (!entry.userId || isStopping() || entry.closing) return;
+      await recordError?.({ operation: 'updates', accountName: name, userId: entry.userId, error: client.updates.authorizationError ?? error });
+      if (client.updates.authorizationError) {
+        console.warn(`Telegram account ${label} lost authorization. Refresh its saved session.`);
+        await close(entry).catch(() => console.warn(`Failed to close Telegram account ${label}.`));
+      } else {
+        console.warn(`Telegram client error for account ${label}.`);
+      }
+    };
+    client.addEventHandler(event => messages.receive(entry, event), new NewMessage({}));
+    if (discussionStore) {
+      entry.discussions = createDiscussionUpdates();
+      client.addEventHandler(update => {
+        if (shouldRead() && entry.discussions.postUpdated(update.message)) entry.reader?.wake();
+      }, new Raw({ types: [Api.UpdateEditChannelMessage] }));
+    }
+  }
+
+  function start(entry) {
+    const { client, name, userId, discussions } = entry;
+    if (onMembershipChange) {
+      listenForMembershipChanges(client, userId, () => {
+        if (active(entry)) onMembershipChange({ accountName: name, userId });
+      });
+    }
+    if (!unreadWaits) return;
+    const scan = createUnreadHistory(client, {
+      userId, discussionStore, canReadChat: chatId => canReadChat(name, userId, chatId),
+      getHintedPosts: discussions?.hintedPosts, rememberRestrictedThread: discussions?.rememberThread,
+    });
+    entry.reader = startUnreadReader({
+      userId, waits: unreadWaits, scan,
+      isActive: () => active(entry) && shouldRead(),
+      processMessage: (message, discussion) => messages.processMessage(entry, message, discussion),
+      schedule: client.scheduleRequest ? { ...unreadTiming, requestGapMs: 0 } : unreadTiming,
+    });
+  }
+
+  return { listen, start, drain: messages.drain };
+}

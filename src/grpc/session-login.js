@@ -1,5 +1,6 @@
 import grpc from '@grpc/grpc-js';
 import { telegramConfig } from '../config/telegram.js';
+import { validFloodWaitSeconds } from '../telegram/flood-wait.js';
 import { rpcError, validField } from './rpc.js';
 
 const challengeKinds = new Set(['PHONE_CODE', 'PASSWORD', 'EMAIL_ADDRESS', 'EMAIL_CODE']);
@@ -26,7 +27,7 @@ function startLogin(call, handlers, activeLogins) {
     question = undefined;
     if (!call.cancelled) {
       const reply = rpcError(code);
-      if (code === 'RESOURCE_EXHAUSTED' && Number.isInteger(retryAfterSeconds) && retryAfterSeconds > 0 && retryAfterSeconds <= 2_147_483_647) {
+      if (code === 'RESOURCE_EXHAUSTED' && validFloodWaitSeconds(retryAfterSeconds) && retryAfterSeconds > 0) {
         reply.metadata = new grpc.Metadata();
         reply.metadata.set('spektr-retry-after-seconds', String(retryAfterSeconds));
       }

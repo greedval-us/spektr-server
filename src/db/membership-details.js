@@ -1,25 +1,18 @@
-import { validateAccountName } from '../config/index.js';
-
-function checkMembership(accountName, chatId) {
-  try {
-    validateAccountName(accountName);
-    if (typeof chatId !== 'string' || !/^-[1-9]\d{0,18}$/.test(chatId) || BigInt(chatId) < -9223372036854775808n) {
-      throw new Error();
-    }
-  } catch {
-    throw Object.assign(new Error('Invalid membership.'), { code: 'INVALID_ARGUMENT' });
-  }
-}
+import { isValidAccountName } from '../config/index.js';
+import { failure } from '../errors.js';
+import { isNegativeId } from '../validation.js';
 
 function card(row) {
-  if (!row) throw Object.assign(new Error('Membership not found.'), { code: 'NOT_FOUND' });
+  if (!row) throw failure('NOT_FOUND', 'Membership not found.');
   const { chat_id: chatId, title, username, kind, details, updated_at: updatedAt } = row;
   return { membership: { chatId, title, username, kind }, ...details, updatedAt: updatedAt.toISOString() };
 }
 
 export function createMembershipDetailsStore(pool) {
   async function read(accountName, chatId, userId) {
-    checkMembership(accountName, chatId);
+    if (!isValidAccountName(accountName) || !isNegativeId(chatId)) {
+      throw failure('INVALID_ARGUMENT', 'Invalid membership.');
+    }
     const result = await pool.query(`
       SELECT m.chat_id, m.title, m.username, m.kind,
         CASE WHEN m.details_user_id = s.telegram_user_id THEN m.details END AS details,

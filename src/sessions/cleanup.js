@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { validateAccountName } from '../config/index.js';
 import { sessionCleanup } from '../config/telegram.js';
+import { failure } from '../errors.js';
+import { requireAccountName } from '../request-validation.js';
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
-function failure(code) { return Object.assign(new Error(code), { code }); }
 
 const stopCleanup = new Set(['UNAVAILABLE', 'ABORTED', 'RESOURCE_EXHAUSTED', 'DEADLINE_EXCEEDED']);
 
@@ -43,12 +43,8 @@ export function createCleanupService({ monitor, store, refreshMemberships, now =
   const jobs = new Map();
   let stopping = false;
 
-  function validate(name) {
-    try { validateAccountName(name); } catch { throw failure('INVALID_ARGUMENT'); }
-  }
-
   async function status({ accountName, jobId = '' }) {
-    validate(accountName);
+    requireAccountName(accountName);
     if (jobId && !uuid.test(jobId)) throw failure('INVALID_ARGUMENT');
     const result = await store.status(accountName, jobId);
     if (result.status === 'running' && !jobs.has(accountName)) {
@@ -59,7 +55,7 @@ export function createCleanupService({ monitor, store, refreshMemberships, now =
   }
 
   async function preview({ accountName }) {
-    validate(accountName);
+    requireAccountName(accountName);
     if (stopping || jobs.has(accountName)) throw failure('FAILED_PRECONDITION');
     if (reading.has(accountName)) return reading.get(accountName);
     const account = monitor.targetAccount(accountName);
@@ -113,7 +109,7 @@ export function createCleanupService({ monitor, store, refreshMemberships, now =
   }
 
   async function start({ accountName, previewId }) {
-    validate(accountName);
+    requireAccountName(accountName);
     if (!uuid.test(previewId)) throw failure('INVALID_ARGUMENT');
     const prior = await store.status(accountName, previewId);
     if (prior.status !== 'idle') return prior;

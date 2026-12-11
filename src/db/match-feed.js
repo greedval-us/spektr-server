@@ -1,8 +1,12 @@
-import { telegramPages } from '../config/telegram.js';
+import { matchKinds, telegramPages } from '../config/telegram.js';
+import { failure } from '../errors.js';
 import { isPositiveId, isRulePriority } from '../validation.js';
 
+// Common JS/PostgreSQL syntax. The -100 prefix plus at most 16 digits fits bigint.
+const channelPeer = /^-100[1-9][0-9]{0,15}$/;
+
 function invalidArgument() {
-  throw Object.assign(new Error('Invalid match feed request'), { code: 'INVALID_ARGUMENT' });
+  throw failure('INVALID_ARGUMENT', 'Invalid match feed request');
 }
 
 function text(value) {
@@ -11,7 +15,7 @@ function text(value) {
 }
 
 function parameters({ search = '', kind = '', collection = '', minPriority = '', beforeId = '', limit = 0 }) {
-  if (!['', 'message', 'comment'].includes(kind)) invalidArgument();
+  if (kind !== '' && !Object.values(matchKinds).includes(kind)) invalidArgument();
   if (!Number.isInteger(limit) || limit < 0 || limit > telegramPages.maxSize) invalidArgument();
   if (beforeId !== '' && !isPositiveId(beforeId)) invalidArgument();
   if (minPriority !== '' && (typeof minPriority !== 'string' || !/^(0|[1-9]\d{0,9})$/.test(minPriority) ||
@@ -20,17 +24,17 @@ function parameters({ search = '', kind = '', collection = '', minPriority = '',
 }
 
 function telegramPost(peerId, messageId, username) {
-  if (typeof peerId !== 'string' || !/^-100[1-9]\d{0,15}$/.test(peerId) ||
+  if (typeof peerId !== 'string' || !channelPeer.test(peerId) ||
       typeof messageId !== 'string' || !/^[1-9]\d{0,9}$/.test(messageId) || Number(messageId) > 2147483647) return '';
   const path = typeof username === 'string' && /^[A-Za-z][A-Za-z0-9_]{4,31}$/.test(username)
-    ? username : 'c/' + peerId.slice(4);
+    ? username : 'c/' + peerId.slice('-100'.length);
   return `https://t.me/${path}/${messageId}`;
 }
 
 function feedItem({ chatId, messageId, chatKind, sourceUsername, sourceKind, discussion, sentAt, viewed, ...item }) {
   let postUrl = '';
   let commentUrl = '';
-  if (item.kind === 'comment') {
+  if (item.kind === matchKinds.comment) {
     if (discussion.discussionChatId === chatId) {
       postUrl = telegramPost(discussion.channelId, discussion.postId, sourceUsername);
       if (postUrl && telegramPost(chatId, messageId)) commentUrl = `${postUrl}?comment=${messageId}`;
@@ -56,7 +60,8 @@ const pageQuery = `
     ) next_label
   ), sources AS (
     SELECT c.*,
-      CASE WHEN jsonb_typeof(message_details->'discussion') = 'object' THEN 'comment' ELSE 'message' END AS kind,
+      CASE WHEN jsonb_typeof(message_details->'discussion') = 'object'
+        THEN '${matchKinds.comment}' ELSE '${matchKinds.message}' END AS kind,
       coalesce(nullif(message_details#>>'{chat,title}', ''), '@' || nullif(message_details#>>'{chat,username}', ''),
                chat_id::text) AS chat_title,
       coalesce(nullif(concat_ws(' ', nullif(message_details#>>'{sender,firstName}', ''),
@@ -97,8 +102,8 @@ const pageQuery = `
           ORDER BY priority DESC, kind, value, rule_id, collection_name, comment, matched_text)
         FROM message_matches WHERE captured_message_id = p.id)
     ) ORDER BY p.id DESC) FROM page p LEFT JOIN telegram_memberships m ON m.account = p.account AND m.chat_id =
-      CASE WHEN p.kind = 'message' THEN p.chat_id
-        WHEN p.message_details#>>'{discussion,channelId}' ~ '^-100[1-9][0-9]{0,14}$'
+      CASE WHEN p.kind = '${matchKinds.message}' THEN p.chat_id
+        WHEN p.message_details#>>'{discussion,channelId}' ~ '${channelPeer.source}'
           THEN (p.message_details#>>'{discussion,channelId}')::bigint END
     ), '[]') AS items`;
 

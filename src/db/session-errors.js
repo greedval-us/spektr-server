@@ -1,5 +1,7 @@
-import { validateAccountName } from '../config/index.js';
 import { telegramPages } from '../config/telegram.js';
+import { failure } from '../errors.js';
+import { requireAccountName } from '../request-validation.js';
+import { validFloodWaitSeconds } from '../telegram/flood-wait.js';
 import { isPositiveId } from '../validation.js';
 import { knownMethod, safeJournalReason } from './telegram-errors.js';
 
@@ -32,7 +34,7 @@ function retryTimestamp(row) {
     const timestamp = Date.parse(row.retry_at);
     if (Number.isFinite(timestamp) && new Date(timestamp).toISOString() === row.retry_at) return row.retry_at;
   }
-  if (Number.isInteger(row.wait_seconds) && row.wait_seconds >= 0 && row.wait_seconds <= 2147483647) {
+  if (validFloodWaitSeconds(row.wait_seconds)) {
     return new Date(row.created_at.getTime() + row.wait_seconds * 1000).toISOString();
   }
   return '';
@@ -47,23 +49,21 @@ function entry(row) {
   return result;
 }
 
-function failure(code) {
-  return Object.assign(new Error('Invalid session journal request.'), { code });
-}
+const journalError = 'Invalid session journal request.';
 
 export function createSessionErrorReader(pool, { listNames, onlineId }) {
   return async function list({ accountName, beforeId = '', limit = 0 } = {}) {
-    try { validateAccountName(accountName); } catch { throw failure('INVALID_ARGUMENT'); }
+    requireAccountName(accountName, journalError);
     if ((beforeId !== '' && !isPositiveId(beforeId)) || !Number.isInteger(limit) || limit < 0 || limit > telegramPages.maxSize) {
-      throw failure('INVALID_ARGUMENT');
+      throw failure('INVALID_ARGUMENT', journalError);
     }
-    if (!(await listNames()).includes(accountName)) throw failure('NOT_FOUND');
+    if (!(await listNames()).includes(accountName)) throw failure('NOT_FOUND', journalError);
     const size = limit || telegramPages.defaultSize;
     const userId = onlineId(accountName);
     const { rows } = await pool.query(pageQuery, [accountName, userId ?? null, beforeId || null, size + (beforeId ? 2 : 1)]);
-    if (userId !== onlineId(accountName)) throw failure('ABORTED');
+    if (userId !== onlineId(accountName)) throw failure('ABORTED', journalError);
     // Only continue if the previous page's last row still belongs to this session.
-    if (beforeId && rows.shift()?.id !== beforeId) throw failure('ABORTED');
+    if (beforeId && rows.shift()?.id !== beforeId) throw failure('ABORTED', journalError);
     const entries = rows.slice(0, size).map(entry);
     return { entries, nextBeforeId: rows.length > size ? entries.at(-1).id : '' };
   };
