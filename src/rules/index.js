@@ -113,10 +113,12 @@ function compileEntries(rawRules, combineDuplicates) {
  */
 export function compileRules(rawRules, { combineDuplicates = false } = {}) {
   const compiled = compileEntries(rawRules, combineDuplicates);
-  function matchRules(message) {
-    const findPhrase = phraseSearch(message.text || message.caption || '');
+  function matchRules(message, allowsRule) {
+    let findPhrase;
     const matches = [];
     for (const { key, rule, stem } of compiled) {
+      if (allowsRule && !allowsRule(rule)) continue;
+      if (rule.kind === 'phrase') findPhrase ??= phraseSearch(message.text || message.caption || '');
       const matchedText = rule.kind === 'phrase' ? findPhrase(key, stem) : message.senderId;
       if (rule.kind === 'sender' ? matchedText === key : matchedText !== null) {
         matches.push({ ...rule, matchedText });

@@ -29,6 +29,10 @@ service TelegramSessions {
   rpc ListSessionTargets(ListSessionTargetsRequest) returns (TargetList);
   rpc ListSessionMemberships(ListSessionMembershipsRequest) returns (MembershipPage);
   rpc GetSessionMembership(SessionMembershipRequest) returns (MembershipDetails);
+  rpc ListCaptureScenarios(EmptyRequest) returns (CaptureCatalog);
+  rpc SaveCaptureScenario(SaveCaptureScenarioRequest) returns (CaptureScenario);
+  rpc DeleteCaptureScenario(CaptureScenarioKey) returns (EmptyRequest);
+  rpc SetChatCapture(ChatCaptureRequest) returns (EmptyRequest);
   rpc SetParticipation(ParticipationRequest) returns (SessionInfo);
   rpc PreviewSessionCleanup(ConnectSessionRequest) returns (CleanupPreview);
   rpc CleanSession(CleanSessionRequest) returns (CleanupProgress);
@@ -199,6 +203,9 @@ message ListSessionMembershipsRequest {
   string before_id = 2;
   uint32 limit = 3;
   bool refresh = 4;
+  string search = 5;
+  string kind = 6;
+  string capture = 7;
 }
 
 message MembershipInfo {
@@ -206,6 +213,9 @@ message MembershipInfo {
   string title = 2;
   string username = 3;
   string kind = 4;
+  optional bool paused = 5;
+  optional string scenario_id = 6;
+  optional string scenario_name = 7;
 }
 
 message SessionMembershipRequest {
@@ -229,6 +239,40 @@ message MembershipPage {
   string next_before_id = 2;
   string synced_at = 3;
   string sync_state = 4;
+  optional string snapshot_user_id = 5;
+}
+
+message CaptureScenarioKey {
+  string id = 1;
+}
+
+message SaveCaptureScenarioRequest {
+  string id = 1;
+  string name = 2;
+  string collection_id = 3;
+  optional int32 min_priority = 4;
+}
+
+message CaptureScenario {
+  string id = 1;
+  string name = 2;
+  string collection_id = 3;
+  int32 min_priority = 4;
+  uint32 usage_count = 5;
+}
+
+message CaptureCatalog {
+  repeated CaptureScenario scenarios = 1;
+  repeated RuleCollection collections = 2;
+}
+
+message ChatCaptureRequest {
+  string account_name = 1;
+  string user_id = 2;
+  repeated string chat_ids = 3;
+  optional bool paused = 4;
+  // Omitted fields keep each chat's setting. An explicit empty ID resets its scenario.
+  optional string scenario_id = 5;
 }
 
 message ParticipationRequest {

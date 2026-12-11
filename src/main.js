@@ -1,5 +1,6 @@
 import { once } from 'node:events';
 import { createMessageCollector } from './collector.js';
+import { createCaptureService } from './capture/service.js';
 import { listAccountNames, loadConfig, ruleRefreshIntervalMs } from './config/index.js';
 import { joinAttemptIntervalSeconds, joinWorkerSchedule, telegramConfig, telegramRequestSchedule } from './config/telegram.js';
 import { createPool, migrate, saveMatches } from './db/index.js';
@@ -51,13 +52,16 @@ async function main() {
   const pool = createPool(process.env.DATABASE_URL || undefined);
   const recordError = createTelegramErrorRecorder(pool);
   const server = createHealthServer(pool);
+  const capture = createCaptureService(pool);
   const collector = createMessageCollector({
+    capture,
     loadRules: () => loadStoredRules(pool),
     fallbackMatchRules: matchRules,
     saveMessage: (message, matches) => saveMatches(pool, message, matches),
   });
   const monitor = createTelegramMonitor({ apiId, apiHash, onMessage: collector.receive, recordError, acquireKey: createSessionKeyLocks(pool),
-    shouldRead: collector.hasRules, unreadWaits: createUnreadWaitStore(pool), discussionStore: createDiscussionStore(pool),
+    shouldRead: collector.hasRules, canReadChat: capture.canRead,
+    unreadWaits: createUnreadWaitStore(pool), discussionStore: createDiscussionStore(pool),
     requestSchedule: telegramRequestSchedule, onMembershipChange: identity => memberships.changed(identity) });
   const memberships = createMembershipService({
     monitor, store: createMembershipStore(pool), detailsStore: createMembershipDetailsStore(pool),
@@ -104,6 +108,7 @@ async function main() {
       onlineId: name => monitor.connectedSessions().find(session => session.accountName === name)?.userId,
     }),
     ruleCatalog: createRuleCatalog(pool),
+    capture,
     matchFeed: createMatchFeed(pool),
     matchViews: createMatchViews(pool),
     cleanup,
@@ -145,9 +150,9 @@ async function main() {
     const removals = await sessions.recoverRemovals();
     const restorableAccounts = removals ? await listAccountNames(directory) : accounts;
     stage = 'загрузка правил сбора';
-    await collector.refreshRules();
+    await Promise.all([collector.refreshRules(), capture.refresh()]);
     ruleRefreshTimer = setInterval(() => {
-      refreshingRules ??= collector.refreshRules().catch(() => {
+      refreshingRules ??= Promise.all([collector.refreshRules(), capture.refresh()]).catch(() => {
         console.warn('Не удалось обновить правила сбора. Продолжаем с последним загруженным набором.');
       }).finally(() => {
         refreshingRules = undefined;

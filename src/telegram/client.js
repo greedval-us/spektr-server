@@ -61,7 +61,7 @@ class ScheduledTelegramClient extends TelegramClient {
 }
 
 export function createTelegramMonitor({ apiId, apiHash, onMessage, unreadWaits, discussionStore, recordError, acquireKey,
-  shouldRead = () => true, requestSchedule, unreadTiming = unreadSchedule, onMembershipChange }) {
+  shouldRead = () => true, canReadChat = () => true, requestSchedule, unreadTiming = unreadSchedule, onMembershipChange }) {
   const entries = new Map();
   const requestsFor = requestSchedule && createRequestScheduler(unreadWaits, requestSchedule);
   let stopping = false;
@@ -156,6 +156,7 @@ export function createTelegramMonitor({ apiId, apiHash, onMessage, unreadWaits, 
     if (unreadWaits) {
       entry.reader = startUnreadReader({
         userId, waits: unreadWaits, scan: createUnreadHistory(client, { userId, discussionStore,
+          canReadChat: chatId => canReadChat(name, userId, chatId),
           getHintedPosts: entry.discussions?.hintedPosts, rememberRestrictedThread: entry.discussions?.rememberThread }),
         isActive: () => active(entry) && shouldRead(),
         processMessage: (message, discussion) => messages.processMessage(entry, message, discussion),

@@ -44,10 +44,10 @@ export function createMembershipService({ monitor, store, detailsStore, now = Da
     return ready;
   }
 
-  async function list({ accountName, beforeId, limit, refresh = false }) {
+  async function list({ accountName, beforeId, limit, refresh = false, search, kind, capture }) {
     const online = onlineUser(accountName);
     const state = online ? sessionState(accountName, online) : sessions.get(accountName);
-    const page = await store.list({ accountName, userId: state?.userId, beforeId, limit });
+    const page = await store.list({ accountName, userId: state?.userId, beforeId, limit, search, kind, capture });
     if (onlineUser(accountName) !== online || sessions.get(accountName) !== state) {
       throw Object.assign(new Error('Session changed while reading memberships.'), { code: 'ABORTED' });
     }

@@ -56,6 +56,10 @@ export async function startGrpcServer({ host, port, token, handlers, credentials
     listSessionTargets: secured(request => handlers.targets.listSession(request)),
     listSessionMemberships: secured(request => handlers.listSessionMemberships(request)),
     getSessionMembership: secured(request => handlers.getSessionMembership(request)),
+    listCaptureScenarios: secured(() => handlers.capture.list()),
+    saveCaptureScenario: secured(request => handlers.capture.save(request)),
+    deleteCaptureScenario: secured(request => handlers.capture.remove(request)),
+    setChatCapture: secured(request => handlers.capture.assign(request)),
     addTarget: secured(request => handlers.targets.add(request)),
     retryTarget: secured(request => handlers.targets.retry(request)),
     deleteTarget: secured(request => {

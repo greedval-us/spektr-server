@@ -1,6 +1,6 @@
 import { isPositiveId } from '../validation.js';
 import { validateAccountName } from '../config/index.js';
-import { telegramPages } from '../config/telegram.js';
+import { captureLimits, telegramPages } from '../config/telegram.js';
 import { transaction } from './pool.js';
 import { coverTarget, recheckImportedTargets } from './target-coverage.js';
 
@@ -82,23 +82,41 @@ export function createMembershipStore(pool) {
     });
   }
 
-  async function list({ accountName, userId, beforeId = '', limit = 0 } = {}) {
+  async function list({ accountName, userId, beforeId = '', limit = 0, search = '', kind = '', capture = '' } = {}) {
     checkAccount(accountName);
     if (userId !== undefined) checkUserId(userId);
     if (beforeId !== '' && (typeof beforeId !== 'string' || !/^-[1-9]\d{0,18}$/.test(beforeId) ||
         BigInt(beforeId) < -9223372036854775808n)) throw invalidArgument();
     if (!Number.isInteger(limit) || limit < 0 || limit > telegramPages.maxSize) throw invalidArgument();
+    if (typeof search !== 'string' || !search.isWellFormed() || search.includes('\0') || search.length > captureLimits.searchLength ||
+        !['', 'group', 'channel'].includes(kind) || !['', 'default', 'paused', 'scenario'].includes(capture)) throw invalidArgument();
     const size = limit || telegramPages.defaultSize;
     const result = await pool.query(`
-      SELECT s.synced_at, m.chat_id AS "chatId", m.title, m.username, m.kind
+      SELECT s.synced_at, s.telegram_user_id, page.*
       FROM telegram_membership_snapshots s
-      LEFT JOIN telegram_memberships m ON m.account = s.account AND ($3::bigint IS NULL OR m.chat_id < $3)
+      LEFT JOIN LATERAL (
+        SELECT m.chat_id AS "chatId", m.title, m.username, m.kind, c.paused,
+          p.id AS "scenarioId", p.name AS "scenarioName"
+        FROM telegram_memberships m
+        LEFT JOIN chat_capture_settings c ON c.account=m.account AND c.chat_id=m.chat_id AND c.telegram_user_id=s.telegram_user_id
+        LEFT JOIN capture_scenarios p ON p.id=c.scenario_id
+        WHERE m.account = s.account AND ($3::bigint IS NULL OR m.chat_id < $3)
+          AND ($5 = '' OR strpos(lower(concat_ws(chr(10), m.title, '@' || m.username, m.chat_id::text, p.name)
+            COLLATE pg_catalog.pg_c_utf8), lower($5 COLLATE pg_catalog.pg_c_utf8)) > 0)
+          AND ($6 = '' OR m.kind = $6)
+          AND ($7 = '' OR ($7 = 'default' AND c.account IS NULL) OR ($7 = 'paused' AND c.paused)
+            OR ($7 = 'scenario' AND c.scenario_id IS NOT NULL))
+        ORDER BY m.chat_id DESC LIMIT $4
+      ) page ON true
       WHERE s.account = $1 AND ($2::bigint IS NULL OR s.telegram_user_id = $2)
-      ORDER BY m.chat_id DESC LIMIT $4`, [accountName, userId ?? null, beforeId || null, size + 1]);
+      ORDER BY page."chatId" DESC`, [accountName, userId ?? null, beforeId || null, size + 1, search.trim(), kind, capture]);
     const memberships = result.rows.slice(0, size).filter(row => row.chatId !== null)
-      .map(({ chatId, title, username, kind }) => ({ chatId, title, username, kind }));
+      .map(({ chatId, title, username, kind, paused, scenarioId, scenarioName }) => ({
+        chatId, title, username, kind, ...(paused && { paused }), ...(scenarioId && { scenarioId, scenarioName }),
+      }));
     return {
       memberships,
+      ...(result.rowCount && { snapshotUserId: result.rows[0].telegram_user_id }),
       nextBeforeId: result.rowCount > size ? memberships.at(-1).chatId : '',
       syncedAt: result.rows[0]?.synced_at.toISOString() ?? '',
     };

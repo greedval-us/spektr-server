@@ -51,8 +51,8 @@ test('membership snapshots reconcile a complete list atomically, page by signed 
     await assert.rejects(details.read('beta', group.chatId), { code: 'NOT_FOUND' });
     await assert.rejects(details.save('alpha', '22', card), { code: 'NOT_FOUND' });
     const last = await read({ beforeId: first.nextBeforeId, limit: 2 });
-    assert.deepEqual(last, { memberships: [archived], nextBeforeId: '', syncedAt: first.syncedAt });
-    assert.deepEqual(await read({ beforeId: archived.chatId }), { memberships: [], nextBeforeId: '', syncedAt: first.syncedAt });
+    assert.deepEqual(last, { memberships: [archived], nextBeforeId: '', syncedAt: first.syncedAt, snapshotUserId: '11' });
+    assert.deepEqual(await read({ beforeId: archived.chatId }), { ...last, memberships: [] });
     assert.deepEqual(await read({ userId: '22' }), noSnapshot);
 
     const renamed = { ...group, title: 'New title', username: 'newname' };

@@ -8,7 +8,7 @@ function hasUnread(row) {
     row.readInboxMaxId >= 0 && row.topMessage > row.readInboxMaxId;
 }
 
-export async function unreadDialogs(invoke, includeDiscussions) {
+export async function unreadDialogs(invoke, includeDiscussions, canReadChat = () => true) {
   const pending = new Map();
   const discussions = new Map();
   let offsetPeer = new Api.InputPeerEmpty();
@@ -29,6 +29,7 @@ export async function unreadDialogs(invoke, includeDiscussions) {
       const id = utils.getPeerId(dialog.peer);
       const entity = entities.get(id);
       if (pending.has(id) || !dialogMembership(entity) || entity.min || entity.bannedRights?.viewMessages) continue;
+      if (!canReadChat(id)) continue;
       if (includeDiscussions && entity instanceof Api.Channel && entity.broadcast && entity.hasLink) {
         discussions.set(id, { entity, discussion: true });
       }

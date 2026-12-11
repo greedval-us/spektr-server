@@ -40,7 +40,19 @@ async function readInRounds(dialogs, { discussionOrder, discussionPagesPerSweep,
   if (failure) throw failure;
 }
 
-export function createUnreadHistory(client, { userId, discussionStore, getHintedPosts, rememberRestrictedThread,
+function pacedRequests(client, pause, check) {
+  async function request(run) {
+    check();
+    await pause();
+    check();
+    const result = await run();
+    check();
+    return result;
+  }
+  return { request, invoke: rpc => request(() => client.invoke(rpc, undefined, telegramRpc)) };
+}
+
+export function createUnreadHistory(client, { userId, discussionStore, getHintedPosts, rememberRestrictedThread, canReadChat = () => true,
   discussionPagesPerSweep = discussionSchedule.pagesPerSweep } = {}) {
   let monitoringStartedAt;
   const discussionOrder = new Set();
@@ -50,24 +62,33 @@ export function createUnreadHistory(client, { userId, discussionStore, getHinted
     function check() {
       if (!isActive()) throw stopped;
     }
-    async function request(run) {
-      check();
-      await pause();
-      check();
-      const result = await run();
-      check();
-      return result;
-    }
-    const invoke = rpc => request(() => client.invoke(rpc, undefined, telegramRpc));
+    const paused = Symbol('paused');
     async function readPage(chat) {
-      if (!chat.discussion) return readUnreadPage(chat, { client, request, invoke, check, processMessage });
-      const more = await scanDiscussionFeed({ channel: chat.entity, client, invoke, request,
-        isActive, processMessage, store: discussionStore, userId, getHintedPosts, monitoringStartedAt, rememberRestrictedThread });
-      return more ? [chat] : [];
+      const chatId = utils.getPeerId(chat.entity);
+      let linkedGroupId;
+      const enabled = () => canReadChat(chatId) && (!linkedGroupId || canReadChat(linkedGroupId));
+      function checkPage() {
+        check();
+        if (!enabled()) throw paused;
+      }
+      // A user can pause this chat while a history request or receipt waits for its turn.
+      const requests = pacedRequests(client, pause, checkPage);
+      try {
+        checkPage();
+        if (!chat.discussion) return await readUnreadPage(chat, { client, ...requests, check: checkPage, processMessage });
+        const more = await scanDiscussionFeed({ channel: chat.entity, client, ...requests,
+          isActive: () => isActive() && enabled(), onLinkedGroup: id => { linkedGroupId = id; },
+          processMessage, store: discussionStore, userId, getHintedPosts, monitoringStartedAt, rememberRestrictedThread });
+        return more ? [chat] : [];
+      } catch (error) {
+        if (error === paused) return [];
+        throw error;
+      }
     }
 
     try {
-      const dialogs = await unreadDialogs(invoke, Boolean(discussionStore));
+      const { invoke } = pacedRequests(client, pause, check);
+      const dialogs = await unreadDialogs(invoke, Boolean(discussionStore), canReadChat);
       await readInRounds(dialogs, { discussionOrder, discussionPagesPerSweep, readPage, check });
     } catch (error) {
       if (error === stopped) return;

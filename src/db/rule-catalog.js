@@ -40,7 +40,9 @@ async function mutate(pool, sql, params) {
     if (!rowCount) throw failure('NOT_FOUND');
   } catch (error) {
     if (error.code === '23505') throw failure('ALREADY_EXISTS');
-    if (error.code === '23503') throw failure('NOT_FOUND');
+    if (error.code === '23503') {
+      throw failure(error.constraint === 'capture_scenarios_collection_id_fkey' ? 'FAILED_PRECONDITION' : 'NOT_FOUND');
+    }
     if (error.code === '23514' || error.code === '54000') throw failure('INVALID_ARGUMENT');
     throw error;
   }

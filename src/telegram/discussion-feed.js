@@ -117,6 +117,8 @@ export async function scanDiscussionFeed(options) {
   const linked = await linkedDiscussion(options);
   if (!linked) return;
   const { channelId, groupId, group, protectedChat } = linked;
+  options.onLinkedGroup?.(groupId);
+  if (!isActive()) return;
   const readPosts = () => scanDiscussionPosts({ ...options, groupId, protectedChat });
   if (!group || group.min || group.accessHash == null) return readPosts();
   if (!group.megagroup) return;

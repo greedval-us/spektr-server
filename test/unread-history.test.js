@@ -72,6 +72,50 @@ function fixture({ rows, chats, messages = [], participant, intercept, scanOptio
   return { client, scan: createUnreadHistory(client, scanOptions), options, saved, reads, calls };
 }
 
+test('paused chats keep their unread cursor, including a pause during a page', async () => {
+  let enabled = false;
+  const { scan, options, saved, reads, calls } = fixture({
+    rows: [row(channel, 1, 3)], chats: [channel], messages: [msg(channel, 2, 501), msg(channel, 3, 502)],
+    scanOptions: { canReadChat: id => enabled && id === utils.getPeerId(channel) },
+  });
+  await scan(options);
+  assert.deepEqual(calls.map(request => request.className), ['messages.GetDialogs']);
+  enabled = true;
+  await scan({ ...options, async processMessage(message) { await options.processMessage(message); enabled = false; } });
+  assert.equal(saved.length, 1);
+  assert.deepEqual(reads, []);
+  enabled = true;
+  await scan(options);
+  assert.deepEqual(reads, [[utils.getPeerId(channel), 3]]);
+});
+
+test('a pause while waiting to send a read receipt cancels only that chat', async () => {
+  let blocked;
+  const channelId = utils.getPeerId(channel);
+  const f = fixture({ rows: [row(channel, 1, 2), row(group, 1, 2)], chats: [channel, group],
+    messages: [msg(channel, 2, 501), msg(group, 2, 30)],
+    scanOptions: { canReadChat: id => id !== blocked },
+  });
+  await f.scan({ ...f.options, async pause() {
+    await f.options.pause();
+    if (f.saved.length) blocked = channelId;
+  } });
+  assert.deepEqual(f.saved, [[channelId, 2], [utils.getPeerId(group), 2]]);
+  assert.deepEqual(f.reads, [[utils.getPeerId(group), 2]]);
+});
+
+test('channels on pause leave the discussion budget available to other channels', async () => {
+  const chats = [1n, 2n].map(id => new Api.Channel({ id, accessHash: 1n, broadcast: true, hasLink: true }));
+  const f = fixture({ chats, rows: chats.map(chat => row(chat, 1, 1)),
+    scanOptions: { discussionStore: {}, discussionPagesPerSweep: 1, canReadChat: id => id !== utils.getPeerId(chats[0]) },
+    intercept(request) {
+      if (request instanceof Api.channels.GetFullChannel) return { fullChat: { id: request.channel.channelId }, chats: [] };
+    },
+  });
+  await f.scan(f.options);
+  assert.deepEqual(f.calls.filter(r => r instanceof Api.channels.GetFullChannel).map(r => r.channel.channelId), [2n]);
+});
+
 test('ten simultaneous readers page through two thousand groups within the shared request budget', async () => {
   const schedule = createRequestScheduler({ remaining: async () => 0 }, { globalGapMs: 4, accountGapMs: 20 });
   const starts = [];
