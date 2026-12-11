@@ -1,5 +1,9 @@
 import { Api, utils } from 'teleproto';
 
+export function excludesCapture(message) {
+  return Boolean(message?.noforwards || message?.chat?.noforwards || message?.ttlPeriod || message?.media?.ttlSeconds);
+}
+
 function decimal(value) {
   // Teleproto decodes TL longs as BigInteger. IDs and file sizes must keep their precision.
   return value == null ? null : String(value);
@@ -58,9 +62,6 @@ function captureReply(reply) {
     peerId: markedPeerId(reply.replyToPeerId),
     topMessageId: decimal(reply.replyToTopId),
     forumTopic: Boolean(reply.forumTopic),
-    quoteText: reply.quoteText ?? null,
-    quoteOffset: reply.quoteOffset ?? null,
-    quoteEntities: captureEntities(reply.quoteEntities),
   };
 }
 

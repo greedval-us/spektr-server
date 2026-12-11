@@ -1,4 +1,6 @@
+import { isPositiveId } from '../validation.js';
 import { validateAccountName } from '../config/index.js';
+import { telegramPages } from '../config/telegram.js';
 import { transaction } from './pool.js';
 import { coverTarget, recheckImportedTargets } from './target-coverage.js';
 
@@ -15,7 +17,7 @@ function checkAccount(accountName) {
 }
 
 function checkUserId(userId) {
-  if (typeof userId !== 'string' || !/^[1-9]\d{0,18}$/.test(userId) || BigInt(userId) > 9223372036854775807n) {
+  if (!isPositiveId(userId)) {
     throw invalidArgument();
   }
 }
@@ -36,11 +38,11 @@ export function createMembershipStore(pool) {
     checkAccount(accountName);
     checkUserId(userId);
     if (!Array.isArray(memberships)) throw invalidArgument();
-    await transaction(pool, async client => {
+    return transaction(pool, async client => {
       await lockMembershipPublication(client, accountName);
       if (startedAt && (await client.query(`SELECT 1 FROM telegram_membership_snapshots
         WHERE account=$1 AND telegram_user_id=$2 AND last_conflict_exit_at >= $3::timestamptz`,
-      [accountName, userId, startedAt])).rowCount) return;
+      [accountName, userId, startedAt])).rowCount) return false;
       // Updating this account row also serializes concurrent snapshot replacements.
       await client.query(`
         INSERT INTO telegram_membership_snapshots (account, telegram_user_id, synced_at, scan_started_at)
@@ -76,6 +78,7 @@ export function createMembershipStore(pool) {
           AND s.account = t.account AND s.telegram_user_id = $2
           AND s.scan_started_at >= coalesce(t.approval_requested_at,t.created_at)`, [accountName, userId]);
       await recheckImportedTargets(client, accountName);
+      return true;
     });
   }
 
@@ -84,8 +87,8 @@ export function createMembershipStore(pool) {
     if (userId !== undefined) checkUserId(userId);
     if (beforeId !== '' && (typeof beforeId !== 'string' || !/^-[1-9]\d{0,18}$/.test(beforeId) ||
         BigInt(beforeId) < -9223372036854775808n)) throw invalidArgument();
-    if (!Number.isInteger(limit) || limit < 0 || limit > 100) throw invalidArgument();
-    const size = limit || 50;
+    if (!Number.isInteger(limit) || limit < 0 || limit > telegramPages.maxSize) throw invalidArgument();
+    const size = limit || telegramPages.defaultSize;
     const result = await pool.query(`
       SELECT s.synced_at, m.chat_id AS "chatId", m.title, m.username, m.kind
       FROM telegram_membership_snapshots s

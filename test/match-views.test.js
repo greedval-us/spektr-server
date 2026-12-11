@@ -15,6 +15,20 @@ test('rejects malformed view batches and capture IDs before querying', async () 
   }
 });
 
+test('accepts exactly 100 view IDs and rejects 101 before writing', async () => {
+  const writes = [];
+  const views = createMatchViews({
+    async query(_sql, params) {
+      if (params.length === 2) writes.push(params);
+      return { rows: [{ count: '0' }] };
+    },
+  });
+  const ids = Array.from({ length: 100 }, (_, i) => String(i + 1));
+  assert.deepEqual(await views.mark('reader', { ids }), { count: '0' });
+  await assert.rejects(views.mark('reader', { ids: [...ids, '101'] }), { code: 'INVALID_ARGUMENT' });
+  assert.deepEqual(writes, [['reader', ids]]);
+});
+
 test('counts unseen captures per viewer and marks only delivered capture IDs', {
   skip: !process.env.TEST_DATABASE_URL && 'Set TEST_DATABASE_URL to run the PostgreSQL match views test',
 }, async t => {
@@ -64,6 +78,22 @@ test('counts unseen captures per viewer and marks only delivered capture IDs', {
     assert.deepEqual(await views.mark(reader, { ids: [first.id] }), { count: '1' });
     assert.deepEqual((await pool.query('SELECT viewer, captured_message_id FROM match_views')).rows,
       [{ viewer: otherReader, captured_message_id: second.id }]);
+    // Model pre-upgrade captures with their original flags and references.
+    for (const [messageId, details] of [
+      ['40', { protectedContent: true }], ['41', { ttlSeconds: 60 }], ['42', { media: { ttlSeconds: 10 } }],
+      ['43', { discussion: { channelId: '-10099', postId: '40' } }],
+      ['44', { discussion: { discussionChatId: '-10099', rootId: '41' } }],
+    ]) {
+      const result = await pool.query(`INSERT INTO captured_messages (account, chat_id, message_id, body, sent_at, message_details)
+        VALUES ('archive', -10099, $1, 'sensitive', now(), $2) RETURNING id`, [messageId, details]);
+      await pool.query(`INSERT INTO message_matches (captured_message_id, kind, value, priority, collection_name)
+        VALUES ($1, 'phrase', 'sensitive', 1, 'hidden-only')`, [result.rows[0].id]);
+    }
+    const oldIds = (await pool.query("SELECT id FROM captured_messages WHERE account = 'archive'")).rows.map(row => row.id);
+    assert.deepEqual(await views.count(reader), { count: '1' });
+    assert.deepEqual(await views.mark(reader, { ids: oldIds }), { count: '1' });
+    assert.deepEqual((await pool.query('SELECT 1 FROM match_views WHERE captured_message_id = ANY($1::bigint[])', [oldIds])).rows, []);
+    assert.deepEqual(await feed.list({ search: 'sensitive' }), { items: [], collections: [], nextBeforeId: '' });
   } finally {
     await pool.end();
     await admin.query(`DROP SCHEMA ${schema} CASCADE`);

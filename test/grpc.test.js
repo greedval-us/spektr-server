@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import grpc from '@grpc/grpc-js';
 import loader from '@grpc/proto-loader';
+import { createRuleCatalog } from '../src/db/rule-catalog.js';
 import { startGrpcServer } from '../src/grpc/server.js';
 
 const protoFile = fileURLToPath(new URL('../proto/spektr/v1/telegram_sessions.proto', import.meta.url));
@@ -12,6 +13,19 @@ const metadata = new grpc.Metadata();
 metadata.set('authorization', 'Bearer test-token');
 const start = { start: { accountName: 'work', phoneNumber: '+15555550123' } };
 const connected = { accountName: 'work', userId: '9007199254740993' };
+
+test('login wait metadata transports the Telegram delay without raw details', async t => {
+  const client = await serve(t, { create() {
+    throw Object.assign(new Error('private'), { code: 'RESOURCE_EXHAUSTED', retryAfterSeconds: 432 });
+  } });
+  const stream = client.createSession(metadata, options());
+  const reply = once(stream, 'error');
+  stream.write(start);
+  const [error] = await reply;
+  assert.equal(error.code, grpc.status.RESOURCE_EXHAUSTED);
+  assert.deepEqual(error.metadata.get('spektr-retry-after-seconds'), ['432']);
+  assert.doesNotMatch(error.details, /private/);
+});
 
 async function serve(t, handlers, clientAccess) {
   const server = await startGrpcServer({ host: '127.0.0.1', port: 0, token: 'test-token', handlers, clientAccess });
@@ -35,6 +49,21 @@ function connect(client, headers = metadata) {
     });
   });
 }
+
+test('session error journal requires authorization and returns only the requested page', async t => {
+  const request = { accountName: 'work', beforeId: '9007199254741001', limit: 25 };
+  const page = { entries: [{ id: '9007199254740998', occurredAt: '2026-12-10T09:00:00.000Z',
+    operation: 'rpc', method: 'channels.JoinChannel', reason: 'FLOOD_WAIT', rpcCode: 420,
+    retryAt: '2026-12-10T09:01:00.000Z' }], nextBeforeId: '9007199254740998' };
+  const listSessionErrors = t.mock.fn(async input => { assert.deepEqual(input, request); return page; });
+  const client = await serve(t, { listSessionErrors });
+  const load = headers => new Promise((resolve, reject) => {
+    client.listSessionErrors(request, headers, options(), (error, result) => error ? reject(error) : resolve(result));
+  });
+  await assert.rejects(load(new grpc.Metadata()), { code: grpc.status.UNAUTHENTICATED });
+  assert.equal(listSessionErrors.mock.callCount(), 0);
+  assert.deepEqual(await load(metadata), page);
+});
 
 test('match feed authorizes before reading and transports every reason and both discussion links', async t => {
   const query = { search: 'мост', collection: 'Город', kind: 'comment', minPriority: '0',
@@ -117,6 +146,47 @@ test('catalog RPCs require access and preserve rule IDs and collection membershi
     assert.deepEqual(await invoke(metadata), reply);
     assert.equal(ruleCatalog[name].mock.callCount(), 1);
   }
+});
+
+test('SaveRule accepts exactly 8192 encoded bytes and rejects the next byte before storage', async t => {
+  const query = t.mock.fn(async () => ({ rowCount: 1 }));
+  const client = await serve(t, { ruleCatalog: createRuleCatalog({ query }) });
+  const save = comment => new Promise((resolve, reject) => client.saveRule(
+    { id: '', kind: 'phrase', value: 'x', priority: 0, collectionId: '', comment }, metadata, options(),
+    (error, reply) => error ? reject(error) : resolve(reply)));
+  const boundary = 'ю'.repeat(4086);
+  await save(boundary);
+  await assert.rejects(save(boundary + 'x'), { code: grpc.status.RESOURCE_EXHAUSTED });
+  assert.equal(query.mock.callCount(), 1);
+});
+
+test('rule import authenticates, bounds each batch and reports committed rows in input order', async t => {
+  const inserted = new Set();
+  const query = t.mock.fn(async (_sql, [value]) => {
+    if (inserted.has(value)) throw Object.assign(new Error(), { code: '23505' });
+    if (value === '13') throw new Error('private storage detail');
+    inserted.add(value);
+    return { rowCount: 1 };
+  });
+  const client = await serve(t, { ruleCatalog: createRuleCatalog({ query }) });
+  const send = (rules, headers = metadata) => new Promise((resolve, reject) => client.importRules(
+    { rules }, headers, options(), (error, reply) => error ? reject(error) : resolve(reply)));
+  const sender = value => ({ kind: 'sender', value });
+  const first = sender('9007199254740997');
+  await assert.rejects(send([first], new grpc.Metadata()), { code: grpc.status.UNAUTHENTICATED });
+  await assert.rejects(send(Array(101).fill(first)), { code: grpc.status.INVALID_ARGUMENT });
+  await assert.rejects(send([{ ...first, comment: 'a'.repeat(8192) }]), { code: grpc.status.RESOURCE_EXHAUSTED });
+  assert.equal(query.mock.callCount(), 0);
+  assert.deepEqual(await send([first, first, { ...first, id: '42' }, sender('7')]),
+    { added: 1, duplicates: 1, failedRow: 3, errorCode: 'INVALID_ARGUMENT' });
+  assert.deepEqual([...inserted], [first.value]);
+  assert.deepEqual(await send(Array(100).fill(first)), { added: 0, duplicates: 100, failedRow: 0, errorCode: '' });
+  await assert.rejects(send([sender('8'), sender('13'), sender('7')]), error => {
+    assert.equal(error.code, grpc.status.INTERNAL);
+    assert.doesNotMatch(error.details, /private/);
+    return true;
+  });
+  assert.deepEqual([...inserted], [first.value, '8']);
 });
 
 test('deletion authenticates the client and returns the transfer summary', async t => {

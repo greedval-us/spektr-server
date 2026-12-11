@@ -1,3 +1,4 @@
+import { telegramRpc } from '../config/telegram.js';
 import { Api, utils } from 'teleproto';
 import { safeError } from './targets.js';
 
@@ -30,7 +31,7 @@ export function createDialogCleanup(client, requireActive) {
 
   async function invoke(request) {
     requireActive();
-    return client.invoke(request, undefined, { maxRetryCount: 0, floodSleepThreshold: 0, timeout: 12_000 });
+    return client.invoke(request, undefined, telegramRpc);
   }
 
   async function remove(dialog, topId, check = () => {}) {

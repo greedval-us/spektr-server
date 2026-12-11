@@ -1,5 +1,5 @@
-const defaultLimit = 50;
-const maxLimit = 100;
+import { telegramPages } from '../config/telegram.js';
+import { isPositiveId, isRulePriority } from '../validation.js';
 
 function invalidArgument() {
   throw Object.assign(new Error('Invalid match feed request'), { code: 'INVALID_ARGUMENT' });
@@ -10,17 +10,13 @@ function text(value) {
   return value;
 }
 
-export function isCaptureId(value) {
-  return typeof value === 'string' && /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n;
-}
-
 function parameters({ search = '', kind = '', collection = '', minPriority = '', beforeId = '', limit = 0 }) {
   if (!['', 'message', 'comment'].includes(kind)) invalidArgument();
-  if (!Number.isInteger(limit) || limit < 0 || limit > maxLimit) invalidArgument();
-  if (beforeId !== '' && !isCaptureId(beforeId)) invalidArgument();
+  if (!Number.isInteger(limit) || limit < 0 || limit > telegramPages.maxSize) invalidArgument();
+  if (beforeId !== '' && !isPositiveId(beforeId)) invalidArgument();
   if (minPriority !== '' && (typeof minPriority !== 'string' || !/^(0|[1-9]\d{0,9})$/.test(minPriority) ||
-      Number(minPriority) > 2147483647)) invalidArgument();
-  return [text(search).trim(), kind, text(collection), minPriority || null, beforeId || null, (limit || defaultLimit) + 1];
+      !isRulePriority(Number(minPriority)))) invalidArgument();
+  return [text(search).trim(), kind, text(collection), minPriority || null, beforeId || null, (limit || telegramPages.defaultSize) + 1];
 }
 
 function telegramPost(peerId, messageId, username) {
@@ -50,10 +46,12 @@ function feedItem({ chatId, messageId, chatKind, sourceUsername, sourceKind, dis
 // The collection picker also reads the snapshots, including labels from deleted or renamed collections.
 const pageQuery = `
   WITH RECURSIVE collection_labels(name) AS (
-    (SELECT collection_name FROM message_matches WHERE collection_name <> '' ORDER BY collection_name LIMIT 1)
+    (SELECT collection_name FROM message_matches r JOIN visible_captured_messages c ON c.id=r.captured_message_id
+     WHERE collection_name <> '' ORDER BY collection_name LIMIT 1)
     UNION ALL
     SELECT next_label.collection_name FROM collection_labels label CROSS JOIN LATERAL (
-      SELECT collection_name FROM message_matches WHERE collection_name <> '' AND collection_name > label.name
+      SELECT collection_name FROM message_matches r JOIN visible_captured_messages c ON c.id=r.captured_message_id
+      WHERE collection_name <> '' AND collection_name > label.name
       ORDER BY collection_name LIMIT 1
     ) next_label
   ), sources AS (
@@ -66,7 +64,7 @@ const pageQuery = `
                nullif(message_details#>>'{sender,title}', ''), nullif(message_details->>'postAuthor', ''),
                '@' || nullif(message_details#>>'{sender,username}', ''), message_details#>>'{sender,id}',
                sender_id::text, '') AS sender
-    FROM captured_messages c
+    FROM visible_captured_messages c
     WHERE ($5::bigint IS NULL OR c.id < $5)
   ), page AS (
     SELECT s.* FROM sources s
@@ -109,7 +107,7 @@ export function createMatchFeed(pool) {
     async list(request = {}, viewer) {
       const params = parameters(request);
       const { rows: [page] } = await pool.query(pageQuery, [...params, viewer ?? null]);
-      const limit = request.limit || defaultLimit;
+      const limit = request.limit || telegramPages.defaultSize;
       const items = page.items.slice(0, limit).map(feedItem);
       return { items, nextBeforeId: page.items.length > limit ? items.at(-1).id : '', collections: page.collections };
     },

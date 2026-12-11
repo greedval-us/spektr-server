@@ -67,6 +67,16 @@ function fixture(history, intercept) {
   return { calls, state, saved, scan: extra => scanDiscussionFeed({ ...options, ...extra }) };
 }
 
+test('skips protected roots and ephemeral comments while advancing to permitted replies', async () => {
+  const f = fixture([Object.assign(root(5, 15), { noforwards: true }), root(8, 99),
+    reply(151, 100, 5), Object.assign(reply(152, 101, 8), { ttlPeriod: 10 }), reply(153, 102, 8)]);
+  const blocked = [];
+  await f.scan({ rememberRestrictedThread: origin => blocked.push(origin.rootId) });
+  assert.deepEqual(f.saved.map(s => s.id), [153]);
+  assert.deepEqual(blocked, ['5']);
+  assert.equal(f.state.cursor, 153);
+});
+
 test('reads new direct and nested comments on old posts in an unjoined linked group', async () => {
   const prior = Array.from({ length: 110 }, (_, n) => msg(11 + n, 80));
   const f = fixture([root(5, 15), root(8, 99), msg(10, 50), ...prior, reply(150, 98, 5),

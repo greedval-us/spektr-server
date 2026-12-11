@@ -1,11 +1,13 @@
 import { phraseKey } from '../rules/index.js';
+import { ruleCatalogLimits, telegramPages } from '../config/telegram.js';
+import { isPositiveId, isRulePriority } from '../validation.js';
 
 function failure(code) {
   return Object.assign(new Error(code), { code });
 }
 
 function positiveId(id) {
-  if (typeof id !== 'string' || !/^[1-9]\d{0,18}$/.test(id) || BigInt(id) > 9223372036854775807n) {
+  if (!isPositiveId(id)) {
     throw failure('INVALID_ARGUMENT');
   }
   return id;
@@ -46,10 +48,10 @@ async function mutate(pool, sql, params) {
 }
 
 export function createRuleCatalog(pool) {
-  return {
+  const catalog = {
     async listRules({ offset = 0, limit = 0, collectionId } = {}) {
-      if (!Number.isInteger(offset) || offset < 0 || offset > 0xffffffff ||
-          !Number.isInteger(limit) || limit < 0 || limit > 100) throw failure('INVALID_ARGUMENT');
+      if (!Number.isInteger(offset) || offset < 0 || offset > ruleCatalogLimits.maxOffset ||
+          !Number.isInteger(limit) || limit < 0 || limit > telegramPages.maxSize) throw failure('INVALID_ARGUMENT');
       // One snapshot gives consistent totals even when a page is empty after a concurrent deletion.
       const { rows: [page] } = await pool.query(`
         WITH filtered AS (
@@ -68,7 +70,7 @@ export function createRuleCatalog(pool) {
           ) ORDER BY priority DESC, kind COLLATE "C", id), '[]') FROM page) AS rules,
           (SELECT coalesce(json_agg(json_build_object('id', id::text, 'name', name) ORDER BY name_key), '[]')
              FROM rule_collections) AS collections
-      `, [optionalId(collectionId), limit || 50, offset]);
+      `, [optionalId(collectionId), limit || telegramPages.defaultSize, offset]);
       return { ...page, total: Number(page.total) };
     },
 
@@ -76,7 +78,7 @@ export function createRuleCatalog(pool) {
       requireKind(kind);
       const existing = optionalId(id);
       const collection = optionalId(collectionId);
-      if (!Number.isInteger(priority) || priority < 0 || priority > 2147483647) throw failure('INVALID_ARGUMENT');
+      if (!isRulePriority(priority)) throw failure('INVALID_ARGUMENT');
       text(comment);
       if (kind === 'phrase') {
         const phrase = name(value);
@@ -93,6 +95,24 @@ export function createRuleCatalog(pool) {
               comment=$3, collection_id=$4 WHERE user_id=$5`, [...params, existing])
         : mutate(pool, `INSERT INTO monitored_telegram_users (user_id, priority, comment, collection_id)
               VALUES ($1, $2, $3, $4)`, params);
+    },
+
+    async importRules({ rules = [] } = {}) {
+      if (!Array.isArray(rules) || rules.length > ruleCatalogLimits.maxBatchEntries) throw failure('INVALID_ARGUMENT');
+      let added = 0, duplicates = 0;
+      for (const [index, rule] of rules.entries()) {
+        try {
+          if (!rule || (rule.id !== undefined && rule.id !== '')) throw failure('INVALID_ARGUMENT');
+          await catalog.saveRule(rule);
+          added++;
+        } catch (error) {
+          if (error.code === 'ALREADY_EXISTS') duplicates++;
+          else if (error.code === 'INVALID_ARGUMENT' || error.code === 'NOT_FOUND') {
+            return { added, duplicates, failedRow: index + 1, errorCode: error.code };
+          } else throw error;
+        }
+      }
+      return { added, duplicates, failedRow: 0, errorCode: '' };
     },
 
     async deleteRule({ id, kind } = {}) {
@@ -115,4 +135,5 @@ export function createRuleCatalog(pool) {
       return mutate(pool, 'DELETE FROM rule_collections WHERE id=$1', [positiveId(id)]);
     },
   };
+  return catalog;
 }

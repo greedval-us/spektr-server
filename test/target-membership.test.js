@@ -23,6 +23,24 @@ function rpcError(errorMessage, code = 400) {
   return Object.assign(new Error('sensitive RPC detail'), { code, errorMessage });
 }
 
+test('both Telegram join methods wait for admission after resolving the target', async () => {
+  let alreadyJoined = false;
+  const checks = [];
+  const membership = createTargetMembership(request => {
+    checks.push(request.className);
+    if (request instanceof Api.contacts.ResolveUsername) return resolved({ left: !alreadyJoined });
+    if (request instanceof Api.messages.CheckChatInvite) return new Api.ChatInvite({ requestNeeded: true });
+    throw new Error('Unexpected submission before admission');
+  });
+  const refused = async () => false;
+  assert.deepEqual(await membership.join(username, refused), { status: 'deferred' });
+  assert.deepEqual(await membership.join(invite, refused), { status: 'deferred' });
+  alreadyJoined = true;
+  assert.deepEqual(await membership.join(username, () => { throw new Error('Existing member used admission'); }),
+    { status: 'joined', chatId, alreadyMember: true });
+  assert.deepEqual(checks, ['contacts.ResolveUsername', 'messages.CheckChatInvite', 'contacts.ResolveUsername']);
+});
+
 test('a public group is checked live and joined once; an existing member sends no join', async () => {
   let joined = false;
   let submits = 0;

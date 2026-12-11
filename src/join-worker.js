@@ -1,16 +1,27 @@
-export function createJoinWorker({ targets, pollMs = 5000, batchSize = 4 }) {
+import { joinWorkerSchedule } from './config/telegram.js';
+
+export function createJoinWorker({
+  targets, pollMs = joinWorkerSchedule.pollMs, batchSize = joinWorkerSchedule.batchSize, dispatchGapMs = 0,
+}) {
   let started = false;
   let stopped = false;
   let timer;
   let running;
   let requested = false;
+  let nextDispatchAt = 0;
+  let scheduledAt = Infinity;
 
   function schedule(delay) {
-    clearTimeout(timer);
     if (stopped) return;
+    const now = Date.now();
+    const at = Math.max(now + delay, nextDispatchAt);
+    if (at >= scheduledAt) return;
+    clearTimeout(timer);
+    scheduledAt = at;
     timer = setTimeout(() => {
+      scheduledAt = Infinity;
       running = drain().finally(() => { running = undefined; });
-    }, delay);
+    }, at - now);
     timer.unref();
   }
 
@@ -18,13 +29,19 @@ export function createJoinWorker({ targets, pollMs = 5000, batchSize = 4 }) {
     requested = false;
     let count = 0;
     try {
-      while (!stopped && count < batchSize && await targets.processNext()) count++;
+      while (!stopped && count < batchSize && await targets.processNext()) {
+        count++;
+        if (dispatchGapMs) {
+          nextDispatchAt = Date.now() + dispatchGapMs;
+          break;
+        }
+      }
     } catch {
       // Request errors may contain Telegram or PostgreSQL connection details.
       console.warn('Не удалось обработать очередь вступления. Сервер повторит проверку.');
       requested = false;
     }
-    schedule(requested || count === batchSize ? Math.min(1000, pollMs) : pollMs);
+    schedule(requested || count === batchSize ? Math.min(joinWorkerSchedule.busyPollMs, pollMs) : pollMs);
   }
 
   function wake() {

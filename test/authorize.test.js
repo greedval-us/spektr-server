@@ -37,6 +37,7 @@ test('classifies Telegram errors and hides raw request and transport details', a
     [{ errorMessage: 'CODE_INVALID' }, 'UNAUTHENTICATED'],
     [{ errorMessage: 'PHONE_CODE_EXPIRED' }, 'DEADLINE_EXCEEDED'],
     [{ errorMessage: 'EMAIL_VERIFY_EXPIRED' }, 'DEADLINE_EXCEEDED'],
+    [{ errorMessage: 'PEER_FLOOD', code: 400 }, 'PERMISSION_DENIED'],
     [new FloodWaitError({ capture: '17', request: { className: 'secret' } }), 'RESOURCE_EXHAUSTED'],
     [new Error('secret transport error'), 'UNAVAILABLE'],
   ];
@@ -75,6 +76,26 @@ test('cancelling while a challenge is unanswered releases both caller and Telegr
   await assert.rejects(login, { code: 'CANCELLED' });
   await assert.rejects(pendingChallenge, { code: 'CANCELLED' });
   assert.equal(destroy.mock.callCount(), 1);
+});
+
+test('preserves the Telegram wait and reports the original error once', async t => {
+  const error = new FloodWaitError({ capture: '73', request: { className: 'secret' } });
+  t.mock.method(TelegramClient.prototype, 'start', async params => {
+    await params.onError(error);
+    throw new Error('AUTH_USER_CANCEL');
+  });
+  t.mock.method(TelegramClient.prototype, 'destroy', async () => {});
+  const events = [];
+  const deadline = '2026-12-11T01:12:30.000Z';
+  const onWait = t.mock.fn(async () => deadline);
+  await assert.rejects(authorizeTelegram({ ...options, accountName: 'work', recordError: event => events.push(event), onWait }),
+    { code: 'RESOURCE_EXHAUSTED', retryAfterSeconds: 73 });
+  assert.deepEqual(onWait.mock.calls.map(call => call.arguments), [[73]]);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].retryAt, deadline);
+  assert.equal(events[0].operation, 'login');
+  assert.equal(events[0].accountName, 'work');
+  assert.equal(events[0].error, error);
 });
 
 test('Teleproto stops after one invalid code and reports its original RPC failure', async t => {

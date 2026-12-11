@@ -4,7 +4,9 @@ import { createInterface } from 'node:readline/promises';
 import { Writable } from 'node:stream';
 import { sessionDirectory, telegramCredentials, validateAccountName } from '../config/index.js';
 import { writeNewSecret } from '../config/secrets.js';
-import { authorizeTelegram } from '../telegram/authorize.js';
+import { createPool, migrate } from '../db/index.js';
+import { createTelegramErrorRecorder } from '../db/telegram-errors.js';
+import { createGuardedLogin } from '../telegram/login-guard.js';
 
 async function login() {
   const name = validateAccountName(process.argv[2]);
@@ -50,20 +52,25 @@ async function login() {
     EMAIL_ADDRESS: 'Почта для входа: ',
     EMAIL_CODE: 'Код из письма: ',
   };
+  const pool = createPool(process.env.DATABASE_URL || undefined);
   try {
+    try { await migrate(pool); }
+    catch { throw new Error('Не удалось подготовить PostgreSQL для входа. Проверьте подключение к базе Spektr.'); }
+    const authorize = createGuardedLogin(pool, { directory, recordError: createTelegramErrorRecorder(pool) });
     const phoneNumber = await ask('Номер телефона с кодом страны: ');
-    const session = await authorizeTelegram({
-      apiId, apiHash, phoneNumber, signal: cancel.signal,
+    const session = await authorize({
+      apiId, apiHash, accountName: name, phoneNumber, signal: cancel.signal,
       ask: kind => ask(prompts[kind], kind !== 'EMAIL_ADDRESS'),
     });
     await writeNewSecret(path, session);
     console.info(`Сессия ${name} сохранена. Подключите её через gRPC ConnectSession или перезапустите сервер.`);
   } finally {
     terminal.close();
+    await pool.end();
   }
 }
 
 login().catch(error => {
-  console.error(error.message);
+  console.error(error.retryAfterSeconds ? `Telegram ограничил число попыток. Повторите вход через ${error.retryAfterSeconds} с.` : error.message);
   process.exitCode = 1;
 });

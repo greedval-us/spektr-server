@@ -1,11 +1,33 @@
 export const telegramConfig = Object.freeze({
   connectionRetries: 3,
-  maxConcurrentRestores: 8,
+  maxConcurrentRestores: 2,
   loginTimeoutMs: 5 * 60_000,
   maxAccountNameLength: 64,
   maxPhoneNumberBytes: 64,
   maxChallengeAnswerBytes: 4 * 1024,
   membershipFreshnessMs: 60_000,
+  membershipRetryMs: 30_000,
+  membershipChangeDelayMs: 2_000,
+  membershipChangeGapMs: 10_000,
+});
+
+export const telegramPages = Object.freeze({ defaultSize: 50, maxSize: 100 });
+
+export const ruleCatalogLimits = Object.freeze({ maxOffset: 0xffffffff, maxBatchEntries: 100 });
+
+export const telegramRpc = Object.freeze({
+  maxRetryCount: 0,
+  floodSleepThreshold: 0,
+  timeout: 12_000,
+});
+
+export const targetRpc = Object.freeze({ ...telegramRpc, timeout: 10_000 });
+
+export const sessionCleanup = Object.freeze({
+  previewTtlMs: 10 * 60_000,
+  // Each active cleanup holds a pooled PostgreSQL connection for its account lock.
+  maxConcurrentJobs: 2,
+  defaultFloodWaitSeconds: 60,
 });
 
 export const joinRetry = Object.freeze({
@@ -15,14 +37,33 @@ export const joinRetry = Object.freeze({
   defaultFloodWaitSeconds: 60,
 });
 
+export const removalRetry = Object.freeze({
+  retrySeconds: 60,
+  approvalPollSeconds: joinRetry.approvalPollSeconds,
+});
+
+export const joinWorkerSchedule = Object.freeze({
+  pollMs: 5_000,
+  busyPollMs: 1_000,
+  batchSize: 4,
+  dispatchGapMs: 10_000,
+});
+export const joinAttemptIntervalSeconds = 75 * 60;
+
 export const unreadSchedule = Object.freeze({
-  sweepMs: 60_000,
-  minimumSweepGapMs: 15_000,
+  sweepMs: 5 * 60_000,
+  minimumSweepGapMs: 60_000,
   requestGapMs: 1_000,
   retryMs: 30_000,
 });
 
+export const telegramRequestSchedule = Object.freeze({
+  globalGapMs: 300,
+  accountGapMs: 1_000,
+});
+
 export const discussionSchedule = Object.freeze({
+  pagesPerSweep: 16,
   postsPerPage: 8,
   commentsPerPage: 100,
   maxPendingPostUpdates: 256,

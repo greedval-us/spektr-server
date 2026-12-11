@@ -31,6 +31,20 @@ message SaveRuleRequest {
   string collection_id = 6;
 }
 
+// Create up to 100 rules in order. The normal RPC byte limit also applies.
+message ImportRulesRequest {
+  repeated SaveRuleRequest rules = 1;
+}
+
+message ImportRulesReply {
+  uint32 added = 1;
+  uint32 duplicates = 2;
+  // One-based position within this request, or zero on success.
+  uint32 failed_row = 3;
+  // Domain error for failed_row. Counts cover only the preceding rows.
+  string error_code = 4;
+}
+
 message CatalogRule {
   string id = 1;
   string kind = 2;

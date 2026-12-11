@@ -94,7 +94,17 @@ test('PostgreSQL pairs one proof to an approved, repeatable device credential an
     assert.deepEqual((await pool.query("SELECT encode(token_hash, 'hex') AS hash FROM client_access_tokens")).rows, [{ hash: hash(result.token) }]);
     await pool.query("UPDATE client_access_requests SET expires_at = now() - interval '1 minute'");
     assert.equal(await access.approve(first.approvalCode), false);
-    assert.ok((await ask()).approvalCode);
+    // Changing the lifetime in this isolated schema must affect issuance and approval together.
+    await pool.query("ALTER TABLE client_access_requests ALTER COLUMN expires_at SET DEFAULT (now() + interval '2 minutes')");
+    const renewed = await ask();
+    assert.ok(renewed.approvalCode);
+    const remaining = async () => (await pool.query(`
+      SELECT expires_at BETWEEN now() + interval '1 minute' AND now() + interval '2 minutes' AS valid
+      FROM client_access_requests WHERE approval_code = $1`, [renewed.approvalCode])).rows[0].valid;
+    assert.equal(await remaining(), true);
+    await pool.query("UPDATE client_access_requests SET expires_at = now() + interval '30 seconds'");
+    assert.equal(await access.approve(renewed.approvalCode), true);
+    assert.equal(await remaining(), true);
     for (let index = 1; index < 8; index++) assert.ok((await ask(newProof(), 1000 + index)).approvalCode);
     await assert.rejects(ask(newProof(), 9999), { code: 'RESOURCE_EXHAUSTED' });
   } finally {

@@ -14,9 +14,13 @@ export function telegramCredentials(env) {
   return { apiId, apiHash: env.TELEGRAM_API_HASH };
 }
 
+export function isValidAccountName(name) {
+  return typeof name === 'string' && name.length <= telegramConfig.maxAccountNameLength && /^[a-z0-9][a-z0-9_-]*$/.test(name) &&
+    !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(name);
+}
+
 export function validateAccountName(name) {
-  if (typeof name !== 'string' || name.length > telegramConfig.maxAccountNameLength || !/^[a-z0-9][a-z0-9_-]*$/.test(name) ||
-      /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(name)) {
+  if (!isValidAccountName(name)) {
     throw new Error(`Имя аккаунта должно содержать 1–${telegramConfig.maxAccountNameLength} символа a–z, 0–9, _ или - и подходить для имени файла`);
   }
   return name;

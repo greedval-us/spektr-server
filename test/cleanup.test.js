@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { Api } from 'teleproto';
+import { sessionCleanup } from '../src/config/telegram.js';
 import { createCleanupService } from '../src/sessions/cleanup.js';
 import { createDialogCleanup } from '../src/telegram/cleanup.js';
 
@@ -73,7 +74,7 @@ function setup() {
   const service = createCleanupService({ store, monitor: { targetAccount: () => ({ userId, cleanup }) },
     refreshMemberships: async () => { refreshed++; return true; }, now: () => clock });
   return { service, source, finished: finished.promise, records, leases: () => leases, refreshed: () => refreshed,
-    cleanup, changeUser: () => { userId = '14'; }, expire: () => { clock += 600001; } };
+    cleanup, changeUser: () => { userId = '14'; }, expire: () => { clock += sessionCleanup.previewTtlMs; } };
 }
 
 test('confirmation is bound to the previewed account, membership snapshot and expiry; repeats share one job', async () => {
@@ -95,10 +96,11 @@ test('confirmation is bound to the previewed account, membership snapshot and ex
   assert.deepEqual(t.records, [['1','removed'], ['-2','blocked']]);
   assert.deepEqual(result.live.map(d => d.peerId), ['-2','3']);
   assert.equal(t.refreshed(), 1);
+  const expired = await t.service.preview({ accountName: 'work' });
+  t.expire();
+  await assert.rejects(t.service.start(expired), { code: 'FAILED_PRECONDITION' });
   const next = await t.service.preview({ accountName: 'work' });
   t.changeUser();
-  await assert.rejects(t.service.start(next), { code: 'FAILED_PRECONDITION' });
-  t.expire();
   await assert.rejects(t.service.start(next), { code: 'FAILED_PRECONDITION' });
 });
 
@@ -116,4 +118,23 @@ test('Telegram flood wait stops immediately and reports the remaining wait inste
   assert.doesNotMatch(result.reason, /private/);
   assert.deepEqual(t.records, []);
   await assert.rejects(t.service.preview({ accountName: 'work' }), { code: 'RESOURCE_EXHAUSTED' });
+});
+
+test('cleanup skips changed dialog types and records a permanent failure without stopping the next item', async () => {
+  const t = setup();
+  t.source.set('3', { peerId: '3', kind: 'private', topId: 8 });
+  t.source.set('4', { peerId: '4', kind: 'private', topId: 9 });
+  const plan = await t.service.preview({ accountName: 'work' });
+  t.source.set('3', { peerId: '3', kind: 'group', topId: 8 });
+  t.source.delete('4');
+  const attempted = [];
+  t.cleanup.remove = async dialog => {
+    attempted.push(dialog.peerId);
+    throw Object.assign(new Error('internal detail'), { code: 'PERMISSION_DENIED' });
+  };
+  await t.service.start(plan);
+  await t.finished;
+  assert.deepEqual(attempted, ['1']);
+  assert.deepEqual(t.records, [['1', 'failed'], ['-2', 'blocked'], ['3', 'blocked'], ['4', 'removed']]);
+  assert.equal((await t.service.status(plan)).status, 'partial');
 });

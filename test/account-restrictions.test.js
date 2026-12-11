@@ -1,0 +1,130 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import test from 'node:test';
+import { Api, TelegramClient } from 'teleproto';
+import { RPCMessageToError } from 'teleproto/errors';
+import { createTelegramMonitor } from '../src/telegram/client.js';
+import { createRequestScheduler } from '../src/telegram/request-scheduler.js';
+import { createPool, migrate } from '../src/db/index.js';
+import { createUnreadWaitStore } from '../src/db/unread-waits.js';
+import { listSessionInfo, setSessionParticipation } from '../src/db/participation.js';
+import { reserveNextTarget } from '../src/db/join-queue.js';
+
+for (const [errorMessage, errorCode, expectedReason] of [
+  ['FROZEN_METHOD_INVALID', 420, 'account_frozen'], ['PEER_FLOOD', 400, 'restricted'],
+]) {
+  test(`${errorMessage} pauses new joins across reconnect, while history stays readable`, async t => {
+    const restrictions = [];
+    const waits = {
+      remaining: async () => 0,
+      postpone() { assert.fail('Account restrictions must not create a timed wait'); },
+      restrictions: async () => [...restrictions],
+      async restrict(userId, method, reason) { restrictions.push({ method, reason }); },
+    };
+    const calls = [];
+    let sdk;
+    t.mock.method(TelegramClient.prototype, 'connect', async function () {
+      Object.defineProperty(this, 'connected', { value: true });
+      sdk = this;
+    });
+    t.mock.method(TelegramClient.prototype, 'getMe', async () => new Api.User({ id: 77n }));
+    t.mock.method(TelegramClient.prototype, 'invoke', async request => {
+      calls.push(request.className);
+      if (request instanceof Api.channels.JoinChannel) throw RPCMessageToError({ errorCode, errorMessage }, request);
+      return {};
+    });
+    const records = [];
+    const monitorOptions = { apiId: 111, apiHash: 'x'.repeat(32), onMessage() {}, shouldRead: () => false,
+      recordError: event => records.push(event),
+      unreadWaits: waits, requestSchedule: { globalGapMs: 0, accountGapMs: 0 } };
+    const data = Buffer.concat([Buffer.from([2, 127, 0, 0, 1, 1, 187]), Buffer.alloc(256, 3)]);
+    const session = '1' + data.toString('base64');
+    const denied = { code: 'PERMISSION_DENIED', failureReason: expectedReason, retryable: false };
+    for (const name of ['original', 'restored']) {
+      const monitor = createTelegramMonitor(monitorOptions);
+      try {
+        await monitor.connect({ name, session });
+        if (name === 'original') await assert.rejects(sdk.invoke(new Api.channels.JoinChannel({
+          channel: new Api.InputChannel({ channelId: 3n, accessHash: 4n }),
+        })), denied);
+        await assert.rejects(sdk.invoke(new Api.messages.ImportChatInvite({ hash: 'private-example' })), denied);
+        await sdk.invoke(new Api.messages.GetHistory({ peer: new Api.InputPeerSelf() }));
+      } finally {
+        await monitor.stop();
+      }
+    }
+    assert.deepEqual(calls, ['channels.JoinChannel', 'messages.GetHistory', 'messages.GetHistory']);
+    assert.equal(restrictions.length, 1);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].accountName, 'original');
+    assert.equal(records[0].retryAt, undefined);
+  });
+}
+
+test('a generic flood records the locally enforced fallback deadline when persistence fails', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  t.mock.method(console, 'warn', () => {});
+  const waits = { remaining: async () => 0, postpone: async () => { throw new Error('offline'); } };
+  const record = t.mock.fn();
+  const schedule = createRequestScheduler(waits, { globalGapMs: 0, accountGapMs: 0 })('77', new AbortController().signal, record);
+  const error = Object.assign(new Error(), { code: 420 });
+  const send = t.mock.fn(async () => { throw error; });
+  const method = 'messages.GetHistory';
+  await assert.rejects(schedule(send, undefined, method), { code: 'RESOURCE_EXHAUSTED', retryAfterSeconds: 60 });
+  await assert.rejects(schedule(send, undefined, method), { code: 'RESOURCE_EXHAUSTED', retryAfterSeconds: 60 });
+  assert.equal(send.mock.callCount(), 1);
+  assert.deepEqual(record.mock.calls.map(call => call.arguments), [[method, error, new Date(1_060_000).toISOString()]]);
+});
+
+test('another active session observes persisted write restrictions, and a failed persistence is retried', async () => {
+  let persisted = [], attempts = 0, sends = 0;
+  const waits = {
+    remaining: async () => 0,
+    restrictions: async () => persisted,
+    async restrict(id, method, reason) {
+      if (++attempts === 1) throw new Error('offline');
+      persisted = [{ method, reason }];
+    },
+  };
+  const start = () => createRequestScheduler(waits, { globalGapMs: 0, accountGapMs: 0 })('77', new AbortController().signal);
+  const first = start(), second = start();
+  const send = async () => { sends++; };
+  const denied = { code: 'PERMISSION_DENIED', retryable: false };
+  await second(send, undefined, 'messages.GetDialogs');
+  const rejectedJoin = async () => { throw Object.assign(new Error(), { errorMessage: 'PEER_FLOOD' }); };
+  await assert.rejects(first(rejectedJoin, undefined, 'channels.JoinChannel'), denied);
+  await assert.rejects(first(send, undefined, 'messages.ImportChatInvite'), denied);
+  assert.equal(attempts, 2);
+  await assert.rejects(second(send, undefined, 'channels.JoinChannel'), denied);
+  assert.equal(sends, 1);
+});
+
+test('persisted restrictions follow Telegram identity and keep it out of new join assignments', {
+  skip: !process.env.TEST_DATABASE_URL && 'Set TEST_DATABASE_URL to run with PostgreSQL',
+}, async () => {
+  const schema = 'spektr_restrictions_' + randomUUID().replaceAll('-', '');
+  const admin = createPool(process.env.TEST_DATABASE_URL);
+  const url = new URL(process.env.TEST_DATABASE_URL);
+  url.searchParams.set('options', '-c search_path=' + schema);
+  const pool = createPool(url.href);
+  const online = [{ accountName: 'renamed', userId: '77' }];
+  try {
+    await admin.query('CREATE SCHEMA ' + schema);
+    await migrate(pool);
+    const waits = createUnreadWaitStore(pool);
+    await waits.restrict('77', 'messages.ImportChatInvite', 'PEER_FLOOD');
+    await waits.restrict('77', 'messages.ImportChatInvite', 'FROZEN_METHOD_INVALID');
+    await waits.restrict('77', 'messages.ImportChatInvite', 'PEER_FLOOD');
+    assert.deepEqual(await waits.restrictions('77'), [{ method: 'messages.ImportChatInvite', reason: 'FROZEN_METHOD_INVALID' }]);
+    assert.equal((await listSessionInfo(pool, ['renamed'], online))[0].acceptsJoins, false);
+    await assert.rejects(setSessionParticipation(pool, { connectedSessions: () => online },
+      { accountName: 'renamed', enabled: true }), { participationReason: 'telegram_restricted' });
+    await pool.query(`INSERT INTO telegram_join_targets(target_kind, target_value) VALUES ('username', 'example')`);
+    assert.equal(await reserveNextTarget(pool, () => online, () => true), null);
+    assert.deepEqual(await waits.restrictions('78'), []);
+  } finally {
+    await pool.end();
+    try { await admin.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE'); }
+    finally { await admin.end(); }
+  }
+});

@@ -1,8 +1,6 @@
 import { transaction } from './pool.js';
 import { coverTarget, reopenDepartedTarget } from './target-coverage.js';
-
-const covered = new Set(['joined', 'already_member']);
-const scheduled = new Set(['pending', 'assigned', 'joining', 'awaiting_approval']);
+import { chatsForTransfer, isCovered, isScheduled, planTransfer } from '../sessions/chat-transfer.js';
 
 function failure(code) {
   return Object.assign(new Error(code), { code });
@@ -24,8 +22,7 @@ async function recordCoverage(client, row, chatId, sessionNames) {
   return row.status === 'needs_invite' ? 'needsInviteCount' : 'queuedCount';
 }
 
-async function transferChat(client, chat, sessionNames) {
-  const { chat_id: chatId, title, username } = chat;
+async function lockTransferTargets(client, { chat_id: chatId, username }) {
   const known = await client.query(`SELECT * FROM telegram_join_targets
     WHERE chat_id = $1 OR (target_kind = 'username' AND target_value = $2)
     ORDER BY id FOR UPDATE`, [chatId, username]);
@@ -35,49 +32,48 @@ async function transferChat(client, chat, sessionNames) {
     WHERE NOT pg_try_advisory_xact_lock(hashtextextended(current_schema() || ':spektr-target:' || id::text, 0))
     LIMIT 1`, [known.rows.map(row => row.id)]);
   if (busy.rowCount) throw failure('ABORTED');
+  return known.rows;
+}
 
+async function prepareCandidates(client, chatId, known, sessionNames) {
   const candidates = [];
   let linklessOwner;
-  const publicNameTaken = known.rows.some(row => row.target_kind === 'username' && row.target_value === username &&
-    row.chat_id && row.chat_id !== chatId);
-  for (let row of known.rows) {
+  for (let row of known) {
     if (row.chat_id && row.chat_id !== chatId) continue;
     const knewChat = Boolean(row.chat_id);
-    if (covered.has(row.status)) {
-      if (sessionNames === null || sessionNames.includes(row.account)) {
-        row = await reopenDepartedTarget(client, row);
-        if (covered.has(row.status)) {
-          if (row.target_kind !== 'chat_id') return 'coveredCount';
-          linklessOwner = row;
-        }
+    const saved = sessionNames === null || sessionNames.includes(row.account);
+    if (isCovered(row) && saved) {
+      row = await reopenDepartedTarget(client, row);
+      if (isCovered(row)) {
+        if (row.target_kind !== 'chat_id') return { covered: true };
+        linklessOwner = row;
       }
     }
-    if (row.status === 'failed' || (sessionNames && row.account && !sessionNames.includes(row.account)) ||
-        (knewChat && !row.chat_id)) {
+    if (row.status === 'failed' || (row.account && !saved) || (knewChat && !row.chat_id)) {
       // Preserve references from obsolete registrations and completed attempts without reserving the peer.
       row = (await client.query(`UPDATE telegram_join_targets SET account = NULL, status = 'left', chat_id = $2,
         recheck_membership = false WHERE id = $1 RETURNING *`, [row.id, chatId])).rows[0];
     }
     candidates.push(row);
   }
+  return { candidates, linklessOwner };
+}
 
-  // Prefer an outstanding reservation, then the snapshot's current username or
-  // a previously verified invitation. A username can move to a different chat.
-  let row = candidates.find(candidate => candidate.chat_id === chatId && scheduled.has(candidate.status));
-  row ??= candidates.find(candidate => candidate.target_kind === 'username' && candidate.target_value === username);
-  if (!row && username && !publicNameTaken) {
-    row = (await client.query(`INSERT INTO telegram_join_targets (target_kind, target_value)
+async function resolveTransferTarget(client, chat, plan) {
+  const { chat_id: chatId, title, username } = chat;
+  if (plan.tryUsername) {
+    const row = (await client.query(`INSERT INTO telegram_join_targets (target_kind, target_value)
       VALUES ('username', $1) ON CONFLICT (target_kind, target_value) DO UPDATE
       SET target_value = EXCLUDED.target_value RETURNING *`, [username])).rows[0];
-    if (row.chat_id && row.chat_id !== chatId) row = null;
+    if (!row.chat_id || row.chat_id === chatId) return row;
   }
-  row ??= candidates.find(candidate => candidate.target_kind === 'invite_hash');
-  row ??= candidates.find(candidate => candidate.target_kind === 'username' && !chat.fromSnapshot);
-  row ??= candidates.find(candidate => candidate.target_kind === 'chat_id');
-  if (!row) {
-    row = (await client.query(`INSERT INTO telegram_join_targets (target_kind, target_value, chat_id, title, status)
-      VALUES ('chat_id', $1::bigint::text, $1, $2, 'needs_invite') RETURNING *`, [chatId, title])).rows[0];
-  }
+  if (plan.row) return plan.row;
+  const { rows } = await client.query(`INSERT INTO telegram_join_targets (target_kind, target_value, chat_id, title, status)
+    VALUES ('chat_id', $1::bigint::text, $1, $2, 'needs_invite') RETURNING *`, [chatId, title]);
+  return rows[0];
+}
+
+async function applyTransfer(client, row, { chat_id: chatId, title }, linklessOwner, sessionNames) {
   if (linklessOwner) {
     if (row.target_kind !== 'chat_id') {
       await client.query(`UPDATE telegram_join_targets SET account = $2, status = 'already_member', chat_id = $3,
@@ -86,7 +82,7 @@ async function transferChat(client, chat, sessionNames) {
     }
     return 'coveredCount';
   }
-  if (row.target_kind === 'chat_id' || !scheduled.has(row.status)) {
+  if (row.target_kind === 'chat_id' || !isScheduled(row)) {
     const status = row.target_kind === 'chat_id' ? 'needs_invite' : 'pending';
     row = (await client.query(`UPDATE telegram_join_targets SET account = NULL, status = $2, chat_id = $3,
       title = $4, membership_observed_at = NULL, recheck_membership = false, next_join_at = now(), join_failures = 0
@@ -96,6 +92,17 @@ async function transferChat(client, chat, sessionNames) {
       [row.id, chatId])).rows[0];
   }
   return recordCoverage(client, row, chatId, sessionNames);
+}
+
+async function transferChat(client, chat, sessionNames) {
+  const known = await lockTransferTargets(client, chat);
+  const prepared = await prepareCandidates(client, chat.chat_id, known, sessionNames);
+  if (prepared.covered) return 'coveredCount';
+  const publicNameTaken = known.some(row => row.target_kind === 'username' && row.target_value === chat.username &&
+    row.chat_id && row.chat_id !== chat.chat_id);
+  const plan = planTransfer(chat, prepared.candidates, publicNameTaken);
+  const row = await resolveTransferTarget(client, chat, plan);
+  return applyTransfer(client, row, chat, prepared.linklessOwner, sessionNames);
 }
 
 export function removeSessionData(pool, accountName, remainingSessionNames = null) {
@@ -121,16 +128,7 @@ export function removeSessionData(pool, accountName, remainingSessionNames = nul
       FROM telegram_join_targets t JOIN telegram_accounts a USING (account)
       LEFT JOIN telegram_membership_snapshots s USING (account)
       WHERE t.account = $1 ORDER BY t.id FOR UPDATE OF t`, [accountName]);
-    const chats = new Map();
-    for (const target of owned) {
-      if (target.chat_id && (scheduled.has(target.status) || (covered.has(target.status) && !target.departed))) {
-        chats.set(target.chat_id, { chat_id: target.chat_id, title: target.title, username: null });
-      }
-    }
-    for (const membership of memberships) {
-      const username = /^[a-z][a-z0-9_]{0,31}$/.test(membership.username) ? membership.username : null;
-      chats.set(membership.chat_id, { ...membership, username, fromSnapshot: true });
-    }
+    const chats = chatsForTransfer(owned, memberships);
 
     await client.query(`UPDATE telegram_join_targets SET status = 'left', account = NULL,
       recheck_membership = false WHERE account = $1 AND chat_id IS NOT NULL`, [accountName]);
@@ -141,9 +139,14 @@ export function removeSessionData(pool, accountName, remainingSessionNames = nul
     await client.query('DELETE FROM telegram_membership_snapshots WHERE account = $1', [accountName]);
     await client.query('DELETE FROM telegram_cleanup_runs WHERE account = $1', [accountName]);
     await client.query('DELETE FROM telegram_accounts WHERE account = $1', [accountName]);
+    // A later session can reuse this name. Preserve pre-identity diagnostics
+    // for administrators without attributing them to its replacement.
+    await client.query(`UPDATE server_logs SET account = NULL WHERE account = $1
+      AND level IN ('warn','error') AND event IN ('telegram.login','telegram.connect')
+      AND context->>'userId' IS NULL`, [accountName]);
 
     const counts = { queuedCount: 0, coveredCount: 0, needsInviteCount: 0 };
-    for (const chat of chats.values()) counts[await transferChat(client, chat, sessionNames)]++;
+    for (const chat of chats) counts[await transferChat(client, chat, sessionNames)]++;
     // A previously unresolved @username may already have been matched to its
     // chat above. Count and reconcile only the remaining independent references.
     const unresolved = await client.query('SELECT * FROM telegram_join_targets WHERE id = ANY($1::bigint[]) AND chat_id IS NULL',

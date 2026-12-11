@@ -8,6 +8,7 @@ config/tls/
 /config/rules.json
 .grpc-token
 .pending-*
+.login-wait-*
 *.session
 *.session.removing
 *.key

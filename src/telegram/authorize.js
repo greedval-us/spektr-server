@@ -1,7 +1,8 @@
 import { Logger, TelegramClient } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
-import { telegramConfig } from '../config/telegram.js';
+import { joinRetry, telegramConfig, telegramRpc } from '../config/telegram.js';
 import { loginErrorMessages } from '../resources/errors.js';
+import { accountRestriction, floodWait } from './group-errors.js';
 
 function failure(code) {
   return Object.assign(new Error(loginErrorMessages[code]), { code });
@@ -9,11 +10,13 @@ function failure(code) {
 
 function fromTelegram(error) {
   if (typeof error?.code === 'string' && Object.hasOwn(loginErrorMessages, error.code)) return failure(error.code);
-  if (error?.code === 420 || error?.code === 429) return failure('RESOURCE_EXHAUSTED');
+  if (accountRestriction(error)) return failure('PERMISSION_DENIED');
+  const wait = floodWait(error);
+  if (wait || ['PHONE_NUMBER_FLOOD', 'PHONE_PASSWORD_FLOOD'].includes(error?.errorMessage)) {
+    const seconds = wait?.accountAtCapacity ? 2_147_483_647 : wait?.retryAfterSeconds ?? joinRetry.defaultFloodWaitSeconds;
+    return Object.assign(failure('RESOURCE_EXHAUSTED'), { retryAfterSeconds: Math.max(1, seconds) });
+  }
   switch (error?.errorMessage) {
-    case 'PHONE_NUMBER_FLOOD':
-    case 'PHONE_PASSWORD_FLOOD':
-      return failure('RESOURCE_EXHAUSTED');
     case 'PHONE_NUMBER_INVALID':
     case 'EMAIL_INVALID':
     case 'EMAIL_NOT_ALLOWED':
@@ -47,7 +50,8 @@ function aborted(signal) {
     ? 'DEADLINE_EXCEEDED' : 'CANCELLED');
 }
 
-export async function authorizeTelegram({ apiId, apiHash, phoneNumber, ask, signal = AbortSignal.timeout(telegramConfig.loginTimeoutMs) }) {
+export async function authorizeTelegram({ apiId, apiHash, accountName, phoneNumber, ask, recordError, onWait,
+  signal = AbortSignal.timeout(telegramConfig.loginTimeoutMs) }) {
   if (signal.aborted) throw aborted(signal);
   if (!phoneNumber || typeof phoneNumber !== 'string') throw failure('INVALID_ARGUMENT');
   if (!apiId || !apiHash) throw failure('FAILED_PRECONDITION');
@@ -55,7 +59,7 @@ export async function authorizeTelegram({ apiId, apiHash, phoneNumber, ask, sign
   const client = new TelegramClient(session, apiId, apiHash, {
     baseLogger: new Logger('none'),
     connectionRetries: telegramConfig.connectionRetries,
-    floodSleepThreshold: 0,
+    floodSleepThreshold: telegramRpc.floodSleepThreshold,
   });
   const interrupted = Promise.withResolvers();
   const onAbort = () => interrupted.reject(aborted(signal));
@@ -80,7 +84,7 @@ export async function authorizeTelegram({ apiId, apiHash, phoneNumber, ask, sign
       emailVerification: () => challenge('EMAIL_CODE'),
       onError: error => {
         // Returning true makes Teleproto replace the RPC failure with AUTH_USER_CANCEL.
-        stepError = fromTelegram(error);
+        stepError = error;
         return true;
       },
     }), interrupted.promise]);
@@ -89,8 +93,14 @@ export async function authorizeTelegram({ apiId, apiHash, phoneNumber, ask, sign
     if (!saved) throw failure('UNAVAILABLE');
     return saved;
   } catch (error) {
-    if (signal.aborted) throw aborted(signal);
-    throw stepError ?? fromTelegram(error);
+    const original = stepError ?? error;
+    const reported = fromTelegram(original);
+    if (signal.aborted && !reported.retryAfterSeconds) throw aborted(signal);
+    const retryAt = reported.retryAfterSeconds ? await onWait?.(reported.retryAfterSeconds) : undefined;
+    if (!(typeof original?.code === 'string' && Object.hasOwn(loginErrorMessages, original.code))) {
+      await recordError?.({ operation: 'login', accountName, error: original, retryAt });
+    }
+    throw reported;
   } finally {
     try {
       // destroy() immediately marks the client as destroyed. A stalled socket

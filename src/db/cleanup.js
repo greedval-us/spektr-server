@@ -1,3 +1,4 @@
+import { databaseTimeouts } from '../config/database.js';
 import { transaction } from './pool.js';
 
 const accountLock = "hashtextextended(current_schema() || ':spektr-account:' || $1::text, 0)";
@@ -34,7 +35,7 @@ export function createCleanupStore(pool) {
     try {
       await client.query('BEGIN');
       // Bound waiting for a join that started before the operator confirmed.
-      await client.query("SET LOCAL lock_timeout = '15s'");
+      await client.query("SELECT set_config('lock_timeout', $1, true)", [databaseTimeouts.cleanupLockMs + 'ms']);
       await client.query(`SELECT pg_advisory_lock(${accountLock})`, [accountName]);
       acquired = true;
       const identity = await client.query(`

@@ -1,4 +1,5 @@
 import { joinRetry, telegramConfig } from '../config/telegram.js';
+import { recordJoinError, reserveJoinAttempt } from './join-queue.js';
 import { reconcileRemovedJoin } from './target-removals.js';
 
 export async function saveJoinResult(client, id, status, chatId, submitted = false) {
@@ -30,24 +31,18 @@ export async function saveJoinResult(client, id, status, chatId, submitted = fal
   }
 }
 
-export async function checkApproval(client, row, account) {
-  if (row.chat_id) {
-    const membership = await client.query(`SELECT 1 FROM telegram_join_targets t
-      JOIN telegram_memberships m ON (m.account, m.chat_id) = (t.account, t.chat_id)
-      JOIN telegram_membership_snapshots s ON s.account = m.account AND s.telegram_user_id = $2
-      WHERE t.id = $1 AND s.scan_started_at >= coalesce(t.approval_requested_at, t.created_at)
-        AND s.synced_at >= now() - $3 * interval '1 millisecond'`, [row.id, account.userId, telegramConfig.membershipFreshnessMs]);
-    if (membership.rowCount) return saveJoinResult(client, row.id, 'joined', row.chat_id);
-  }
-  // An old public username can be reassigned. Only a private invite identifies
-  // the same peer if its numeric ID was never recorded with the request.
-  if (!row.chat_id && row.target_kind === 'username') {
-    return saveJoinResult(client, row.id, 'awaiting_approval', null);
-  }
-  const result = await account.inspect({ kind: row.target_kind, value: row.target_value, chatId: row.chat_id ?? '' });
-  if (row.chat_id && result.chatId && row.chat_id !== result.chatId) {
-    throw Object.assign(new Error('The reference now points to another chat.'), { code: 'INVALID_ARGUMENT' });
-  }
-  const confirmed = result.status === 'joined' && result.chatId;
-  return saveJoinResult(client, row.id, confirmed ? 'joined' : 'awaiting_approval', result.chatId);
+export function claimedJoinStore(client, row, userId, intervalSeconds) {
+  return {
+    save: (status, chatId, submitted) => saveJoinResult(client, row.id, status, chatId, submitted),
+    recordError: error => recordJoinError(client, row, error),
+    reserveAttempt: intervalSeconds ? () => reserveJoinAttempt(client, userId, intervalSeconds) : undefined,
+    async confirmedApproval() {
+      const membership = await client.query(`SELECT 1 FROM telegram_join_targets t
+        JOIN telegram_memberships m ON (m.account, m.chat_id) = (t.account, t.chat_id)
+        JOIN telegram_membership_snapshots s ON s.account = m.account AND s.telegram_user_id = $2
+        WHERE t.id = $1 AND s.scan_started_at >= coalesce(t.approval_requested_at, t.created_at)
+          AND s.synced_at >= now() - $3 * interval '1 millisecond'`, [row.id, userId, telegramConfig.membershipFreshnessMs]);
+      return membership.rowCount > 0;
+    },
+  };
 }

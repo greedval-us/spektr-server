@@ -35,7 +35,7 @@ test('membership snapshots reconcile a complete list atomically, page by signed 
     await admin.query(`CREATE SCHEMA ${schema}`);
     await migrate(pool);
     assert.deepEqual(await read(), noSnapshot);
-    await store.replace('alpha', '11', [archived, group, channel]);
+    assert.equal(await store.replace('alpha', '11', [archived, group, channel]), true);
     await store.replace('beta', '22', [channel]);
     const first = await read({ userId: '11', limit: 2 });
     assert.deepEqual(first.memberships, [group, channel]);
@@ -56,7 +56,12 @@ test('membership snapshots reconcile a complete list atomically, page by signed 
     assert.deepEqual(await read({ userId: '22' }), noSnapshot);
 
     const renamed = { ...group, title: 'New title', username: 'newname' };
-    await store.replace('alpha', '11', [renamed, channel]);
+    const staleStart = await store.identify('alpha', '11');
+    await pool.query("UPDATE telegram_membership_snapshots SET last_conflict_exit_at=clock_timestamp() WHERE account='alpha'");
+    assert.equal(await store.replace('alpha', '11', [archived], staleStart), false);
+    assert.deepEqual(await read({ userId: '11', limit: 2 }), first);
+    const freshStart = await store.identify('alpha', '11');
+    assert.equal(await store.replace('alpha', '11', [renamed, channel], freshStart), true);
     const confirmed = await read();
     assert.deepEqual(confirmed.memberships, [renamed, channel]);
     assert.deepEqual(await details.read('alpha', group.chatId), { ...saved, membership: renamed });

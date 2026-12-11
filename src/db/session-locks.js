@@ -1,23 +1,58 @@
 const keyHash = 'hashtextextended(current_schema() || $1::text, 0)';
 
-// Hold locks across Telegram calls without holding a database transaction open.
+function lockFailure(message) {
+  return Object.assign(new Error(message), { code: 'ABORTED' });
+}
+
+// A checked-out pg client has no pool error listener. Losing the connection
+// releases its advisory locks, including while we are waiting for Telegram.
 export async function withSessionLocks(pool, run) {
   const client = await pool.connect();
   const acquired = [];
-  let discard = false;
-  async function lock(key, shared = false) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const lost = () => controller.abort(lockFailure('Lost PostgreSQL session locks'));
+  client.on('error', lost);
+  client.on('end', lost);
+
+  const db = {
+    signal,
+    async query(...args) {
+      signal.throwIfAborted();
+      const result = await client.query(...args);
+      signal.throwIfAborted();
+      return result;
+    },
+  };
+
+  async function tryLock(key, shared = false) {
     const suffix = shared ? '_shared' : '';
-    const result = await client.query(`SELECT pg_try_advisory_lock${suffix}(${keyHash}) AS locked`, [key]);
-    if (!result.rows[0].locked) throw Object.assign(new Error('Operation in progress'), { code: 'ABORTED' });
+    const result = await db.query(`SELECT pg_try_advisory_lock${suffix}(${keyHash}) AS locked`, [key]);
+    if (!result.rows[0].locked) return false;
     acquired.push({ key, suffix });
+    return true;
   }
+
+  async function lock(key, shared = false) {
+    if (!await tryLock(key, shared)) throw lockFailure('Operation in progress');
+  }
+
   try {
-    return await run(client, lock);
+    const result = await run(db, lock, tryLock);
+    signal.throwIfAborted();
+    return result;
+  } catch (error) {
+    // SDKs can translate cancellation into a generic transport error.
+    throw signal.aborted ? signal.reason : error;
   } finally {
+    let discard = false;
     for (const { key, suffix } of acquired.reverse()) {
+      if (signal.aborted) break;
       try { await client.query(`SELECT pg_advisory_unlock${suffix}(${keyHash})`, [key]); }
-      catch { discard = true; }
+      catch { discard = true; break; }
     }
-    client.release(discard);
+    client.removeListener('end', lost);
+    client.removeListener('error', lost);
+    client.release(discard || signal.aborted);
   }
 }

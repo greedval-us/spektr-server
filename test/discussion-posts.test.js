@@ -10,6 +10,29 @@ const post = id => new Api.Message({ id, date: 35, post: true, peerId: utils.get
   replies: new Api.MessageReplies({ comments: true, channelId: group.id, replies: 3, maxId: 110 }) });
 const comment = (id, date) => new Api.Message({ id, date, peerId: utils.getPeer(group) });
 
+test('ignores protected posts and roots and advances past disappearing comments', async () => {
+  const saved = [];
+  const checked = [];
+  const cursors = [];
+  const options = { channel, groupId, userId: '77', monitoringStartedAt: 0, isActive: () => true,
+    request: run => run(), client: { getMessages: async (_peer, query) => query.replyTo
+      ? [Object.assign(comment(109, 50), { ttlPeriod: 5 }), comment(110, 51)]
+      : [Object.assign(post(1), { noforwards: true }), post(2), post(3)] },
+    invoke: async rpc => {
+      if (rpc instanceof Api.messages.ReadDiscussion) return true;
+      checked.push(rpc.msgId);
+      return { messages: [Object.assign(comment(30, 35), { noforwards: rpc.msgId === 2 })], chats: [group] };
+    },
+    store: { open: async () => ({ cursor: 10, startedAt: 0 }), rotation: async () => 0,
+      threadCursor: async () => 10, advanceThread: async ({ cursor }) => cursors.push(cursor) },
+    processMessage: async (message, origin) => saved.push([message.id, origin.postId]),
+  };
+  await scanDiscussionPosts(options);
+  assert.deepEqual(checked, [1, 2, 3]);
+  assert.deepEqual(saved, [[110, '3']]);
+  assert.deepEqual(cursors, [110, 110, 110]);
+});
+
 test('a private group timeline falls back to threads of recent, older and updated posts, and resumes after failure', async () => {
   const cursors = new Map();
   const saved = [];
@@ -50,4 +73,27 @@ test('a private group timeline falls back to threads of recent, older and update
   assert.deepEqual(receipts, [110,110,110]);
   await scanDiscussionPosts(options);
   assert.equal(saved.length, 6);
+});
+
+test('stopping during a read receipt leaves the thread checkpoint and rotation intact', async () => {
+  let active = true;
+  const writes = [];
+  const options = {
+    channel, groupId, userId: '77', isActive: () => active, request: run => run(),
+    store: {
+      open: async () => ({ startedAt: 50, cursor: 90 }), rotation: async () => 10,
+      threadCursor: async () => 90, advanceThread: row => writes.push(row), setRotation: row => writes.push(row),
+    },
+    client: { getMessages: async (_peer, query) => query.replyTo ? [comment(100, 60)] : [post(7)] },
+    invoke: async rpc => {
+      if (rpc instanceof Api.messages.GetDiscussionMessage) return { messages: [comment(8, 35)], chats: [group] };
+      assert.ok(rpc instanceof Api.messages.ReadDiscussion);
+      active = false;
+      return true;
+    },
+    processMessage: async () => {},
+  };
+  await scanDiscussionPosts(options);
+  assert.equal(active, false);
+  assert.deepEqual(writes, []);
 });

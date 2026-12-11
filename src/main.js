@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import { createMessageCollector } from './collector.js';
 import { listAccountNames, loadConfig, ruleRefreshIntervalMs } from './config/index.js';
-import { telegramConfig } from './config/telegram.js';
+import { joinAttemptIntervalSeconds, joinWorkerSchedule, telegramConfig, telegramRequestSchedule } from './config/telegram.js';
 import { createPool, migrate, saveMatches } from './db/index.js';
 import { createMembershipStore } from './db/memberships.js';
 import { createMembershipDetailsStore } from './db/membership-details.js';
@@ -10,11 +10,14 @@ import { listSessionInfo, setSessionParticipation } from './db/participation.js'
 import { removeSessionData } from './db/remove-session.js';
 import { loadStoredRules } from './db/rules.js';
 import { createUnreadWaitStore } from './db/unread-waits.js';
+import { createTelegramErrorRecorder } from './db/telegram-errors.js';
+import { createSessionErrorReader } from './db/session-errors.js';
+import { createSessionKeyLocks } from './db/session-key-locks.js';
 import { createDiscussionStore } from './db/discussion-store.js';
 import { createRuleCatalog } from './db/rule-catalog.js';
 import { createMatchFeed } from './db/match-feed.js';
 import { createMatchViews } from './db/match-views.js';
-import { createTargetService } from './db/targets.js';
+import { createTargetService } from './targets/service.js';
 import { grpcConfig } from './grpc/config.js';
 import { createClientAccess } from './grpc/client-access.js';
 import { startGrpcServer } from './grpc/server.js';
@@ -23,7 +26,7 @@ import { createJoinWorker } from './join-worker.js';
 import { createSessionService } from './sessions/service.js';
 import { createCleanupService } from './sessions/cleanup.js';
 import { createMembershipService } from './session-memberships.js';
-import { authorizeTelegram } from './telegram/authorize.js';
+import { createGuardedLogin } from './telegram/login-guard.js';
 import { createTelegramMonitor } from './telegram/client.js';
 
 async function restoreAccounts(accounts, sessions, signal) {
@@ -46,28 +49,32 @@ async function main() {
   const { accounts, apiId, apiHash, directory, matchRules, host, port } = await loadConfig(process.env);
   const rpcConfig = await grpcConfig(process.env, directory);
   const pool = createPool(process.env.DATABASE_URL || undefined);
+  const recordError = createTelegramErrorRecorder(pool);
   const server = createHealthServer(pool);
   const collector = createMessageCollector({
     loadRules: () => loadStoredRules(pool),
     fallbackMatchRules: matchRules,
     saveMessage: (message, matches) => saveMatches(pool, message, matches),
   });
-  const monitor = createTelegramMonitor({ apiId, apiHash, onMessage: collector.receive,
-    shouldRead: collector.hasRules, unreadWaits: createUnreadWaitStore(pool), discussionStore: createDiscussionStore(pool) });
+  const monitor = createTelegramMonitor({ apiId, apiHash, onMessage: collector.receive, recordError, acquireKey: createSessionKeyLocks(pool),
+    shouldRead: collector.hasRules, unreadWaits: createUnreadWaitStore(pool), discussionStore: createDiscussionStore(pool),
+    requestSchedule: telegramRequestSchedule, onMembershipChange: identity => memberships.changed(identity) });
   const memberships = createMembershipService({
     monitor, store: createMembershipStore(pool), detailsStore: createMembershipDetailsStore(pool),
     onSynchronized: () => worker.wake(),
   });
   const targets = createTargetService({
+    joinAttemptIntervalSeconds,
     refreshSessionMemberships: memberships.connected,
     pool, monitor, isReadyForAssignment: memberships.isReadyForAssignment,
     listSavedSessions: () => listAccountNames(directory),
   });
-  const worker = createJoinWorker({ targets });
+  const worker = createJoinWorker({ targets, dispatchGapMs: joinWorkerSchedule.dispatchGapMs });
   const cleanupStore = createCleanupStore(pool);
   const cleanup = createCleanupService({ monitor, store: cleanupStore, refreshMemberships: memberships.refreshAfterCleanup });
   const sessions = createSessionService({
-    directory, apiId, apiHash, authorize: authorizeTelegram,
+    withRemovalLock: monitor.withRemovalLock,
+    directory, apiId, apiHash, authorize: createGuardedLogin(pool, { directory, recordError }),
     async prepareRemoval(accountName) {
       await monitor.releaseInactive(accountName);
       await cleanup.forget(accountName);
@@ -92,6 +99,10 @@ async function main() {
   });
   const handlers = {
     ...sessions,
+    listSessionErrors: createSessionErrorReader(pool, {
+      listNames: () => listAccountNames(directory, 'all'),
+      onlineId: name => monitor.connectedSessions().find(session => session.accountName === name)?.userId,
+    }),
     ruleCatalog: createRuleCatalog(pool),
     matchFeed: createMatchFeed(pool),
     matchViews: createMatchViews(pool),

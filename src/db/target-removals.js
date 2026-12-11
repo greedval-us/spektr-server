@@ -1,11 +1,10 @@
+import { withSessionLocks } from './session-locks.js';
 import { transaction } from './pool.js';
 import { lockMembershipPublication } from './memberships.js';
 
 const uncertain = new Set(['joining', 'awaiting_approval']);
 const remote = new Set(['joining', 'awaiting_approval', 'joined', 'already_member']);
 const keyHash = "hashtextextended(current_schema() || $1::text, 0)";
-const retrySeconds = 60;
-const approvalPollSeconds = 900;
 
 function failure(code) {
   return Object.assign(new Error(code), { code });
@@ -155,28 +154,6 @@ async function complete(client, job, chatId) {
   [job.account, chatId, job.telegram_user_id]);
 }
 
-async function runJob(client, account, job) {
-  let chatId = job.chat_id;
-  if (!chatId) {
-    // Private invite hashes identify a specific invite. A public name alone may have moved.
-    if (job.target_kind !== 'invite_hash') return 'blocked';
-    const resolved = await account.inspect({ kind: job.target_kind, value: job.target_value, chatId: '' });
-    if (resolved.status !== 'joined') return 'waiting';
-    chatId = resolved.chatId;
-    if (!chatId) return 'waiting';
-    await client.query('UPDATE telegram_target_removals SET chat_id = $2 WHERE id = $1', [job.id, chatId]);
-  }
-  const result = await account.leaveGroup(chatId, job.check_approval ? async () => {
-    await client.query('UPDATE telegram_target_removals SET check_approval = false WHERE id = $1', [job.id]);
-    job.check_approval = false;
-  } : undefined);
-  if (result === 'blocked' || result === 'owner') return result;
-  if (result === 'absent' && job.check_approval) return 'waiting';
-  if (result !== 'left' && result !== 'absent') throw failure('UNAVAILABLE');
-  await transactionOnClient(client, () => complete(client, job, chatId));
-  return 'removed';
-}
-
 async function transactionOnClient(client, action) {
   await client.query('BEGIN');
   try {
@@ -189,9 +166,29 @@ async function transactionOnClient(client, action) {
   }
 }
 
-export async function processTargetRemoval(pool, monitor) {
-  const online = monitor.connectedSessions();
-  if (!online.length) return false;
+function removalStore(client, job) {
+  return {
+    saveChatId(chatId) {
+      return client.query('UPDATE telegram_target_removals SET chat_id = $2 WHERE id = $1', [job.id, chatId]);
+    },
+    clearApproval() {
+      return client.query('UPDATE telegram_target_removals SET check_approval = false WHERE id = $1', [job.id]);
+    },
+    complete(chatId) {
+      return transactionOnClient(client, () => complete(client, job, chatId));
+    },
+    async reschedule({ status, delay, reason, blockAccount }) {
+      if (blockAccount) {
+        await client.query(`UPDATE telegram_accounts SET join_blocked_until = greatest(join_blocked_until, now() + $2 * interval '1 second')
+          WHERE account = $1`, [job.account, delay]);
+      }
+      await client.query(`UPDATE telegram_target_removals SET status = $2, failure_reason = $4,
+        next_attempt_at = now() + $3 * interval '1 second' WHERE id = $1`, [job.id, status, delay, reason]);
+    },
+  };
+}
+
+export async function withNextRemoval(pool, online, run) {
   const { rows: [candidate] } = await pool.query(`SELECT r.id,r.account FROM telegram_target_removals r
     JOIN unnest($1::text[], $2::bigint[]) sessions(name,uid) ON r.account=sessions.name
     LEFT JOIN telegram_accounts a ON a.account=r.account
@@ -199,49 +196,14 @@ export async function processTargetRemoval(pool, monitor) {
       AND (r.telegram_user_id<>sessions.uid OR a.join_blocked_until IS NULL OR a.join_blocked_until <= now())
     ORDER BY r.next_attempt_at,r.id LIMIT 1`, [online.map(s => s.accountName), online.map(s => s.userId)]);
   if (!candidate) return false;
-  const client = await pool.connect();
-  const key = ':spektr-account:' + candidate.account;
-  let acquired = false;
-  let discard = false;
-  try {
-    const locked = await client.query(`SELECT pg_try_advisory_lock(${keyHash}) AS acquired`, [key]);
-    if (!(acquired = locked.rows[0].acquired)) return false;
+  return withSessionLocks(pool, async (client, _lock, tryLock) => {
+    if (!await tryLock(':spektr-account:' + candidate.account)) return false;
     const { rows: [job] } = await client.query(`SELECT r.* FROM telegram_target_removals r WHERE r.id = $1
       AND r.status='removing' AND r.next_attempt_at <= now() AND NOT EXISTS (
         SELECT 1 FROM telegram_accounts a WHERE a.account=r.account AND a.telegram_user_id=r.telegram_user_id
         AND a.join_blocked_until > now())`, [candidate.id]);
     if (!job) return false;
-    let result;
-    let reason;
-    let delay = approvalPollSeconds;
-    try {
-      const account = monitor.targetAccount(job.account);
-      if (account.userId !== job.telegram_user_id) reason = 'identity_conflict';
-      else result = await runJob(client, account, job);
-    } catch (error) {
-      if (error.retryable === false) {
-        result = 'blocked';
-        reason = error.code === 'PERMISSION_DENIED' ? 'restricted' : 'failed';
-      }
-      else if (!error.retryable && !['UNAVAILABLE','DEADLINE_EXCEEDED','ABORTED','CANCELLED'].includes(error.code)) throw error;
-      delay = error.retryAfterSeconds || retrySeconds;
-      if (error.code === 'RESOURCE_EXHAUSTED') {
-        await client.query(`UPDATE telegram_accounts SET join_blocked_until = greatest(join_blocked_until, now() + $2 * interval '1 second')
-          WHERE account = $1`, [job.account, delay]);
-      }
-    }
-    if (result !== 'removed') {
-      if (result === 'owner' || result === 'blocked') reason ??= result === 'owner' ? 'owner' : 'restricted';
-      await client.query(`UPDATE telegram_target_removals SET status = $2, failure_reason = $4,
-        next_attempt_at = now() + $3 * interval '1 second' WHERE id = $1`,
-      [job.id, reason ? 'remove_failed' : 'removing', delay, reason ?? null]);
-    }
+    await run(job, removalStore(client, job), client.signal);
     return true;
-  } finally {
-    if (acquired) {
-      try { await client.query(`SELECT pg_advisory_unlock(${keyHash})`, [key]); }
-      catch { discard = true; }
-    }
-    client.release(discard);
-  }
+  });
 }

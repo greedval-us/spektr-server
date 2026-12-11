@@ -1,8 +1,41 @@
 import { randomUUID } from 'node:crypto';
 import { validateAccountName } from '../config/index.js';
+import { sessionCleanup } from '../config/telegram.js';
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 function failure(code) { return Object.assign(new Error(code), { code }); }
+
+const stopCleanup = new Set(['UNAVAILABLE', 'ABORTED', 'RESOURCE_EXHAUSTED', 'DEADLINE_EXCEEDED']);
+
+function existingOutcome(original, current) {
+  if (original.owned || original.unsupported || (current && current.kind !== original.kind)) return 'blocked';
+  if (!current) return original.kind === 'private' ? 'removed' : 'left';
+}
+
+async function cleanDialog(cleanup, original, current, check) {
+  const outcome = existingOutcome(original, current);
+  if (outcome) return { result: outcome };
+  try {
+    return { result: await cleanup.remove(current, original.topId, check) };
+  } catch (error) {
+    if (stopCleanup.has(error.code)) throw error;
+    return { result: 'failed', code: error.code || 'FAILED_PRECONDITION' };
+  }
+}
+
+async function cleanPreviewedDialogs(cleanup, dialogs, lease, check) {
+  check();
+  // Changes since the preview must not expand the set of confirmed dialogs.
+  const current = new Map((await cleanup.list(check)).map(dialog => [dialog.peerId, dialog]));
+  let incomplete = false;
+  for (const original of dialogs) {
+    check();
+    const { result, code } = await cleanDialog(cleanup, original, current.get(original.peerId), check);
+    if (result === 'failed' || result === 'blocked') incomplete = true;
+    await lease.record(original.peerId, result, code);
+  }
+  return incomplete;
+}
 
 export function createCleanupService({ monitor, store, refreshMemberships, now = Date.now }) {
   const previews = new Map();
@@ -38,7 +71,7 @@ export function createCleanupService({ monitor, store, refreshMemberships, now =
       if (stopping || jobs.has(accountName) || monitor.targetAccount(accountName).userId !== account.userId) throw failure('ABORTED');
       const previewId = randomUUID();
       for (const [name, plan] of previews) if (plan.expires <= now()) previews.delete(name);
-      previews.set(accountName, { previewId, userId: account.userId, dialogs, expires: now() + 10 * 60_000 });
+      previews.set(accountName, { previewId, userId: account.userId, dialogs, expires: now() + sessionCleanup.previewTtlMs });
       const privateChats = dialogs.filter(d => d.kind === 'private').length;
       const channels = dialogs.filter(d => d.kind === 'channel').length;
       return { accountName, previewId, total: dialogs.length, privateChats, channels,
@@ -58,26 +91,7 @@ export function createCleanupService({ monitor, store, refreshMemberships, now =
       if (stopping || monitor.targetAccount(accountName).userId !== plan.userId) throw failure('ABORTED');
     }
     try {
-      check();
-      // A join or a change of ownership may have completed between preview and confirmation.
-      const current = new Map((await account.cleanup.list(check)).map(d => [d.peerId, d]));
-      for (const original of plan.dialogs) {
-        check();
-        const dialog = current.get(original.peerId);
-        let result;
-        let code;
-        try {
-          if (original.owned || original.unsupported || (dialog && dialog.kind !== original.kind)) result = 'blocked';
-          else if (!dialog) result = original.kind === 'private' ? 'removed' : 'left';
-          else result = await account.cleanup.remove(dialog, original.topId, check);
-        } catch (error) {
-          if (['UNAVAILABLE', 'ABORTED', 'RESOURCE_EXHAUSTED', 'DEADLINE_EXCEEDED'].includes(error.code)) throw error;
-          result = 'failed';
-          code = error.code || 'FAILED_PRECONDITION';
-        }
-        if (result === 'failed' || result === 'blocked') incomplete = true;
-        await lease.record(original.peerId, result, code);
-      }
+      incomplete = await cleanPreviewedDialogs(account.cleanup, plan.dialogs, lease, check);
       check();
       live = await account.cleanup.list(check);
       if (incomplete || live.length) reason = 'Часть диалогов осталась в аккаунте. Проверьте список.';
@@ -88,7 +102,7 @@ export function createCleanupService({ monitor, store, refreshMemberships, now =
     } catch (error) {
       incomplete = true;
       if (error.code === 'RESOURCE_EXHAUSTED') {
-        retryAfterSeconds = error.retryAfterSeconds || 60;
+        retryAfterSeconds = error.retryAfterSeconds || sessionCleanup.defaultFloodWaitSeconds;
         reason = 'Telegram ограничил частоту запросов. Повторите очистку позже.';
       } else {
         reason = 'Очистка прервана. Проверьте диалоги перед повторной очисткой.';
@@ -111,8 +125,7 @@ export function createCleanupService({ monitor, store, refreshMemberships, now =
     }
     const plan = previews.get(accountName);
     if (!plan || plan.previewId !== previewId || now() >= plan.expires || stopping) throw failure('FAILED_PRECONDITION');
-    // Long operations hold one pooled PostgreSQL connection for the shared join lock.
-    if (jobs.size >= 2) throw failure('RESOURCE_EXHAUSTED');
+    if (jobs.size >= sessionCleanup.maxConcurrentJobs) throw failure('RESOURCE_EXHAUSTED');
     const account = monitor.targetAccount(accountName);
     if (account.userId !== plan.userId) throw failure('FAILED_PRECONDITION');
     const started = store.begin(accountName, plan.userId, previewId, plan.dialogs);

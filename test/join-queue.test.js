@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate as flush, setTimeout as delay } from 'node:timers/promises';
 import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
 import { listSessionInfo, setSessionParticipation } from '../src/db/participation.js';
@@ -34,6 +34,25 @@ test('worker coalesces wake-ups, drains an active operation on stop, and leaves 
   assert.equal(calls, 1);
 });
 
+test('a burst of imports cannot bring forward the next Telegram join dispatch', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const dispatched = [];
+  const worker = createJoinWorker({ dispatchGapMs: 10_000, targets: {
+    async processNext() { dispatched.push(Date.now()); return true; },
+  } });
+  t.after(() => worker.stop());
+  worker.start();
+  t.mock.timers.tick(0);
+  await flush();
+  for (let i = 0; i < 300; i++) worker.wake();
+  t.mock.timers.tick(9999);
+  await flush();
+  assert.deepEqual(dispatched, [1000]);
+  t.mock.timers.tick(1);
+  await flush();
+  assert.deepEqual(dispatched, [1000, 11_000]);
+});
+
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
 function databaseTest(name, run) {
@@ -58,7 +77,7 @@ function databaseTest(name, run) {
   });
 }
 
-function fixture(pool) {
+function fixture(pool, options) {
   const online = new Map();
   const members = new Map();
   const outcomes = new Map();
@@ -72,7 +91,8 @@ function fixture(pool) {
           const chatId = members.get(accountName + ':' + value);
           return { status: chatId ? 'joined' : 'not_joined', chatId: chatId || '' };
         },
-        async join({ value }) {
+        async join({ value }, beforeJoin) {
+          if (beforeJoin && !await beforeJoin()) return { status: 'deferred' };
           submissions.push([accountName, value]);
           const reply = outcomes.get(value);
           if (reply) return reply(accountName);
@@ -83,8 +103,53 @@ function fixture(pool) {
       };
     },
   };
-  return { online, monitor, members, outcomes, submissions, service: () => createTargetService({ pool, monitor }) };
+  return { online, monitor, members, outcomes, submissions, service: () => createTargetService({ pool, monitor, ...options }) };
 }
+
+databaseTest('a large queue waits for persisted account pacing while existing approvals are checked', async pool => {
+  const { online, members, outcomes, submissions, service } = fixture(pool, { joinAttemptIntervalSeconds: 4500 });
+  online.set('alpha', '91');
+  online.set('beta', '92');
+  const queue = service();
+  const approval = await queue.add({ reference: '@paced_approval' });
+  outcomes.set('paced_approval', () => ({ status: 'awaiting_approval', chatId: '-552' }));
+  await pool.query(`INSERT INTO telegram_join_targets (target_kind, target_value)
+    SELECT 'username', 'bulk_' || n FROM generate_series(1, 1000) AS n`);
+  assert.equal(await queue.processNext(), true);
+  assert.equal(await queue.processNext(), true);
+  assert.deepEqual(submissions, [['alpha', 'paced_approval'], ['beta', 'bulk_1']]);
+
+  const restarted = service();
+  assert.equal(await restarted.processNext(), false);
+  const { rows } = await pool.query(`SELECT telegram_user_id, next_attempt_at > now() + interval '74 minutes' AS waiting
+    FROM telegram_join_pacing ORDER BY telegram_user_id`);
+  assert.deepEqual(rows, [{ telegram_user_id: '91', waiting: true }, { telegram_user_id: '92', waiting: true }]);
+
+  members.set('alpha:paced_approval', '-552');
+  await pool.query('UPDATE telegram_join_targets SET next_join_at = now() WHERE id = $1', [approval.id]);
+  assert.equal(await restarted.processNext(), true);
+  assert.equal(await restarted.processNext(), false);
+  assert.equal(submissions.length, 2);
+  const { rows: [approved] } = await pool.query('SELECT status FROM telegram_join_targets WHERE id = $1', [approval.id]);
+  assert.equal(approved.status, 'joined');
+
+  await pool.query("UPDATE telegram_join_pacing SET next_attempt_at = now() - interval '1 second' WHERE telegram_user_id = 91");
+  assert.equal(await restarted.processNext(), true);
+  assert.deepEqual(submissions.at(-1), ['alpha', 'bulk_2']);
+  assert.equal(await restarted.processNext(), false);
+});
+
+databaseTest('a join attempt reserves the Telegram identity even when the transport fails', async pool => {
+  const { online, outcomes, submissions, service } = fixture(pool, { joinAttemptIntervalSeconds: 4500 });
+  online.set('alpha', '93');
+  const queue = service();
+  const first = await queue.add({ reference: '@paced_failure' });
+  const second = await queue.add({ reference: '@paced_second' });
+  outcomes.set('paced_failure', () => { throw Object.assign(new Error(), { code: 'UNAVAILABLE' }); });
+  await assert.rejects(queue.join({ id: first.id, accountName: 'alpha' }), { code: 'UNAVAILABLE' });
+  await service().join({ id: second.id, accountName: 'alpha' });
+  assert.deepEqual(submissions, [['alpha', 'paced_failure']]);
+});
 
 databaseTest('idle distribution reconciles shared chats, keeps creators and assigned members, and verifies the survivor', async pool => {
   const sessions = [{ accountName: 'alpha', userId: '17' }, { accountName: 'beta', userId: '18' }];
@@ -152,6 +217,30 @@ databaseTest('an offline keeper or failed Telegram verification preserves both s
   assert.equal(attempts, 1);
   assert.equal(exits, 0);
   assert.deepEqual((await pool.query('SELECT account FROM telegram_accounts WHERE join_blocked_until>now()')).rows, [{ account: 'first' }]);
+  assert.equal((await pool.query('SELECT * FROM telegram_memberships')).rowCount, 2);
+});
+
+databaseTest('a changed keeper during an absent member check cannot take over a shared chat', async pool => {
+  const chat = { chatId: '-92', title: 'Shared', username: '', kind: 'group' };
+  const members = [{ accountName: 'first', userId: '11' }, { accountName: 'second', userId: '12' }];
+  const store = createMembershipStore(pool);
+  for (const { accountName, userId } of members) {
+    await pool.query('INSERT INTO telegram_accounts(account,telegram_user_id) VALUES ($1,$2)', [accountName,userId]);
+    await store.replace(accountName, userId, [chat]);
+  }
+  await pool.query(`INSERT INTO telegram_join_targets(target_kind,target_value,chat_id,account,status)
+    VALUES ('username','primary',-92,'first','joined'), ('username','alias',-92,'second','already_member')`);
+  let keeperId = '11';
+  const monitor = {
+    connectedSessions: () => members,
+    targetAccount(name) {
+      if (name === 'second') return { userId: '12', leaveGroup: async () => 'absent' };
+      return { userId: keeperId, async listMemberships() { keeperId = '99'; return [chat]; } };
+    },
+  };
+  await createTargetService({ pool, monitor }).processNext();
+  assert.equal(keeperId, '99');
+  assert.equal((await pool.query("SELECT account FROM telegram_join_targets WHERE target_value='alias'")).rows[0].account, 'second');
   assert.equal((await pool.query('SELECT * FROM telegram_memberships')).rowCount, 2);
 });
 

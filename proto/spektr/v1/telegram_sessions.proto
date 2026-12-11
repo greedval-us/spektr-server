@@ -11,6 +11,7 @@ service TelegramSessions {
   rpc MarkMatchesViewed(MatchViewRequest) returns (MatchUnreadCount);
   rpc ListRules(RulePageRequest) returns (RulePage);
   rpc SaveRule(SaveRuleRequest) returns (EmptyRequest);
+  rpc ImportRules(ImportRulesRequest) returns (ImportRulesReply);
   rpc DeleteRule(RuleKey) returns (EmptyRequest);
   rpc SaveCollection(RuleCollection) returns (EmptyRequest);
   rpc DeleteCollection(CollectionKey) returns (EmptyRequest);
@@ -20,6 +21,7 @@ service TelegramSessions {
   rpc ConnectSession(ConnectSessionRequest) returns (ConnectedSession);
   rpc DeleteSession(ConnectSessionRequest) returns (DeleteSessionResult);
   rpc ListSessions(EmptyRequest) returns (SessionList);
+  rpc ListSessionErrors(ListSessionErrorsRequest) returns (SessionErrorPage);
   rpc AddTarget(AddTargetRequest) returns (JoinTargetInfo);
   rpc DeleteTarget(DeleteTargetRequest) returns (DeleteTargetResult);
   rpc RetryTarget(TargetIdRequest) returns (JoinTargetInfo);
@@ -133,7 +135,29 @@ message SessionList {
   repeated SessionInfo sessions = 1;
 }
 
+message ListSessionErrorsRequest {
+  string account_name = 1;
+  string before_id = 2;
+  uint32 limit = 3;
+}
+
+message SessionErrorEntry {
+  string id = 1;
+  string occurred_at = 2;
+  string operation = 3;
+  string method = 4;
+  string reason = 5;
+  optional uint32 rpc_code = 6;
+  string retry_at = 7;
+}
+
+message SessionErrorPage {
+  repeated SessionErrorEntry entries = 1;
+  string next_before_id = 2;
+}
+
 message AddTargetRequest {
+  // At most 256 UTF-16 code units, measured before trimming.
   string reference = 1;
   bool refresh_memberships = 2;
 }

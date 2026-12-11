@@ -10,20 +10,22 @@ export async function listSessionInfo(pool, names, onlineSessions) {
   const online = new Map(onlineSessions.map(session => [session.accountName, session.userId]));
   const { rows } = await pool.query(`
     SELECT requested.account, a.telegram_user_id, a.accepts_joins AND ${clearance} AS accepts_joins,
+      EXISTS (SELECT 1 FROM telegram_account_restrictions r
+        WHERE r.telegram_user_id = coalesce(requested.online_id, a.telegram_user_id)) AS restricted,
       CASE WHEN snapshot.account IS NOT NULL THEN count(m.chat_id) END AS joined_count
     FROM unnest($1::text[], $2::bigint[]) AS requested(account, online_id)
     LEFT JOIN telegram_accounts a ON a.account = requested.account
     LEFT JOIN telegram_membership_snapshots snapshot ON snapshot.account = requested.account
       AND (requested.online_id IS NULL OR requested.online_id = snapshot.telegram_user_id)
     LEFT JOIN telegram_memberships m ON m.account = snapshot.account
-    GROUP BY requested.account, a.account, snapshot.account
+    GROUP BY requested.account, requested.online_id, a.account, snapshot.account
     ORDER BY requested.account COLLATE "C"`, [names, names.map(name => online.get(name) ?? null)]);
   return rows.map(row => {
     const accountName = row.account;
     const userId = online.get(accountName) ?? '';
     const connected = Boolean(userId);
-    const acceptsJoins = row.telegram_user_id === null
-      ? connected : row.accepts_joins && (!connected || row.telegram_user_id === userId);
+    const acceptsJoins = !row.restricted && (row.telegram_user_id === null
+      ? connected : row.accepts_joins && (!connected || row.telegram_user_id === userId));
     const session = { accountName, userId, connected, acceptsJoins };
     if (row.joined_count !== null) session.joinedCount = Number(row.joined_count);
     return session;
@@ -38,8 +40,10 @@ export async function setSessionParticipation(pool, monitor, { accountName, enab
       if (enabled) {
         const { rows: [state] } = await client.query(`SELECT pg_try_advisory_xact_lock(
           hashtextextended(current_schema() || ':spektr-account:' || $1::text, 0)) AS acquired,
-          EXISTS (SELECT 1 FROM telegram_cleanup_runs WHERE account = $1 AND status IN ('queued', 'running')) AS cleaning`,
-        [accountName]);
+          EXISTS (SELECT 1 FROM telegram_cleanup_runs WHERE account = $1 AND status IN ('queued', 'running')) AS cleaning,
+          EXISTS (SELECT 1 FROM telegram_account_restrictions WHERE telegram_user_id = $2) AS restricted`,
+        [accountName, session.userId]);
+        if (state.restricted) throw unavailableAccount('telegram_restricted');
         if (state.cleaning) throw unavailableAccount('cleanup_running');
         if (!state.acquired) throw unavailableAccount('session_busy');
       }

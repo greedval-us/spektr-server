@@ -3,7 +3,7 @@ import grpc from '@grpc/grpc-js';
 import { rpcErrorMessages } from '../resources/errors.js';
 
 const bearerPrefix = 'Bearer ';
-const participationReasons = new Set(['cleanup_running', 'session_offline', 'identity_conflict', 'session_busy', 'telegram_wait']);
+const participationReasons = new Set(['cleanup_running', 'session_offline', 'identity_conflict', 'session_busy', 'telegram_wait', 'telegram_restricted']);
 
 function digest(value) {
   return createHash('sha256').update(value).digest();

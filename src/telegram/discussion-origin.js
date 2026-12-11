@@ -1,4 +1,5 @@
 import { Api, utils } from 'teleproto';
+import { excludesCapture } from './message-dto.js';
 
 const MAX_CACHED_ROOTS = 512;
 
@@ -46,6 +47,7 @@ export function createDiscussionResolver() {
     if (!postId) return null;
 
     const origin = { channelId, postId: String(postId), discussionChatId: groupId, rootId: String(rootId) };
+    if (excludesCapture(root)) origin.protectedSource = true;
     if (roots.size >= MAX_CACHED_ROOTS) roots.delete(roots.keys().next().value);
     roots.set(key, origin);
     return origin;

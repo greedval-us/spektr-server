@@ -1,3 +1,4 @@
+import grpc from '@grpc/grpc-js';
 import { telegramConfig } from '../config/telegram.js';
 import { rpcError, validField } from './rpc.js';
 
@@ -16,14 +17,21 @@ function startLogin(call, handlers, activeLogins) {
     activeLogins.delete(fail);
   }
 
-  function fail(code) {
+  function fail(code, retryAfterSeconds) {
     if (finished) return;
     finish();
     const error = Object.assign(new Error('Login interrupted.'), { code });
     controller.abort(error);
     question?.reject(error);
     question = undefined;
-    if (!call.cancelled) call.emit('error', rpcError(code));
+    if (!call.cancelled) {
+      const reply = rpcError(code);
+      if (code === 'RESOURCE_EXHAUSTED' && Number.isInteger(retryAfterSeconds) && retryAfterSeconds > 0 && retryAfterSeconds <= 2_147_483_647) {
+        reply.metadata = new grpc.Metadata();
+        reply.metadata.set('spektr-retry-after-seconds', String(retryAfterSeconds));
+      }
+      call.emit('error', reply);
+    }
   }
 
   async function ask(kind) {
@@ -49,7 +57,7 @@ function startLogin(call, handlers, activeLogins) {
       finish();
       call.end();
     } catch (error) {
-      fail(error?.code);
+      fail(error?.code, error?.retryAfterSeconds);
     }
   }
 

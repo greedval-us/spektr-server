@@ -12,6 +12,8 @@ sessions
 **/.grpc-token
 .pending-*
 **/.pending-*
+.login-wait-*
+**/.login-wait-*
 **/*.key
 **/*.p12
 **/*.pfx

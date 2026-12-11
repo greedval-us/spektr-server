@@ -36,6 +36,14 @@ test('normalizes Telegram public links and retains case in private invitations',
   }
 });
 
+test('accepts Telegram references up to 256 UTF-16 code units including the link fragment', () => {
+  for (const fragment of ['a'.repeat(246), 'я'.repeat(246), '界'.repeat(246), '😀'.repeat(123)]) {
+    const reference = 't.me/news#' + fragment;
+    assert.deepEqual(parseTargetReference(reference), { kind: 'username', value: 'news' });
+    assert.throws(() => parseTargetReference(reference + 'a'), { code: 'INVALID_ARGUMENT' });
+  }
+});
+
 test('rejects malformed IDs, cursor and pagination before reaching the database or Telegram', async () => {
   const service = createTargetService({});
   const valid = { accountName: 'reader', category: 'waiting' };
@@ -57,6 +65,16 @@ test('rejects malformed IDs, cursor and pagination before reaching the database 
 });
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
+
+test('target lists accept 100 rows and reject 101 before querying', async () => {
+  const queries = [];
+  const pool = { async query(sql, values) { queries.push(values); return { rows: [], rowCount: 0 }; } };
+  const service = createTargetService({ pool });
+  await service.list({ limit: 100 });
+  await service.listSession({ accountName: 'reader', category: 'joined', limit: 100 });
+  await assert.rejects(service.list({ limit: 101 }), { code: 'INVALID_ARGUMENT' });
+  assert.deepEqual(queries, [[null, 101], [null, 101, 'reader']]);
+});
 
 test('PostgreSQL serializes explicit joins and recovers membership on the verified account', {
   skip: !databaseUrl && 'Set TEST_DATABASE_URL to run the target integration test',

@@ -2,13 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { createMembershipService } from '../src/session-memberships.js';
+import { createTargetService } from '../src/targets/service.js';
 
 function fixture() {
   const accountName = 'reader';
-  const state = { userId: '51', time: Date.now(), reads: 0, page: null };
+  const state = { userId: '51', time: Date.now(), reads: 0, page: null, discard: false, wakes: 0, readerWakes: 0 };
   const monitor = {
     connectedSessions: () => state.userId ? [{ accountName, userId: state.userId }] : [],
     targetAccount: () => ({
+      wakeReader() { state.readerWakes++; },
       listMemberships() {
         state.reads++;
         return state.dialogs.promise;
@@ -24,14 +26,95 @@ function fixture() {
       return { syncedAt: page?.syncedAt ?? '', memberships: page?.memberships ?? [], nextBeforeId: '' };
     },
     async replace(name, userId, memberships) {
+      if (state.discard) return false;
       state.page = { userId, memberships, syncedAt: new Date(state.time).toISOString() };
+      return true;
     },
   };
   state.dialogs = Promise.withResolvers();
-  const service = createMembershipService({ monitor, store, now: () => state.time });
-  return { state, service, list: (refresh = false) => service.list({ accountName, refresh }),
+  const service = createMembershipService({ monitor, store, now: () => state.time, onSynchronized() { state.wakes++; } });
+  return { state, service, monitor, list: (refresh = false) => service.list({ accountName, refresh }),
     connect: () => service.connected({ accountName, userId: state.userId }) };
 }
+
+test('a single session discovers manual joins and departures with an empty queue and no UI', async t => {
+  const { state, service, monitor, connect } = fixture();
+  t.after(() => service.stop());
+  const pool = { query: async () => ({ rows: [] }), connect: async () => ({
+    on() {}, off() {}, release() {}, query: async () => ({ rows: [{ won: false }] }),
+  }) };
+  const targets = createTargetService({ pool, monitor, refreshSessionMemberships: service.connected });
+  connect();
+  state.dialogs.resolve([{ chatId: '-1' }]);
+  await setImmediate();
+  for (const groupIds of [['-2'], ['-2'], []]) {
+    state.dialogs = Promise.withResolvers();
+    state.time += 60_000;
+    await targets.processNext();
+    state.dialogs.resolve(groupIds.map(chatId => ({ chatId })));
+    await setImmediate();
+    assert.deepEqual(state.page.memberships.map(m => m.chatId), groupIds);
+  }
+  assert.equal(state.readerWakes, 1);
+});
+
+test('membership notifications coalesce, invalidate assignment and survive a scan already in progress', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { state, service, monitor, connect, list } = fixture();
+  t.after(() => { state.dialogs.resolve([]); return service.stop(); });
+  const online = monitor.connectedSessions();
+  connect();
+  await setImmediate();
+  service.changed(online[0]);
+  service.changed(online[0]);
+  state.dialogs.resolve([]);
+  await setImmediate();
+  assert.equal(service.isReadyForAssignment(online), false);
+  assert.equal((await list()).syncState, 'syncing');
+  assert.equal(state.reads, 1);
+  state.dialogs = Promise.withResolvers();
+  state.time += 2_000;
+  t.mock.timers.tick(2_000);
+  await setImmediate();
+  assert.equal(state.reads, 2);
+  state.dialogs.resolve([{ chatId: '-17' }]);
+  await setImmediate();
+  assert.equal((await list()).memberships[0].chatId, '-17');
+  assert.equal(service.isReadyForAssignment(online), true);
+  assert.equal(state.readerWakes, 1);
+  service.changed({ ...online[0], userId: '99' });
+  assert.equal(service.isReadyForAssignment(online), true);
+  service.changed(online[0]);
+  await service.forget('reader');
+  t.mock.timers.tick(60_000);
+  await setImmediate();
+  assert.equal(state.reads, 2);
+});
+
+test('notifications cannot bypass a Telegram wait and a failed scan keeps the previous groups', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { state, service, connect, list, monitor } = fixture();
+  t.after(() => service.stop());
+  connect();
+  state.dialogs.resolve([{ chatId: '-1' }]);
+  await setImmediate();
+  state.dialogs = Promise.withResolvers();
+  await list(true);
+  state.dialogs.reject(Object.assign(new Error('wait'), { retryAfterSeconds: 120 }));
+  await setImmediate();
+  service.changed(monitor.connectedSessions()[0]);
+  state.time += 90_000;
+  t.mock.timers.tick(90_000);
+  await setImmediate();
+  assert.equal(state.reads, 2);
+  assert.equal((await list()).memberships[0].chatId, '-1');
+  state.dialogs = Promise.withResolvers();
+  state.time += 30_000;
+  connect();
+  state.dialogs.resolve([{ chatId: '-2' }]);
+  await setImmediate();
+  assert.equal(state.readerWakes, 1);
+});
 
 test('connect and repeated reads share a scan, retain complete results during a flood wait and serve offline', async () => {
   const { state, service, list, connect } = fixture();
@@ -119,6 +202,60 @@ test('a new import requests a fresh scan even within the TTL and concurrent requ
   await service.stop();
 });
 
+test('a discarded scan blocks assignment and retries until a new scan is published, without a worker poll', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { state, service, connect, list } = fixture();
+  t.after(() => service.stop());
+  const online = [{ accountName: 'reader', userId: state.userId }];
+  connect();
+  state.dialogs.resolve([{ chatId: '-1' }]);
+  await setImmediate();
+  assert.equal(service.isReadyForAssignment(online), true);
+
+  state.discard = true;
+  state.dialogs = Promise.withResolvers();
+  await list(true);
+  state.dialogs.resolve([{ chatId: '-2' }]);
+  await setImmediate();
+  assert.equal(state.wakes, 1);
+  assert.equal(service.isReadyForAssignment(online), false);
+  const page = await list();
+  assert.equal(page.syncState, 'syncing');
+  assert.deepEqual(page.memberships, [{ chatId: '-1' }]);
+
+  for (const publish of [false, true]) {
+    state.discard = !publish;
+    state.dialogs = Promise.withResolvers();
+    const previousReads = state.reads;
+    await setImmediate();
+    assert.equal(state.reads, previousReads);
+    state.time += 30_000;
+    t.mock.timers.tick(30_000);
+    await setImmediate();
+    assert.equal(state.reads, previousReads + 1);
+    state.dialogs.resolve([{ chatId: '-3' }]);
+    await setImmediate();
+    assert.equal(state.wakes, publish ? 2 : 1);
+  }
+  assert.equal(service.isReadyForAssignment(online), true);
+  assert.deepEqual((await list()).memberships, [{ chatId: '-3' }]);
+});
+
+test('cleanup cannot bypass a flood wait when refreshing memberships', async () => {
+  const { state, service, connect } = fixture();
+  connect();
+  await setImmediate();
+  state.dialogs.reject(Object.assign(new Error('wait'), { retryAfterSeconds: 120 }));
+  await setImmediate();
+  state.dialogs = Promise.withResolvers();
+  state.dialogs.resolve([]);
+  assert.equal(await service.refreshAfterCleanup('reader', state.userId), false);
+  assert.equal(state.reads, 1);
+  state.time += 120_000;
+  assert.equal(await service.refreshAfterCleanup('reader', state.userId), true);
+  await service.stop();
+});
+
 test('assignment waits for every current identity and retries stale or failed snapshots only when due', async () => {
   const online = [{ accountName: 'first', userId: '51' }, { accountName: 'paused', userId: '52' }];
   const dialogs = new Map(online.map(({ accountName }) => [accountName, Promise.withResolvers()]));
@@ -132,7 +269,7 @@ test('assignment waits for every current identity and retries stale or failed sn
     },
   };
   const service = createMembershipService({
-    monitor, store: { async identify() {}, async replace() {} }, now: () => time,
+    monitor, store: { async identify() {}, async replace() { return true; } }, now: () => time,
     onSynchronized() { wakes++; },
   });
   const ready = () => service.isReadyForAssignment(online);

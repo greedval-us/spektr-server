@@ -20,4 +20,9 @@ test('live replies inherit their verified thread, and push hints are isolated by
   assert.ok(updates.postUpdated(post));
   assert.deepEqual(updates.hintedPosts(channel), [post]);
   assert.deepEqual(updates.hintedPosts(group), []);
+  updates.postUpdated({ ...post, message: 'private body', ttlPeriod: 60 });
+  assert.deepEqual(updates.hintedPosts(channel), []);
+  assert.ok(updates.isProtectedSource(updates.liveOrigin(delivered)));
+  updates.postUpdated(post);
+  assert.equal(updates.isProtectedSource(updates.liveOrigin(delivered)), false);
 });

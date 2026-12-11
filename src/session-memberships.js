@@ -1,8 +1,8 @@
 import { createMembershipDetailsReader } from './sessions/membership-details.js';
+import { createMembershipSync } from './sessions/membership-sync.js';
 import { telegramConfig } from './config/telegram.js';
 
 const freshnessMs = telegramConfig.membershipFreshnessMs;
-const retryMs = 30_000;
 
 export function createMembershipService({ monitor, store, detailsStore, now = Date.now, onSynchronized }) {
   const sessions = new Map();
@@ -17,46 +17,20 @@ export function createMembershipService({ monitor, store, detailsStore, now = Da
   function sessionState(accountName, userId) {
     let state = sessions.get(accountName);
     if (!state || state.userId !== userId) {
-      // Finish any write for the previous identity before publishing the new one.
-      state = { userId, predecessor: state?.work, completedAt: null, retryAt: 0, work: null };
+      state = createMembershipSync({ accountName, userId, monitor, store, now, onSynchronized,
+        predecessor: state?.stop(), isOnline: () => !stopping && onlineUser(accountName) === userId });
       sessions.set(accountName, state);
     }
     return state;
   }
 
-  function synchronize(accountName, state) {
-    if (stopping || state.work || now() < state.retryAt) return;
-    async function run() {
-      await state.predecessor;
-      state.predecessor = null;
-      const stillCurrent = () => !stopping && sessions.get(accountName) === state && onlineUser(accountName) === state.userId;
-      if (!stillCurrent()) return;
-      const startedAt = await store.identify(accountName, state.userId);
-      if (!stillCurrent()) return;
-      const rows = await monitor.targetAccount(accountName).listMemberships();
-      if (!stillCurrent()) return;
-      await store.replace(accountName, state.userId, rows, startedAt);
-      if (!stillCurrent()) return;
-      state.completedAt = now();
-      state.retryAt = 0;
-      return true;
-    }
-    const work = run().catch(error => {
-      const wait = Number(error?.retryAfterSeconds);
-      state.retryAt = now() + (Number.isFinite(wait) ? Math.max(retryMs, wait * 1000) : retryMs);
-    }).then(updated => {
-      pending.delete(work);
-      state.work = null;
-      if (updated && !stopping) onSynchronized?.();
-    });
-    state.work = work;
-    pending.add(work);
+  function connected({ accountName, userId }) {
+    if (!stopping) sessionState(accountName, userId).ensureFresh();
   }
 
-  function connected({ accountName, userId }) {
-    if (stopping) return;
-    const state = sessionState(accountName, userId);
-    if (state.completedAt === null || now() - state.completedAt >= freshnessMs) synchronize(accountName, state);
+  function changed({ accountName, userId }) {
+    if (stopping || onlineUser(accountName) !== userId) return;
+    sessionState(accountName, userId).notify();
   }
 
   function isReadyForAssignment(online, force = false) {
@@ -65,11 +39,7 @@ export function createMembershipService({ monitor, store, detailsStore, now = Da
     if (current.size !== online.length || online.some(s => current.get(s.accountName) !== s.userId)) return false;
     let ready = true;
     for (const { accountName, userId } of online) {
-      const state = sessionState(accountName, userId);
-      if (force || state.work || state.retryAt || state.completedAt === null || now() - state.completedAt >= freshnessMs) {
-        synchronize(accountName, state);
-        ready = false;
-      }
+      if (!sessionState(accountName, userId).ensureFresh(force)) ready = false;
     }
     return ready;
   }
@@ -83,21 +53,20 @@ export function createMembershipService({ monitor, store, detailsStore, now = Da
     }
     if (!online) return { ...page, syncState: 'offline' };
     if (refresh || !page.syncedAt || now() - Date.parse(page.syncedAt) >= freshnessMs) {
-      synchronize(accountName, state);
+      if (!stopping) state.ensureFresh(true);
     }
-    const syncState = state.work ? 'syncing' : state.retryAt ? 'error' : 'ready';
-    return { ...page, syncState };
+    return { ...page, syncState: state.status };
   }
 
   function stop() {
     stopping = true;
-    return Promise.allSettled(pending);
+    return Promise.allSettled([...pending, ...Array.from(sessions.values(), state => state.stop())]);
   }
 
   async function forget(accountName) {
     const state = sessions.get(accountName);
     sessions.delete(accountName);
-    await state?.work;
+    await state?.stop();
   }
 
   function get({ accountName, chatId }) {
@@ -115,15 +84,9 @@ export function createMembershipService({ monitor, store, detailsStore, now = Da
   }
 
   async function refreshAfterCleanup(accountName, userId) {
-    const state = sessionState(accountName, userId);
-    await state.work;
-    if (stopping || onlineUser(accountName) !== userId || sessions.get(accountName) !== state) return false;
-    state.completedAt = null;
-    state.retryAt = 0;
-    synchronize(accountName, state);
-    await state.work;
-    return state.completedAt !== null;
+    if (stopping || onlineUser(accountName) !== userId) return false;
+    return sessionState(accountName, userId).refreshAfterCleanup();
   }
 
-  return { connected, list, get, isReadyForAssignment, refreshAfterCleanup, forget, stop };
+  return { connected, changed, list, get, isReadyForAssignment, refreshAfterCleanup, forget, stop };
 }

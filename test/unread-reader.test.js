@@ -61,8 +61,10 @@ test('PostgreSQL retains the longest unread wait for the affected identity', {
     await admin.query('CREATE SCHEMA ' + schema);
     await migrate(pool);
     const waits = createUnreadWaitStore(pool);
-    await waits.postpone('123', 300);
-    await waits.postpone('123', 2);
+    const first = await waits.postpone('123', 300);
+    const second = await waits.postpone('123', 2);
+    assert.equal(second.retryAt, first.retryAt);
+    assert.ok(second.remainingMs > 290000 && second.remainingMs <= 300000);
     assert.ok(await createUnreadWaitStore(pool).remaining('123') > 290000);
     assert.equal(await waits.remaining('124'), 0);
   } finally {

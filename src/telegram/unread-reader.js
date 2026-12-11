@@ -42,15 +42,17 @@ export function startUnreadReader({ userId, waits, scan, isActive, processMessag
       }
       if (!active()) return;
       await scan({ processMessage, isActive: active,
-        pause: () => delay(schedule.requestGapMs, undefined, { signal: controller.signal }) });
+        pause: () => schedule.requestGapMs ? delay(schedule.requestGapMs, undefined, { signal: controller.signal }) : undefined });
       earliest = Date.now() + schedule.minimumSweepGapMs;
     } catch (error) {
       const failure = error?.code === 'RESOURCE_EXHAUSTED' ? error : safeError(error);
       if (failure.code === 'RESOURCE_EXHAUSTED') {
         const seconds = failure.retryAfterSeconds ?? joinRetry.defaultFloodWaitSeconds;
         earliest = Date.now() + Math.max(1, seconds) * 1000;
-        try { await waits.postpone(userId, seconds); }
-        catch { console.warn('Не удалось сохранить срок паузы Telegram для чтения.'); }
+        if (!failure.managedWait) {
+          try { await waits.postpone(userId, seconds); }
+          catch { console.warn('Не удалось сохранить срок паузы Telegram для чтения.'); }
+        }
       } else if (!controller.signal.aborted) {
         earliest = Date.now() + schedule.retryMs;
         console.warn('Не удалось завершить проверку непрочитанных сообщений. Сервер повторит проверку.');

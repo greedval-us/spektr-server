@@ -29,6 +29,7 @@ test('create activates the stored session immediately and connect works on an ex
   assert.equal(connect.mock.calls[1].arguments[0].session, 'key-+15555550123');
   await assert.rejects(service.create(input), { code: 'ALREADY_EXISTS' });
   assert.equal(authorize.mock.callCount(), 1);
+  assert.equal(authorize.mock.calls[0].arguments[0].accountName, 'work');
   await assert.rejects(service.connect({ accountName: '../wrong' }), { code: 'INVALID_ARGUMENT' });
   await assert.rejects(service.connect({ accountName: 'missing' }), { code: 'NOT_FOUND' });
 });

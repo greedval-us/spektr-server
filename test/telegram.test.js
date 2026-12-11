@@ -7,6 +7,35 @@ import { StringSession } from 'teleproto/sessions';
 import { createTelegramMonitor, normalizeMessage, startTelegram } from '../src/telegram/client.js';
 
 const group = new Api.PeerChat({ chatId: 7654321n });
+
+test('a verified account signals its own membership changes without reacting to other participants or ordinary posts', async t => {
+  const id = 9007199254740993n;
+  let client;
+  t.mock.method(TelegramClient.prototype, 'connect', async function () {
+    client = this;
+    Object.defineProperty(this, 'connected', { value: true });
+  });
+  t.mock.method(TelegramClient.prototype, 'getMe', async () => new Api.User({ id, self: true }));
+  const changes = [];
+  const monitor = createTelegramMonitor({ apiId: 123, apiHash: 'a'.repeat(32), onMessage() {},
+    shouldRead: () => false, onMembershipChange: identity => changes.push(identity) });
+  t.after(() => monitor.stop());
+  const session = await monitor.connect({ name: 'reader', session: fakeSession(1) });
+  const dispatch = update => client.updates.dispatch(update, []);
+  const service = action => new Api.UpdateNewMessage({
+    message: new Api.MessageService({ id: 1, peerId: group, fromId: new Api.PeerUser({ userId: id }), action }),
+  });
+  await dispatch(new Api.UpdateChatParticipantAdd({ userId: id - 1n, chatId: 17n }));
+  await dispatch(service(new Api.MessageActionChatAddUser({ users: [id - 1n] })));
+  await dispatch(new Api.UpdateNewMessage({ message: new Api.Message({ id: 2, peerId: group, date: 1, message: 'test' }) }));
+  assert.deepEqual(changes, []);
+  await dispatch(new Api.UpdateChannel({ channelId: 23n }));
+  await dispatch(new Api.UpdateChatParticipantDelete({ chatId: 17n, userId: id }));
+  await dispatch(new Api.UpdateChannelParticipant({ channelId: 23n, userId: id }));
+  await dispatch(service(new Api.MessageActionChatJoinedByLink({ inviterId: 19n })));
+  await dispatch(service(new Api.MessageActionChatAddUser({ users: [id] })));
+  assert.deepEqual(changes, Array(5).fill(session));
+});
 const channel = new Api.PeerChannel({ channelId: 1987654321n });
 const user = new Api.PeerUser({ userId: 9007199254740993n });
 
@@ -27,6 +56,58 @@ function fakeSession(keyByte) {
 }
 
 const monitorOptions = { apiId: 12345, apiHash: 'x'.repeat(32), onMessage() {} };
+
+test('a Telegram wait stops other requests for the same account and survives reconnect', async t => {
+  const clients = new Map();
+  t.mock.method(TelegramClient.prototype, 'connect', async function () {
+    Object.defineProperty(this, 'connected', { get: () => true });
+  });
+  t.mock.method(TelegramClient.prototype, 'getMe', async function () {
+    const id = this.session.authKey.getKey()[0];
+    clients.set(id, this);
+    return new Api.User({ id: BigInt(id) });
+  });
+  const sent = [];
+  const historyStarted = Promise.withResolvers();
+  const releaseHistory = Promise.withResolvers();
+  t.mock.method(TelegramClient.prototype, 'invoke', async function (request) {
+    sent.push([this.session.authKey.getKey()[0], request.className]);
+    if (request instanceof Api.messages.GetHistory) {
+      historyStarted.resolve();
+      await releaseHistory.promise;
+      throw Object.assign(new Error(), { errorMessage: 'FLOOD_WAIT_120' });
+    }
+    return new Api.ChatInvite({ title: 'Group' });
+  });
+  const waits = new Map();
+  const unreadWaits = {
+    remaining: async id => waits.get(id) ?? 0,
+    async postpone(id, seconds) { waits.set(id, seconds * 1000); },
+  };
+  const makeMonitor = () => createTelegramMonitor({ ...monitorOptions, shouldRead: () => false,
+    unreadWaits, requestSchedule: { globalGapMs: 0, accountGapMs: 0 } });
+  let monitor = makeMonitor();
+  const connect = (name, id) => monitor.connect({ name, session: fakeSession(id) });
+  const inspect = name => monitor.targetAccount(name).inspect({ kind: 'invite_hash', value: 'example' });
+  try {
+    await Promise.all([connect('first', 1), connect('second', 2)]);
+    const history = assert.rejects(clients.get(1).invoke(new Api.messages.GetHistory({ peer: new Api.InputPeerSelf() })),
+      { code: 'RESOURCE_EXHAUSTED', retryAfterSeconds: 120 });
+    await historyStarted.promise;
+    const queued = assert.rejects(inspect('first'), { code: 'RESOURCE_EXHAUSTED' });
+    assert.equal((await inspect('second')).status, 'not_joined');
+    releaseHistory.resolve();
+    await Promise.all([history, queued]);
+    await monitor.stop();
+    monitor = makeMonitor();
+    await connect('first', 1);
+    await assert.rejects(inspect('first'), { code: 'RESOURCE_EXHAUSTED' });
+    assert.deepEqual(sent, [[1, 'messages.GetHistory'], [2, 'messages.CheckChatInvite']]);
+  } finally {
+    releaseHistory.resolve();
+    await monitor.stop();
+  }
+});
 
 test('deletion guards a connected client and releases an offline transport before it can reconnect', async t => {
   let online = true;
@@ -172,7 +253,19 @@ test('captures chat and sender fields from the update without resolving entities
   assert.deepEqual(JSON.parse(JSON.stringify(details)), details);
 });
 
-test('retains message text and locally supplied edit, forum reply, forward and formatting metadata', () => {
+test('omits protected chats, protected messages and disappearing text or media before normalization', () => {
+  for (const fields of [
+    { noforwards: true }, { ttlPeriod: 86400 },
+    { media: new Api.MessageMediaPhoto({ ttlSeconds: 15 }) },
+  ]) {
+    assert.equal(normalizeMessage('reader', message(fields)), null);
+  }
+  const protectedChat = message({});
+  Object.defineProperty(protectedChat, 'chat', { value: new Api.Chat({ noforwards: true }) });
+  assert.equal(normalizeMessage('reader', protectedChat), null);
+});
+
+test('retains reply identifiers without copying text or entities quoted from another message', () => {
   const fullText = `😀 Ссылка ${'продолжение '.repeat(300)}`;
   const incoming = message({
     message: fullText,
@@ -198,9 +291,9 @@ test('retains message text and locally supplied edit, forum reply, forward and f
   assert.equal(details.topicId, '9');
   assert.equal(details.reply.messageId, '31');
   assert.equal(details.reply.peerId, '-1001987654321');
-  assert.equal(details.reply.quoteText, 'цитата');
-  assert.equal(details.reply.quoteOffset, 2);
-  assert.deepEqual(details.reply.quoteEntities, [{ type: 'italic', offset: 0, length: 6 }]);
+  assert.equal(details.reply.quoteText, undefined);
+  assert.equal(details.reply.quoteOffset, undefined);
+  assert.equal(details.reply.quoteEntities, undefined);
   assert.equal(details.forward.fromId, '-1001987654321');
   assert.equal(details.forward.messageId, '11');
   assert.equal(details.forward.sentAt, '2023-11-14T22:13:19.000Z');

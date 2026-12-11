@@ -1,6 +1,6 @@
 const publicName = /^[a-z][a-z0-9_]{0,31}$/i;
 const inviteHash = /^[a-z0-9_-]{1,128}$/i;
-const maxReferenceLength = 256;
+const maxReferenceCodeUnits = 256;
 const numericReference = /^[\d-]+$/;
 const webLink = /^(?:https?:\/\/)?(?:t\.me|telegram\.(?:me|dog))\/([^?#]+?)\/?(\?[^#]*)?(?:#.*)?$/i;
 const joinLink = /^tg:(?:\/\/)?join\?([^#]+)(?:#.*)?$/i;
@@ -26,7 +26,7 @@ export function formatInviteLink(hash) {
 }
 
 export function parseTargetReference(reference) {
-  if (typeof reference !== 'string' || reference.length > maxReferenceLength) throw invalidReference();
+  if (typeof reference !== 'string' || reference.length > maxReferenceCodeUnits) throw invalidReference();
   const text = reference.trim();
   if (!text || /\s/.test(text)) throw invalidReference();
   if (text.startsWith('@')) return username(text.slice(1));

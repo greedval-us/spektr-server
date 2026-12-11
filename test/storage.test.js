@@ -105,3 +105,11 @@ test('PostgreSQL stores matched observations atomically across concurrent delive
     await admin.query(`DROP SCHEMA ${schema} CASCADE`);
   }
 });
+
+test('storage ignores restricted DTOs before inserting or enriching a capture', async () => {
+  for (const details of [{ ttlSeconds: 10 }, { media: { ttlSeconds: 10 } }, { protectedContent: true }]) {
+    const message = { details: { ...details, discussion: { postId: '7' } } };
+    await saveMatches({}, message, []);
+    await saveMatches({}, message, [{ kind: 'phrase', value: 'word', priority: 1 }]);
+  }
+});

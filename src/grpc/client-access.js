@@ -1,8 +1,7 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { clientAccessLimits } from '../config/client-access.js';
 import { transaction } from '../db/pool.js';
 
-const maxRequests = 64;
-const maxRequestsPerPeer = 8;
 const proofPattern = /^[a-f0-9]{64}$/;
 const codePattern = /^[A-F0-9]{8}$/;
 const tokenPattern = /^sc1\.[A-Za-z0-9_-]{43}$/;
@@ -34,10 +33,11 @@ async function newRequest(pool, proofHash, peerHash) {
       SELECT count(*)::integer AS total, (count(*) FILTER (WHERE peer_hash = $1))::integer AS peer
       FROM client_access_requests
     `, [peerHash]);
-    if (limits.rows[0].total >= maxRequests || limits.rows[0].peer >= maxRequestsPerPeer) {
+    const { total, peer } = limits.rows[0];
+    if (total >= clientAccessLimits.maxRequests || peer >= clientAccessLimits.maxRequestsPerPeer) {
       throw problem('RESOURCE_EXHAUSTED');
     }
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < clientAccessLimits.approvalCodeAttempts; attempt++) {
       const code = randomBytes(4).toString('hex').toUpperCase();
       const result = await client.query(`
         INSERT INTO client_access_requests (proof_hash, peer_hash, approval_code, nonce)
@@ -55,7 +55,7 @@ export function createClientAccess(pool) {
   return {
     async request({ proof }, peer) {
       if (typeof proof !== 'string' || !proofPattern.test(proof)) throw problem('INVALID_ARGUMENT');
-      if (pendingCalls >= 8) throw problem('RESOURCE_EXHAUSTED');
+      if (pendingCalls >= clientAccessLimits.maxConcurrentCalls) throw problem('RESOURCE_EXHAUSTED');
       pendingCalls++;
       try {
         const proofHash = digest(proof);
@@ -81,7 +81,7 @@ export function createClientAccess(pool) {
         throw problem('INVALID_ARGUMENT');
       }
       const result = await pool.query(`
-        UPDATE client_access_requests SET approved = true, expires_at = now() + interval '10 minutes'
+        UPDATE client_access_requests SET approved = true, expires_at = DEFAULT
         WHERE approval_code = $1 AND expires_at > now()
           AND ($2::bytea IS NULL OR proof_hash = $2)
       `, [code, expectedProofHash === undefined ? null : Buffer.from(expectedProofHash, 'hex')]);

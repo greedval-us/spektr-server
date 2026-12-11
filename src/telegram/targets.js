@@ -78,11 +78,12 @@ export function createTargetMembership(invoke) {
     return { status, chatId };
   }
 
-  async function join(target) {
+  async function join(target, beforeJoin) {
     const { status, chatId, channel, paymentRequired } = await lookup(target);
     if (target.chatId && chatId && target.chatId !== chatId) throw new GroupOperationError('FAILED_PRECONDITION');
     if (status === 'joined') return { status, chatId, alreadyMember: true };
     if (paymentRequired) throw new GroupOperationError('FAILED_PRECONDITION', 'payment_required');
+    if (beforeJoin && !await beforeJoin()) return { status: 'deferred' };
     const request = channel
       ? new Api.channels.JoinChannel({ channel })
       : new Api.messages.ImportChatInvite({ hash: target.value });

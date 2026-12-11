@@ -1,0 +1,110 @@
+import { telegramPages } from '../config/telegram.js';
+import { failure, positiveId } from '../targets/model.js';
+import { clearance } from './join-queue.js';
+import { transaction } from './pool.js';
+import { withSessionLocks } from './session-locks.js';
+
+// Both the identity check and assignment share the account row lock with cleanup.
+export async function claim(client, id, accountName, userId, { previousAccount, readOnly, inspecting = false }) {
+  await client.query('BEGIN');
+  try {
+    await client.query(`
+      INSERT INTO telegram_accounts (account, telegram_user_id, accepts_joins) VALUES ($1, $2, true)
+      ON CONFLICT DO NOTHING`, [accountName, userId]);
+    const account = await client.query(`
+      SELECT telegram_user_id, accepts_joins, join_blocked_until > now() AS blocked,
+        EXISTS (SELECT 1 FROM telegram_account_restrictions r WHERE r.telegram_user_id = a.telegram_user_id) AS restricted
+      FROM telegram_accounts a WHERE account = $1 FOR UPDATE`, [accountName]);
+    if (account.rows[0]?.telegram_user_id !== userId) throw failure('FAILED_PRECONDITION');
+    if (!readOnly && (!account.rows[0].accepts_joins || account.rows[0].restricted)) throw failure('FAILED_PRECONDITION');
+    if (account.rows[0].blocked) throw failure('RESOURCE_EXHAUSTED');
+    const allowed = await client.query(`SELECT 1 FROM telegram_accounts a WHERE a.account = $1 AND ${clearance}`, [accountName]);
+    if (!allowed.rowCount) throw failure('FAILED_PRECONDITION');
+    const selected = await client.query('SELECT * FROM telegram_join_targets WHERE id = $1 FOR UPDATE', [id]);
+    const row = selected.rows[0];
+    if (!row) throw failure('NOT_FOUND');
+    const canMove = row.status === 'assigned' && row.account === previousAccount;
+    if (row.status !== 'already_member' && row.account && row.account !== accountName && !canMove) throw failure('FAILED_PRECONDITION');
+    if (!inspecting && !readOnly && ['pending', 'assigned'].includes(row.status)) {
+      await client.query(`UPDATE telegram_join_targets SET account = $2, status = 'joining',
+        assigned_from_queue_at = CASE WHEN account IS NULL OR assigned_from_queue_at IS NOT NULL THEN clock_timestamp() END
+        WHERE id = $1`, [id, accountName]);
+      row.account = accountName;
+      row.status = 'joining';
+    }
+    await client.query('COMMIT');
+    return row;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  }
+}
+
+export async function readTargetPage(pool, { beforeId, limit }, { accountName, category } = {}) {
+  const cursor = beforeId === undefined || beforeId === '' ? null : positiveId(beforeId);
+  const size = limit === undefined || limit === 0 ? telegramPages.defaultSize : limit;
+  if (!Number.isInteger(size) || size < 1 || size > telegramPages.maxSize) throw failure('INVALID_ARGUMENT');
+  let filter = '';
+  if (category === 'joined') filter = "AND account = $3 AND status IN ('joined', 'already_member')";
+  if (category === 'waiting') filter = "AND account = $3 AND status IN ('pending', 'assigned', 'joining', 'awaiting_approval')";
+  const columns = 'id,target_kind,target_value,chat_id,title,status,account,failure_reason';
+  const removals = filter ? '' : `UNION ALL SELECT ${columns}, 0, NULL::timestamptz FROM telegram_target_removals
+    WHERE status <> 'removed' AND ($1::bigint IS NULL OR id < $1)`;
+  const result = await pool.query(`
+    SELECT ${columns}, join_failures,next_join_at FROM telegram_join_targets WHERE ($1::bigint IS NULL OR id < $1)
+      AND (status <> 'left' OR account IS NOT NULL) ${filter} ${removals}
+    ORDER BY id DESC LIMIT $2`, filter ? [cursor, size + 1, accountName] : [cursor, size + 1]);
+  const rows = result.rows.slice(0, size);
+  return { rows, nextBeforeId: result.rowCount > size ? rows.at(-1).id : '' };
+}
+
+export async function hasOtherApproval(client, chatId, id) {
+  const result = await client.query(`SELECT 1 FROM telegram_join_targets
+    WHERE chat_id=$1 AND id<>$2 AND status='awaiting_approval' LIMIT 1`, [chatId, id]);
+  return result.rowCount > 0;
+}
+
+export function requestMembershipRecheck(client, id) {
+  return client.query('UPDATE telegram_join_targets SET recheck_membership = true WHERE id = $1', [id]);
+}
+
+export async function withImportedTarget(pool, { kind, value }, update) {
+  return transaction(pool, async client => {
+    const result = await client.query(`
+      INSERT INTO telegram_join_targets (target_kind, target_value) VALUES ($1, $2)
+      ON CONFLICT (target_kind, target_value) DO UPDATE SET target_value = EXCLUDED.target_value
+      RETURNING *`, [kind, value]);
+    const row = result.rows[0];
+    const leaving = await client.query(`SELECT 1 FROM telegram_target_removals WHERE status <> 'removed'
+      AND ((target_kind = $1 AND target_value = $2) OR chat_id = $3) LIMIT 1`, [kind, value, row.chat_id]);
+    if (leaving.rowCount) throw failure('FAILED_PRECONDITION');
+    return update(client, row);
+  });
+}
+
+export function retryFailedTarget(pool, id) {
+  return transaction(pool, async client => {
+    const { rows: [row] } = await client.query('SELECT * FROM telegram_join_targets WHERE id = $1 FOR UPDATE', [id]);
+    if (!row) throw failure('NOT_FOUND');
+    if (row.status !== 'failed') throw failure('FAILED_PRECONDITION');
+    // A previous denial or ambiguous submission stays with its account. The worker
+    // checks both membership and Telegram's account limits before trying again.
+    const updated = await client.query(`UPDATE telegram_join_targets
+      SET status = CASE WHEN account IS NULL THEN 'pending' WHEN approval_check_failed THEN 'awaiting_approval' ELSE 'joining' END,
+        approval_check_failed = false, failure_reason = NULL, join_failures = 0, next_join_at = now()
+      WHERE id = $1 RETURNING *`, [id]);
+    return updated.rows[0];
+  });
+}
+
+export function withTargetLocks(pool, accountName, id, run) {
+  return withSessionLocks(pool, async (client, lock) => {
+    const lockAccount = name => lock(':spektr-account:' + name);
+    await lockAccount(accountName);
+    await lock(':spektr-target:' + id);
+    return run(client, {
+      lockAccount,
+      lockInspection: kind => lock(':spektr-private-join', kind !== 'invite_hash'),
+    });
+  });
+}

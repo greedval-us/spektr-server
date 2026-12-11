@@ -21,6 +21,7 @@ import { createRuleCatalog } from '../src/db/rule-catalog.js';
 import { loadStoredRules } from '../src/db/rules.js';
 import { createTargetService } from '../src/db/targets.js';
 import { createUnreadWaitStore } from '../src/db/unread-waits.js';
+import { joinAttemptIntervalSeconds, unreadSchedule } from '../src/config/telegram.js';
 import { startGrpcServer } from '../src/grpc/server.js';
 import { createJoinWorker } from '../src/join-worker.js';
 import { createMembershipService } from '../src/session-memberships.js';
@@ -50,9 +51,13 @@ function telegramTransport(t, pool) {
   const message = (id, date, user, body) => new Api.Message({ id, date, peerId: peer, fromId: utils.getPeer(user), message: body });
   const messages = [message(11, 99, sender, matchedText), message(12, 101, self, 'Новости группы'),
     message(13, 102, sender, text)];
-  const state = { cursor: 10, joins: 0, histories: [], receipts: [], retry: Promise.withResolvers(),
+  const state = { cursor: 10, joins: 0, dialogReads: 0, histories: [], receipts: [], retry: Promise.withResolvers(),
     chatId: utils.getPeerId(group), unexpected: [] };
   let client;
+  state.changeMembership = joined => {
+    group.left = !joined;
+    return client.updates.dispatch(new Api.UpdateChannel({ channelId: group.id }), []);
+  };
   state.push = () => client.updates.dispatch(new Api.UpdateNewChannelMessage({
     message: messages[2], pts: 17, ptsCount: 1,
   }), [group, sender].map(entity => [utils.getPeerId(entity), entity]));
@@ -71,6 +76,7 @@ function telegramTransport(t, pool) {
       return new Api.Updates({ chats: [group], users: [], updates: [], seq: 1, date: group.date });
     }
     if (request instanceof Api.messages.GetDialogs) {
+      state.dialogReads++;
       const dialogs = group.left ? [] : [new Api.Dialog({ peer, topMessage: 13, readInboxMaxId: state.cursor,
         unreadCount: 13 - state.cursor })];
       return new Api.messages.Dialogs({ dialogs, chats: group.left ? [] : [group], users: [self, sender],
@@ -95,6 +101,55 @@ function telegramTransport(t, pool) {
   });
   return state;
 }
+
+test('joining outside Spektr updates the session, reads new matches and never submits a join', {
+  skip: !process.env.TEST_DATABASE_URL && 'Set TEST_DATABASE_URL to run with PostgreSQL', timeout: 30_000,
+}, async t => {
+  const url = new URL(process.env.TEST_DATABASE_URL);
+  const schema = 'manual_join_' + randomUUID().replaceAll('-', '');
+  const admin = createPool(url.href);
+  url.searchParams.set('options', '-c search_path=' + schema);
+  const pool = createPool(url.href);
+  const telegram = telegramTransport(t, pool);
+  telegram.retry.resolve();
+  const collector = createMessageCollector({ loadRules: () => loadStoredRules(pool),
+    saveMessage: (message, reasons) => saveMatches(pool, message, reasons) });
+  const monitor = createTelegramMonitor({ apiId: 123, apiHash: 'a'.repeat(32), onMessage: collector.receive,
+    shouldRead: collector.hasRules, unreadWaits: createUnreadWaitStore(pool),
+    unreadTiming: { ...unreadSchedule, requestGapMs: 0, minimumSweepGapMs: 20 },
+    onMembershipChange: identity => memberships.changed(identity) });
+  const store = createMembershipStore(pool);
+  const memberships = createMembershipService({ monitor, store });
+  t.after(async () => {
+    await memberships.stop();
+    await monitor.stop();
+    await pool.end();
+    try { await admin.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE'); }
+    finally { await admin.end(); }
+  });
+  await admin.query('CREATE SCHEMA ' + schema);
+  await migrate(pool);
+  await createRuleCatalog(pool).saveRule({ kind: 'sender', value: String(sender.id), priority: 5 });
+  await collector.refreshRules();
+  const data = Buffer.concat([Buffer.from([2, 127, 0, 0, 1, 1, 187]), Buffer.alloc(256, 7)]);
+  const session = await monitor.connect({ name: accountName, session: '1' + data.toString('base64') });
+  memberships.connected(session);
+  const count = async () => (await listSessionInfo(pool, [accountName], monitor.connectedSessions()))[0].joinedCount;
+  await t.waitFor(async () => {
+    assert.equal(await count(), 0);
+    assert.ok(telegram.dialogReads >= 2); // Initial membership and unread sweeps both saw an empty account.
+  });
+  await telegram.changeMembership(true);
+  await t.waitFor(async () => {
+    assert.equal(await count(), 1);
+    assert.equal(telegram.cursor, 13);
+  }, { timeout: 10_000 });
+  assert.deepEqual((await memberships.list({ accountName })).memberships.map(row => row.chatId), [telegram.chatId]);
+  assert.deepEqual((await snapshot(pool)).map(row => [row.chat_id, row.message_id]), [[telegram.chatId, '13']]);
+  assert.equal(telegram.joins, 0);
+  assert.equal((await pool.query('SELECT 1 FROM telegram_join_targets')).rowCount, 0);
+  assert.deepEqual(telegram.unexpected, []);
+});
 
 test('one assigned session joins a group, retries its unread suffix, and serves one committed capture', {
   skip: !process.env.TEST_DATABASE_URL && 'Set TEST_DATABASE_URL to run with PostgreSQL', timeout: 180_000,
@@ -133,10 +188,11 @@ test('one assigned session joins a group, retries its unread suffix, and serves 
     } });
   const api = { apiId: 123, apiHash: 'a'.repeat(32) };
   monitor = createTelegramMonitor({ ...api, onMessage: collector.receive, shouldRead: collector.hasRules,
-    unreadWaits: createUnreadWaitStore(pool) });
+    unreadWaits: createUnreadWaitStore(pool), requestSchedule: { globalGapMs: 5, accountGapMs: 10 },
+    unreadTiming: { ...unreadSchedule, minimumSweepGapMs: 1000 } });
   memberships = createMembershipService({ monitor, store: createMembershipStore(pool), onSynchronized: () => worker.wake() });
   const saved = () => listAccountNames(directory);
-  const targets = createTargetService({ pool, monitor, isReadyForAssignment: memberships.isReadyForAssignment,
+  const targets = createTargetService({ pool, monitor, joinAttemptIntervalSeconds, isReadyForAssignment: memberships.isReadyForAssignment,
     refreshSessionMemberships: memberships.connected, listSavedSessions: saved });
   worker = createJoinWorker({ targets });
   const sessions = createSessionService({ ...api, directory, async connect(account) {
@@ -168,6 +224,9 @@ test('one assigned session joins a group, retries its unread suffix, and serves 
   assert.deepEqual(failures, [['13', 'simulated_outage']]);
   assert.deepEqual(telegram.receipts, [{ maxId: 12, rows: [] }]);
   assert.equal(telegram.joins, 1);
+  const { rows: [pacing] } = await pool.query(`SELECT next_attempt_at > now() + interval '74 minutes' AS waiting
+    FROM telegram_join_pacing WHERE telegram_user_id = 77`);
+  assert.equal(pacing.waiting, true);
   const [joined] = (await rpc('listTargets')).targets;
   assert.deepEqual([joined.id, joined.accountName, joined.chatId, joined.status], [target.id, accountName, telegram.chatId, 'joined']);
   assert.deepEqual((await rpc('listMatches')).items ?? [], []);

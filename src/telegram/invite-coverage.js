@@ -1,3 +1,5 @@
+import { joinRetry } from '../config/telegram.js';
+
 // Per-monitor waits protect read-only probes until the server's persisted wait
 // is visible. Key by Telegram user ID so reconnecting under a name can't reset it.
 const waitsByMonitor = new WeakMap();
@@ -8,7 +10,7 @@ function unavailable() {
   });
 }
 
-export async function discoverInviteOwner({ reference, candidateName, monitor, sessions, canInspect, onRateLimit }) {
+export async function discoverInviteOwner({ reference, candidateName, monitor, sessions, signal, canInspect, onRateLimit }) {
   let waits = waitsByMonitor.get(monitor);
   if (!waits) {
     waits = new Map();
@@ -21,10 +23,10 @@ export async function discoverInviteOwner({ reference, candidateName, monitor, s
     if (waits.get(userId) > Date.now() || (canInspect && !await canInspect(session))) throw unavailable();
     waits.delete(userId);
     try {
-      const account = monitor.targetAccount(accountName);
+      const account = monitor.targetAccount(accountName, signal);
       if (account.userId !== userId) throw unavailable();
       const { status, chatId } = await account.inspect(reference);
-      if (monitor.targetAccount(accountName).userId !== userId) throw unavailable();
+      if (monitor.targetAccount(accountName, signal).userId !== userId) throw unavailable();
       if (status !== 'not_joined' && status !== 'joined') throw unavailable();
       if (typeof chatId === 'string' && /^-[1-9]\d*$/.test(chatId)) {
         return { chatId, owner: status === 'joined' ? { accountName, userId } : null };
@@ -33,7 +35,7 @@ export async function discoverInviteOwner({ reference, candidateName, monitor, s
     } catch (error) {
       if (error?.code === 'RESOURCE_EXHAUSTED') {
         const seconds = Number.isSafeInteger(error.retryAfterSeconds) && error.retryAfterSeconds > 0
-          ? error.retryAfterSeconds : 60;
+          ? error.retryAfterSeconds : joinRetry.defaultFloodWaitSeconds;
         const until = error.accountAtCapacity && !onRateLimit ? Infinity : Date.now() + seconds * 1000;
         waits.set(userId, until);
         if (onRateLimit) await onRateLimit(session, error);

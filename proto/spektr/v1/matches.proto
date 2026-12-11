@@ -36,6 +36,7 @@ message MatchObservation {
 }
 
 message MatchViewRequest {
+  // Up to 100 capture IDs per request, independent of the feed page size.
   repeated string ids = 1;
 }
 

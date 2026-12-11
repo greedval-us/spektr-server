@@ -63,7 +63,7 @@ test('rejects malformed rules and out-of-range priorities', () => {
     ...[-1, 2147483648, 0.5, undefined, '1'].map(priority => ({ ...base, priority }))]) {
     assert.throws(() => compileRules([rule]), TypeError, JSON.stringify(rule));
   }
-  for (const value of ['0', '-1', '042', '+42', '42\n', '', 42, '4.2']) {
+  for (const value of ['0', '-1', '042', '+42', '42\n', '', 42, '4.2', '9223372036854775808', '1'.repeat(40)]) {
     assert.throws(() => compileRules([{ kind: 'sender', value, priority: 1 }]), TypeError);
   }
 });
@@ -82,4 +82,22 @@ test('rejects duplicate normalized phrases or senders regardless of priority', (
     { kind: 'sender', value: '123', priority: 1 },
     { kind: 'phrase', value: '123', priority: 1 },
   ])({ text: '123', senderId: '123' }).length, 2);
+});
+
+test('the largest signed 64-bit sender ID survives compilation without rounding', () => {
+  const value = '9223372036854775807';
+  const match = compileRules([{ kind: 'sender', value, priority: 0 }]);
+  assert.equal(match({ senderId: value })[0].value, value);
+});
+
+test('only anonymous duplicates merge and their highest priority does not mutate the input', () => {
+  const first = Object.freeze({ kind: 'phrase', value: ' Café ', priority: 1 });
+  const rows = [first, { ...first, value: 'cafe\u0301', priority: 4 },
+    { ...first, ruleId: '7', collectionId: '1' }, { ...first, ruleId: '8', collectionId: '2' }];
+  const match = compileRules(rows, { combineDuplicates: true });
+  assert.equal(match.ruleCount, 3);
+  assert.deepEqual(match({ text: 'CAFÉ' }).map(({ ruleId, value, priority }) => [ruleId, value, priority]),
+    [[undefined, 'Café', 4], ['7', 'Café', 1], ['8', 'Café', 1]]);
+  assert.equal(first.priority, 1);
+  assert.throws(() => compileRules([first, { ...first, priority: -1 }]), /rules\[1\].priority/);
 });

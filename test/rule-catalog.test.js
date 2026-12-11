@@ -132,6 +132,16 @@ test('upgrades legacy rules and manages both rule types, collections and empty c
     assert.deepEqual(await snapshots(2), original);
     assert.deepEqual(await catalog.listRules(), { rules: [], collections: [], total: 0 });
     assert.deepEqual(await loadStoredRules(pool), []);
+
+    const imported = { ...phrase, collectionId: '' };
+    const missingCollection = { ...phrase, value: 'Недоступная коллекция' };
+    const { added, duplicates, failedRow, errorCode } = await catalog.importRules({
+      rules: [imported, { ...imported, value: 'CAFE\u0301' }, sender, missingCollection, { ...sender, value: '42' }],
+    });
+    assert.deepEqual({ added, duplicates, failedRow, errorCode }, { added: 2, duplicates: 1, failedRow: 4, errorCode: 'NOT_FOUND' });
+    assert.deepEqual((await catalog.listRules()).rules.map(({ value }) => value), [sender.value, 'Café']);
+    assert.deepEqual(await catalog.importRules({ rules: [imported, sender] }),
+      { added: 0, duplicates: 2, failedRow: 0, errorCode: '' });
   } finally {
     await pool.end();
     try {

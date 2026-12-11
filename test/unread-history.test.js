@@ -3,6 +3,7 @@ import test from 'node:test';
 import { Api, Logger, TelegramClient, utils } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
 import { createUnreadHistory } from '../src/telegram/unread-history.js';
+import { createRequestScheduler } from '../src/telegram/request-scheduler.js';
 
 const self = new Api.User({ id: 923n, self: true });
 const group = new Api.Chat({ id: 12n, title: 'Group', date: 1 });
@@ -19,7 +20,7 @@ function msg(entity, id, date, extras = {}) {
 
 // Exercise Teleproto's real history pagination, message initialization and TL request types.
 // Stub only its external RPC transport.
-function fixture({ rows, chats, messages = [], participant, intercept }) {
+function fixture({ rows, chats, messages = [], participant, intercept, scanOptions }) {
   const client = new TelegramClient(new StringSession(''), 123, 'x'.repeat(32),
     { floodSleepThreshold: 0, baseLogger: new Logger('none') });
   const calls = [];
@@ -68,8 +69,68 @@ function fixture({ rows, chats, messages = [], participant, intercept }) {
   };
   const options = { isActive: () => true, pause: async () => { paced = true; },
     processMessage: async m => { saved.push([utils.getPeerId(m.peerId), m.id]); } };
-  return { scan: createUnreadHistory(client), options, saved, reads, calls };
+  return { client, scan: createUnreadHistory(client, scanOptions), options, saved, reads, calls };
 }
+
+test('ten simultaneous readers page through two thousand groups within the shared request budget', async () => {
+  const schedule = createRequestScheduler({ remaining: async () => 0 }, { globalGapMs: 4, accountGapMs: 20 });
+  const starts = [];
+  const signal = new AbortController().signal;
+  await Promise.all(Array.from({ length: 10 }, async (_, account) => {
+    const chats = Array.from({ length: 200 }, (_, i) => new Api.Channel({ id: BigInt(1 + account * 200 + i),
+      accessHash: 1n, megagroup: true, date: 1 }));
+    const last = chats.at(-1);
+    const messages = [msg(last, 11, 21)];
+    const dialogs = chats.map(chat => row(chat, 10, chat === last ? 11 : 10));
+    const f = fixture({ chats, rows: dialogs, messages, intercept(request) {
+      if (!(request instanceof Api.messages.GetDialogs)) return;
+      if (request.offsetPeer instanceof Api.InputPeerEmpty) {
+        return new Api.messages.DialogsSlice({ count: 200, dialogs: dialogs.slice(0, 100), chats: chats.slice(0, 100),
+          messages: [], users: [] });
+      }
+      assert.equal(String(request.offsetPeer.channelId), String(chats[99].id));
+      return new Api.messages.Dialogs({ dialogs: dialogs.slice(100), chats: chats.slice(100), messages, users: [] });
+    } });
+    const run = schedule(String(account + 1), signal);
+    const invoke = f.client.invoke;
+    f.client.invoke = request => run(() => {
+      starts.push({ account, at: performance.now() });
+      return invoke(request);
+    });
+    await f.scan(f.options);
+    assert.deepEqual(f.saved, [[utils.getPeerId(last), 11]]);
+    assert.deepEqual(f.reads, f.saved);
+  }));
+  assert.equal(starts.length, 40);
+  const lastByAccount = new Map();
+  let lastStart = -Infinity;
+  for (const { account, at } of starts) {
+    assert.ok(at - lastStart >= 3, 'all sessions share the global request interval');
+    assert.ok(at - (lastByAccount.get(account) ?? -Infinity) >= 19, 'each session has its own request interval');
+    lastStart = at;
+    lastByAccount.set(account, at);
+  }
+});
+
+test('caps discussion checks per sweep and rotates across channels without delaying ordinary unread messages', async () => {
+  const channels = [1n, 2n, 3n, 4n, 5n].map(id => new Api.Channel({ id, accessHash: 1n, broadcast: true, hasLink: true }));
+  const checked = [];
+  const f = fixture({ chats: [group, ...channels], rows: [row(group, 10, 11), ...channels.map(chat => row(chat, 1, 1))],
+    messages: [msg(group, 11, 21)], scanOptions: { discussionStore: {}, discussionPagesPerSweep: 2 },
+    intercept(request) {
+      if (request instanceof Api.channels.GetFullChannel) {
+        checked.push(String(request.channel.channelId));
+        return { fullChat: { id: request.channel.channelId }, chats: [] };
+      }
+    } });
+  await f.scan(f.options);
+  assert.deepEqual(f.saved, [['-12', 11]]);
+  assert.deepEqual(checked, ['1', '2']);
+  await f.scan(f.options);
+  assert.deepEqual(checked, ['1', '2', '3', '4']);
+  await f.scan(f.options);
+  assert.deepEqual(checked, ['1', '2', '3', '4', '5', '1']);
+});
 
 test('scans joined groups and archived channels between the read marker, join time and snapshot top', async () => {
   const left = new Api.Channel({ id: 100n, accessHash: 7n, left: true });
@@ -105,6 +166,18 @@ test('yields to another chat during a large backlog and resumes after acknowledg
   const other = f.saved.findIndex(([p]) => p !== '-12');
   assert.ok(other >= 0 && other < 240);
   assert.deepEqual(f.reads.at(-1), ['-12', 240]);
+});
+
+test('a flood wait during processing stops the sweep before acknowledging the successful prefix', async () => {
+  const f = fixture({ chats: [channel, group], rows: [row(channel, 50, 52), row(group, 8, 9)],
+    messages: [msg(channel, 51, 501), msg(channel, 52, 502), msg(group, 9, 20)] });
+  await assert.rejects(f.scan({ ...f.options, processMessage: async message => {
+    if (message.id === 52) throw Object.assign(new Error(), { errorMessage: 'FLOOD_WAIT_45' });
+    await f.options.processMessage(message);
+  } }), { code: 'RESOURCE_EXHAUSTED', retryAfterSeconds: 45 });
+  assert.deepEqual(f.saved, [[utils.getPeerId(channel), 51]]);
+  assert.deepEqual(f.reads, []);
+  assert.ok(f.calls.at(-1) instanceof Api.messages.GetHistory);
 });
 
 test('skips a departed self participant and propagates flood waits without further requests', async () => {

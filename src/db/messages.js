@@ -1,6 +1,7 @@
 import { transaction } from './pool.js';
 
 export async function saveMatches(pool, message, matches) {
+  if (message.details?.protectedContent || message.details?.ttlSeconds || message.details?.media?.ttlSeconds) return;
   const discussion = message.details?.discussion;
   const hasDiscussion = discussion != null && typeof discussion === 'object' && !Array.isArray(discussion);
   if (!matches.length) {
