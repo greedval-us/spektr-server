@@ -20,6 +20,30 @@ type StoredPage = {
   rules: (Required<CatalogRule> & { kind: 'phrase' | 'sender' })[]; collections: RuleCollection[];
 };
 
+function pageOptions(request: RulePageRequest) {
+  const { offset = 0, limit = 0, collectionId, knownCollectionsVersion, cursor: token } = request;
+  if (!Number.isInteger(offset) || offset < 0 || offset > ruleCatalogLimits.maxOffset ||
+      (knownCollectionsVersion !== undefined && typeof knownCollectionsVersion !== 'string') ||
+      !Number.isInteger(limit) || limit < 0 || limit > telegramPages.maxSize) throw failure('INVALID_ARGUMENT');
+  const filter: string | null = optionalId(collectionId);
+  // Only legacy clients omit the cursor. An empty token requests the first keyset page.
+  return { filter, offset, size: limit || telegramPages.defaultSize, knownCollectionsVersion,
+    keyset: token !== undefined, cursor: parseRuleCursor(token, filter) };
+}
+
+function buildPage(page: StoredPage, options: ReturnType<typeof pageOptions>) {
+  const { cursor, keyset, size, filter } = options;
+  const { revision, collectionsVersion, rules, collections } = page;
+  if (cursor && cursor.revision !== revision) throw failure('ABORTED');
+  if (keyset && collections.length > telegramPages.maxSize) throw failure('OUT_OF_RANGE');
+  const more = keyset && rules.length > size;
+  const last = more ? rules[size - 1] : undefined;
+  const result = { rules: more ? rules.slice(0, size) : rules, collections, total: Number(page.total),
+    ...(keyset && { nextCursor: last && revision ? encodeRuleCursor(revision, filter, last) : '' }),
+    ...(collectionsVersion && { collectionsVersion }) };
+  return result satisfies RulePage;
+}
+
 export class RulePageReader {
   readonly #pool: Pool;
   #count: CachedCount | null = null;
@@ -27,33 +51,16 @@ export class RulePageReader {
   constructor(pool: Pool) { this.#pool = pool; }
 
   async list(request: RulePageRequest = {}, db: Pool | PoolClient = this.#pool, streaming = false): Promise<RulePage> {
-    const { offset = 0, limit = 0, collectionId, knownCollectionsVersion, cursor: token } = request;
-    if (!Number.isInteger(offset) || offset < 0 || offset > ruleCatalogLimits.maxOffset ||
-        (knownCollectionsVersion !== undefined && typeof knownCollectionsVersion !== 'string') ||
-        !Number.isInteger(limit) || limit < 0 || limit > telegramPages.maxSize) throw failure('INVALID_ARGUMENT');
-    const filter: string | null = optionalId(collectionId);
-    const cursor = parseRuleCursor(token, filter);
-    const keyset = token !== undefined;
-    const size = limit || telegramPages.defaultSize;
+    const options = pageOptions(request);
+    const { filter, offset, size, cursor, keyset, knownCollectionsVersion } = options;
     const previous = this.#count?.filter === filter ? this.#count : null;
     const directoryLimit = streaming ? 0 : keyset ? telegramPages.maxSize + 1 : null;
     const page = await queryPage(db, { filter, offset: keyset ? 0 : offset, limit: keyset ? size + 1 : size,
       knownCollectionsVersion, previous, cursor, directoryLimit });
-    const { revision, collectionsVersion, rules, collections } = page;
-    const total = Number(page.total);
-    const result: RulePage = { rules, collections, total };
-    if (cursor && cursor.revision !== revision) throw failure('ABORTED');
-    if (keyset && collections.length > telegramPages.maxSize) throw failure('OUT_OF_RANGE');
-    if (keyset) {
-      const more = rules.length > size;
-      if (more) rules.pop();
-      const last = rules.at(-1);
-      result.nextCursor = more && revision && last ? encodeRuleCursor(revision, filter, last) : '';
-    }
+    const result = buildPage(page, options);
     // A later read compares the revision in its own SQL snapshot, even if
     // concurrent requests published their cached counts out of order.
-    if (revision != null) this.#count = { filter, revision, total };
-    if (collectionsVersion) result.collectionsVersion = collectionsVersion;
+    if (page.revision != null) this.#count = { filter, revision: page.revision, total: result.total };
     return result;
   }
 

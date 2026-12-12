@@ -1,3 +1,5 @@
+import { russianWords } from './russian-words.ts';
+
 // Aho–Corasick with sparse transitions shared by all collections. Encode
 // each (state, UTF-16 unit) pair as one number rather than a Map per prefix.
 const edge = (state, unit) => state * 65536 + unit;
@@ -53,7 +55,7 @@ export function createPhraseIndex(entries) {
     }
     if (!stems.size) return hits;
     // At the same position, preserve the whole Russian word as evidence.
-    for (const word of body.matchAll(/(?<![\p{L}\p{N}\p{M}_])[а-яё]{4,}(?![\p{L}\p{N}\p{M}_])/gu)) {
+    for (const word of russianWords(body)) {
       let prefix = 0;
       for (const char of word[0]) {
         prefix = transitions.get(edge(prefix, char.charCodeAt(0)));

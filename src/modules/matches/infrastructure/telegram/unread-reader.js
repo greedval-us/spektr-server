@@ -1,7 +1,7 @@
 import { logEvent } from '../../../../shared/logger.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { telegramConfig, unreadSchedule } from '../../../../config/telegram.js';
-import { safeError } from '../../../targets/infrastructure/telegram/group-errors.js';
+import { safeError } from '../../../../telegram/group-errors.js';
 
 // One reader per verified Telegram identity. Push events can bring a sweep forward
 // but can neither start overlapping scans nor shorten a Telegram wait.

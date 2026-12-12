@@ -2,7 +2,7 @@ import { targetStatus } from '../../../../contracts/targets.js';
 import { lockSql } from '../../../../db/lock-keys.js';
 import { joinWorkerSchedule } from '../../../../config/telegram.js';
 import { transaction } from '../../../../db/pool.js';
-import { reconcileReadyReimports } from './target-coverage.js';
+import { reconcileReadyReimports } from './target-coverage.ts';
 
 export const clearance = `coalesce((
   SELECT c.status = 'succeeded' OR c.joins_resumed_at IS NOT NULL

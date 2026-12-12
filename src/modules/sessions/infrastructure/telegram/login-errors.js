@@ -1,7 +1,7 @@
 import { loginReasons } from '../../../../contracts/transport.js';
 import { loginErrorMessages } from '../../../../resources/errors.js';
 import { effectiveFloodWaitSeconds } from '../../../../telegram/flood-wait.js';
-import { accountRestriction, floodWait } from '../../../targets/infrastructure/telegram/group-errors.js';
+import { accountRestriction, floodWait } from '../../../../telegram/group-errors.js';
 
 const codes = new Map([
   ['PHONE_NUMBER_INVALID', 'INVALID_ARGUMENT'],

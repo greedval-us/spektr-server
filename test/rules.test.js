@@ -13,6 +13,15 @@ test('suffixes, overlaps, mixed case and whole Russian stems preserve catalog or
   assert.deepEqual(match({ text: 'суперискра Искрами' })[0].matchedText, 'искра');
 });
 
+test('the Russian stem threshold applies after removing the ending and preserves literal matches', () => {
+  const match = value => compileRules([{ kind: 'phrase', value, priority: 0 }]);
+  assert.deepEqual(match('гора')({ text: 'горы' }), []);
+  assert.equal(match('гора')({ text: 'гора' })[0].matchedText, 'гора');
+  assert.equal(match('школа')({ text: 'школ' })[0].matchedText, 'школ');
+  assert.equal(match('ветка')({ text: 'ветки' })[0].matchedText, 'ветки');
+  assert.deepEqual(match('школа')({ text: 'подшколы школы2 школы_1' }), []);
+});
+
 test('unrelated rules are not visited by the capture predicate', () => {
   const raw = Array.from({ length: 5000 }, (_, i) => ({ kind: 'sender', value: String(i + 1), priority: 1 }));
   const match = compileRules([...raw, { kind: 'phrase', value: 'demo', priority: 2 }]);

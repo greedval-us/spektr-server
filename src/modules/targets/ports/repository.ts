@@ -8,9 +8,14 @@ export type Removal =
   | { id: string; expectedAccountName?: string; expectedChatId?: string }
   | { accountName: string; chatId: string; expectedUserId: string };
 export type RemovalResult = { id: string; status: TargetStatus };
+// A failed transaction can be retried only after a definite rollback. A
+// deadlock gives no safe partition hints, whereas business conflicts do.
+export type PendingBatch = (ParsedReference & { id: string })[] | { reconcile: ParsedReference[] } | null;
+
+export type TargetPage = { rows: TargetRow[]; nextBeforeId: string };
 
 export interface TargetQueries {
-  page(request: Page, scope?: Scope): Promise<{ rows: TargetRow[]; nextBeforeId: string }>;
+  page(request: Page, scope?: Scope): Promise<TargetPage>;
 }
 
 type Coverage = { chatId?: string; owner?: Session | null; sessionNames: string[] | null };

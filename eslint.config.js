@@ -25,6 +25,22 @@ export default [
     },
   },
   {
+    files: [
+      'src/modules/targets/infrastructure/postgres-targets.ts',
+      'src/modules/targets/infrastructure/postgres/{target-*,target-removals/request}.ts',
+      'src/modules/targets/{application/batch-importer,domain/removal-policy}.ts',
+      'src/modules/capture/{application/cache,domain/policy}.ts',
+      'src/modules/rules/{domain/russian-words,infrastructure/postgres/rule-page}.ts',
+      'src/modules/sessions/infrastructure/session-registry.ts',
+      'src/grpc/session-handlers.ts',
+    ],
+    languageOptions: { parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname } },
+    rules: {
+      '@typescript-eslint/no-unsafe-assignment': 'error',
+      '@typescript-eslint/no-unsafe-return': 'error',
+    },
+  },
+  {
     files: ['src/**/*.{ts,js}'],
     ignores: ['src/main.js', 'src/cli/**', 'src/shared/logger.ts'],
     rules: { 'no-console': 'error' },

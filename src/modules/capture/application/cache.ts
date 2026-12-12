@@ -1,5 +1,5 @@
 import type { CaptureRepository, CaptureTransaction, Mutation, PolicyReader } from '../ports/repository.ts';
-import { createCapturePolicy } from '../domain/policy.js';
+import { createCapturePolicy, type CaptureMessage, type MatchRules } from '../domain/policy.ts';
 
 type Entry = { account: string; revision: string | undefined; policy: ReturnType<typeof createCapturePolicy> };
 type PolicyStore = PolicyReader & Pick<CaptureRepository, 'transaction'>;
@@ -47,7 +47,7 @@ export function createCaptureCache(store: PolicyStore) {
       return result;
     }),
     canRead: (account: string, userId: string, chatId: string) => policy(account).canRead(account, userId, chatId),
-    match: <M extends { account: string }, T>(message: M, matchRules: (message: M) => T) =>
+    match: <M extends CaptureMessage, Match>(message: M, matchRules: MatchRules<M, Match>) =>
       policy(message.account).match(message, matchRules),
   };
 }

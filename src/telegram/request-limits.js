@@ -1,6 +1,6 @@
 import { logEvent } from '../shared/logger.ts';
 import { effectiveFloodWaitSeconds } from './flood-wait.js';
-import { accountRestriction, floodWait, GroupOperationError, safeError } from '../modules/targets/infrastructure/telegram/group-errors.js';
+import { accountRestriction, floodWait, GroupOperationError, safeError } from './group-errors.js';
 
 const joinMethods = new Set(['channels.JoinChannel', 'messages.ImportChatInvite']);
 const cleanupMethods = new Set(['channels.LeaveChannel', 'messages.DeleteChatUser', 'messages.DeleteHistory']);

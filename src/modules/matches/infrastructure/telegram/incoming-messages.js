@@ -2,7 +2,7 @@ import { logEvent } from '../../../../shared/logger.ts';
 import { Api, utils } from 'teleproto';
 import { pendingDiscussionCheck } from './discussion-updates.js';
 import { captureMessageDetails, excludesCapture } from './message-dto.js';
-import { dialogMembership } from '../../../targets/infrastructure/telegram/targets.js';
+import { dialogMembership } from '../../../../telegram/dialog-membership.js';
 
 function isGroupMessage(message) {
   return message instanceof Api.Message &&
@@ -44,6 +44,25 @@ function liveRoots(client, chat, chatId, enabled) {
   };
 }
 
+// A fresh discussion scan has already verified access through the channel.
+// Cached links can only enrich messages readable in the group itself.
+function readableInGroup({ chat, date }) {
+  if (!chat) return true;
+  if (!dialogMembership(chat) || chat.bannedRights?.viewMessages) return false;
+  return !(chat instanceof Api.Channel && !chat.min && chat.date > date);
+}
+
+function withOrigin(entry, message, chatId, discussion) {
+  const normalized = toMessage(entry.name, message, chatId);
+  normalized.details.sessionUserId = entry.userId;
+  if (discussion) {
+    entry.discussions?.rememberThread(discussion);
+    const postUrl = `https://t.me/c/${discussion.channelId.slice('-100'.length)}/${discussion.postId}`;
+    normalized.details.discussion = { ...discussion, postUrl, commentUrl: `${postUrl}?comment=${message.id}` };
+  }
+  return normalized;
+}
+
 export function createMessageHandler({ onMessage, shouldRead, canReadChat = () => true, isStopping }) {
   const pending = new Set();
 
@@ -53,13 +72,9 @@ export function createMessageHandler({ onMessage, shouldRead, canReadChat = () =
     const allowed = id => canReadChat(entry.name, entry.userId, id);
     const enabled = () => !isStopping() && !entry.closing && shouldRead() && allowed(chatId);
     if (!enabled() || excludesCapture(message)) return;
-    // Only a fresh discussion scan verifies access through the channel.
-    // A cached link adds context to a group message after its own access checks.
-    const chat = message.chat;
-    if (!discussion && chat && (!dialogMembership(chat) || chat.bannedRights?.viewMessages)) return;
-    if (!discussion && chat instanceof Api.Channel && !chat.min && chat.date > message.date) return;
+    if (!discussion && !readableInGroup(message)) return;
     if (!discussion && entry.discussions && message.replyTo) {
-      const fetch = loadRoot ? undefined : liveRoots(entry.client, chat, chatId, enabled);
+      const fetch = loadRoot ? undefined : liveRoots(entry.client, message.chat, chatId, enabled);
       discussion = await entry.discussions.resolveOrigin(message, chatId, loadRoot, fetch);
       if (!enabled()) return;
     }
@@ -69,14 +84,7 @@ export function createMessageHandler({ onMessage, shouldRead, canReadChat = () =
     }
     if (entry.discussions?.isProtectedSource(discussion)) return;
     if (discussion && (chatId !== discussion.discussionChatId || !allowed(discussion.channelId))) return;
-    const normalized = toMessage(entry.name, message, chatId);
-    if (discussion) {
-      entry.discussions?.rememberThread(discussion);
-      const postUrl = `https://t.me/c/${discussion.channelId.slice('-100'.length)}/${discussion.postId}`;
-      normalized.details.discussion = { ...discussion, postUrl, commentUrl: `${postUrl}?comment=${message.id}` };
-    }
-    normalized.details.sessionUserId = entry.userId;
-    return onMessage(normalized);
+    return onMessage(withOrigin(entry, message, chatId, discussion));
   }
 
   async function receive(entry, { message }) {

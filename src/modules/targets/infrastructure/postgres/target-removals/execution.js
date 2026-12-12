@@ -34,22 +34,33 @@ function removalStore(client, job) {
   };
 }
 
-export async function withNextRemoval(pool, online, run) {
-  const { rows: [candidate] } = await pool.query(`SELECT r.id,r.account FROM telegram_target_removals r
-    JOIN unnest($1::text[], $2::bigint[]) sessions(name,uid) ON r.account=sessions.name
-    LEFT JOIN telegram_accounts a ON a.account=r.account
-    WHERE r.status='removing' AND r.next_attempt_at <= now()
-      AND (r.telegram_user_id<>sessions.uid OR a.join_blocked_until IS NULL OR a.join_blocked_until <= now())
-    ORDER BY r.next_attempt_at,r.id LIMIT 1`, [online.map(s => s.accountName), online.map(s => s.userId)]);
-  if (!candidate) return false;
+function tryRemoval(pool, candidate, run) {
   return withSessionLocks(pool, async (client, _lock, tryLock) => {
     if (!await tryLock(lockKeys.account(candidate.account))) return false;
     const { rows: [job] } = await client.query(`SELECT r.* FROM telegram_target_removals r WHERE r.id = $1
-      AND r.status='removing' AND r.next_attempt_at <= now() AND NOT EXISTS (
+      AND r.account = $2 AND r.status='removing' AND r.next_attempt_at <= now() AND NOT EXISTS (
         SELECT 1 FROM telegram_accounts a WHERE a.account=r.account AND a.telegram_user_id=r.telegram_user_id
-        AND a.join_blocked_until > now())`, [candidate.id]);
+        AND a.join_blocked_until > now())`, [candidate.id, candidate.account]);
     if (!job) return false;
     await run(job, removalStore(client, job), client.signal);
     return true;
   });
+}
+
+export async function withNextRemoval(pool, online, run) {
+  // The advisory lock covers an entire account. Seek just its earliest due
+  // job so a busy account, even with a long backlog, costs one lock attempt.
+  const { rows } = await pool.query(`SELECT job.id, job.account
+    FROM unnest($1::text[], $2::bigint[]) sessions(name,uid)
+    LEFT JOIN telegram_accounts a ON a.account=sessions.name
+    CROSS JOIN LATERAL (
+      SELECT r.id, r.account, r.next_attempt_at FROM telegram_target_removals r
+      WHERE r.account=sessions.name AND r.status='removing' AND r.next_attempt_at <= now()
+        AND (r.telegram_user_id<>sessions.uid OR a.join_blocked_until IS NULL OR a.join_blocked_until <= now())
+      ORDER BY r.next_attempt_at,r.id LIMIT 1
+    ) job ORDER BY job.next_attempt_at, job.id`, [online.map(s => s.accountName), online.map(s => s.userId)]);
+  for (const candidate of rows) {
+    if (await tryRemoval(pool, candidate, run)) return true;
+  }
+  return false;
 }

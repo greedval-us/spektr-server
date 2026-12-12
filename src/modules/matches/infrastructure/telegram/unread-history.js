@@ -1,7 +1,7 @@
 import { utils } from 'teleproto';
 import { discussionSchedule, telegramRpc } from '../../../../config/telegram.js';
 import { scanDiscussionFeed } from './discussion-feed.js';
-import { safeError } from '../../../targets/infrastructure/telegram/group-errors.js';
+import { safeError } from '../../../../telegram/group-errors.js';
 import { unreadDialogs } from './unread-dialogs.js';
 import { readUnreadPage } from './unread-pages.js';
 

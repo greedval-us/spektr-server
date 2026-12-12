@@ -2,7 +2,7 @@ import type { Pool, PoolClient } from 'pg';
 import { lockSql } from '../../../db/lock-keys.js';
 import { transaction } from '../../../db/pool.js';
 import { coverLinklessTargets } from '../../targets/infrastructure/postgres/linkless-targets.js';
-import { recheckImportedTargets } from '../../targets/infrastructure/postgres/target-coverage.js';
+import { recheckImportedTargets } from '../../targets/infrastructure/postgres/target-coverage.ts';
 import { failure } from '../../../errors.js';
 import { positiveId, requireAccountName } from '../../../request-validation.js';
 import { invalidList, type Membership } from '../domain/membership.ts';

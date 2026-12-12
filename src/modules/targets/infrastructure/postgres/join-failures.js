@@ -1,6 +1,6 @@
 import { targetStatus } from '../../../../contracts/targets.js';
 import { joinRetry, telegramConfig } from '../../../../config/telegram.js';
-import { GroupOperationError } from '../telegram/group-errors.js';
+import { GroupOperationError } from '../../../../telegram/group-errors.js';
 import { transactionOnClient } from '../../../../db/transaction-on-client.ts';
 
 function failureReason(error, retryable) {

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
-import { coverTarget, reconcileReadyReimports, releaseDepartedAlias, reopenDepartedTarget } from '../src/modules/targets/infrastructure/postgres/target-coverage.js';
+import { coverTarget, reconcileReadyReimports, releaseDepartedAlias, reopenDepartedTarget } from '../src/modules/targets/infrastructure/postgres/target-coverage.ts';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
@@ -61,12 +61,23 @@ test('target coverage records the verified owner across aliases and respects ide
     const stale = await add('before_assignment');
     await db.query("UPDATE telegram_join_targets SET status = 'assigned', account = 'alpha' WHERE id = $1", [stale.id]);
     assert.equal(await coverTarget(db, stale, { chatId: chat.chatId }), null);
+    const moved = await add('before_resolution');
+    await db.query('UPDATE telegram_join_targets SET chat_id = -73 WHERE id = $1', [moved.id]);
+    assert.equal(await coverTarget(db, moved, { chatId: chat.chatId }), null);
+    assert.equal((await db.query('SELECT chat_id FROM telegram_join_targets WHERE id = $1', [moved.id])).rows[0].chat_id, '-73');
     const conflict = await add('temporary');
     // A reassigned public name is ambiguous until a read-only check supplies the peer ID.
     await store.replace('alpha', '17', [{ ...chat, username: 'temporary' }]);
     await store.replace('beta', '19', [{ ...chat, username: 'temporary', chatId: '-72' }]);
     assert.equal(await coverTarget(db, conflict), null);
     assert.equal((await coverTarget(db, conflict, { chatId: '-72' })).account, 'beta');
+
+    // Different accounts can verify the same chat without making its name ambiguous.
+    const shared = { ...chat, username: 'shared_chat', chatId: '-74' };
+    await store.replace('alpha', '17', [shared]);
+    await store.replace('beta', '19', [shared]);
+    const match = await coverTarget(db, await add('shared_chat'));
+    assert.deepEqual([match.account, match.chat_id], ['alpha', '-74']);
 
     // A scan starting before a join can legitimately omit it even when that scan finishes later.
     const verified = { accountName: 'rescan', userId: '21' };

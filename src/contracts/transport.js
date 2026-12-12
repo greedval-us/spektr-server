@@ -6,6 +6,11 @@ export const ENROLLMENT_PROOF_PATTERN = new RegExp(`^[a-f0-9]{${ENROLLMENT_PROOF
 export const networkDefaults = Object.freeze({
   host: '127.0.0.1', httpPort: 3000, grpcPort: 50051,
 });
+export const healthEndpoint = Object.freeze({
+  path: '/health', timeoutMs: 5_000,
+  ok: Object.freeze({ code: 200, status: 'ok' }),
+  unavailable: Object.freeze({ code: 503, status: 'database_unavailable' }),
+});
 export const transportLimits = Object.freeze({
   maxRequestBytes: 8 * 1024,
   maxFeedPageBytes: 4 * 1024 * 1024,

@@ -1,5 +1,5 @@
-import { isOperationError } from './target.ts';
-import { targetStatus } from '../../../contracts/targets.js';
+import { isOperationError, type TargetRow, type TargetStatus } from './target.ts';
+import { isCovered, targetStatus } from '../../../contracts/targets.js';
 import { removalRetry, telegramConfig } from '../../../config/telegram.js';
 
 export type RemovalRetry = {
@@ -11,6 +11,21 @@ export type RemovalRetry = {
 type Outcome = RemovalRetry | { status: typeof targetStatus.removed };
 
 const temporary = new Set(['UNAVAILABLE', 'DEADLINE_EXCEEDED', 'ABORTED', 'CANCELLED']);
+const uncertain = new Set<TargetStatus>([targetStatus.joining, targetStatus.awaitingApproval]);
+
+type Alias = { status: TargetStatus; approval_check_failed: boolean };
+
+// One peer may be known through several invitations. Confirmed membership
+// takes precedence over any outstanding approval checks on those aliases.
+export function planDeparture(row: Pick<TargetRow, 'account' | 'chat_id' | 'status'>,
+  aliases: readonly Alias[], hasMembership: boolean) {
+  if (!row.account) return null;
+  const confirmed = hasMembership || isCovered(row.status) || aliases.some(alias => isCovered(alias.status));
+  const pendingApproval = aliases.some(alias => uncertain.has(alias.status) || alias.approval_check_failed);
+  const failedWithPeer = row.status === targetStatus.failed && row.chat_id !== null;
+  if (!confirmed && !pendingApproval && !uncertain.has(row.status) && !failedWithPeer) return null;
+  return { account: row.account, checkApproval: pendingApproval && !confirmed };
+}
 
 function pending(reason: RemovalRetry['reason'] = null, delay: number = removalRetry.approvalPollSeconds): RemovalRetry {
   return { status: reason ? targetStatus.removeFailed : targetStatus.removing, delay, reason };

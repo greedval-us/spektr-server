@@ -1,5 +1,6 @@
 import { Api, utils } from 'teleproto';
-import { dialogMembership, safeError } from '../../../targets/infrastructure/telegram/targets.js';
+import { dialogMembership } from '../../../../telegram/dialog-membership.js';
+import { safeError } from '../../../../telegram/group-errors.js';
 
 export async function readMembershipDetails(client, invoke, chatId) {
   try {

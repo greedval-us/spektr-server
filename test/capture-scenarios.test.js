@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { createCapturePolicy } from '../src/modules/capture/domain/policy.js';
+import { createCapturePolicy } from '../src/modules/capture/domain/policy.ts';
 import { createCaptureService } from '../src/modules/capture/index.ts';
 import { createMessageCollector } from '../src/modules/matches/application/collector.js';
 import { createPool, migrate } from '../src/db/index.js';

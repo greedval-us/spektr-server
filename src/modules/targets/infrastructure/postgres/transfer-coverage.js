@@ -1,7 +1,7 @@
 import { targetStatus } from '../../../../contracts/targets.js';
 import { isCovered, isScheduled, planTransfer } from '../../../sessions/application/chat-transfer.js';
 import { lockTransferTargets, transferIndependentChats } from '../../../sessions/infrastructure/postgres/chat-transfer.js';
-import { coverTarget, reopenDepartedTarget } from './target-coverage.js';
+import { coverTarget, reopenDepartedTarget } from './target-coverage.ts';
 
 async function recordCoverage(client, row, chatId, sessionNames) {
   const observed = await coverTarget(client, row, { chatId, sessionNames });
