@@ -1,4 +1,4 @@
-import { joinRetry } from '../config/telegram.js';
+import { joinRetry, joinWorkerSchedule } from '../config/telegram.js';
 import { GroupOperationError } from '../telegram/group-errors.js';
 import { transaction } from './pool.js';
 import { reconcileReadyReimports } from './target-coverage.js';
@@ -81,7 +81,8 @@ export async function reserveNextTarget(pool, connectedSessions, isReadyForAssig
     // Lease the check only. The selected reader may discover that another
     // account already owns the chat, or that membership is still unknown.
     await client.query(`
-      UPDATE telegram_join_targets SET next_join_at = now() + interval '1 minute' WHERE id = $1`, [id]);
+      UPDATE telegram_join_targets SET next_join_at = now() + $2 * interval '1 second' WHERE id = $1`,
+    [id, joinWorkerSchedule.reservationSeconds]);
     return { id, accountName, previousAccount: account, readOnly: checkApproval || !accounts.length };
   });
 }
