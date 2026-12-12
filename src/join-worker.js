@@ -1,8 +1,11 @@
 import { joinWorkerSchedule } from './config/telegram.js';
 
 export function createJoinWorker({
-  targets, pollMs = joinWorkerSchedule.pollMs, batchSize = joinWorkerSchedule.batchSize, dispatchGapMs = 0,
+  targets, pollMs = joinWorkerSchedule.pollMs, batchSize = joinWorkerSchedule.batchSize,
+  dispatchGapMs = joinWorkerSchedule.dispatchGapMs,
 }) {
+  const paced = dispatchGapMs > 0;
+  const limit = paced ? 1 : batchSize;
   let started = false;
   let stopped = false;
   let timer;
@@ -29,19 +32,15 @@ export function createJoinWorker({
     requested = false;
     let count = 0;
     try {
-      while (!stopped && count < batchSize && await targets.processNext()) {
-        count++;
-        if (dispatchGapMs) {
-          nextDispatchAt = Date.now() + dispatchGapMs;
-          break;
-        }
-      }
+      while (!stopped && count < limit && await targets.processNext()) count++;
+      if (paced && count) nextDispatchAt = Date.now() + dispatchGapMs;
     } catch {
       // Request errors may contain Telegram or PostgreSQL connection details.
       console.warn('Не удалось обработать очередь вступления. Сервер повторит проверку.');
       requested = false;
     }
-    schedule(requested || count === batchSize ? Math.min(joinWorkerSchedule.busyPollMs, pollMs) : pollMs);
+    const fullBatch = !paced && count === limit;
+    schedule(requested || fullBatch ? Math.min(joinWorkerSchedule.busyPollMs, pollMs) : pollMs);
   }
 
   function wake() {
