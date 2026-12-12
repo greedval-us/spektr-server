@@ -61,6 +61,10 @@ test('enrollment validates inputs before touching storage and non-local listener
   await assert.rejects(access.approve('../invalid'), { code: 'INVALID_ARGUMENT' });
   assert.equal(await access.accepts('not-a-device-token'), false);
   await assert.rejects(grpcConfig({ GRPC_HOST: '0.0.0.0' }, '.'), /TLS/);
+  const env = { GRPC_HOST: '0.0.0.0', GRPC_TOKEN: randomBytes(32).toString('hex') };
+  await assert.rejects(grpcConfig({ ...env, GRPC_BIND_IP: '127.0.0.1' }, '.'), /TLS/);
+  await assert.rejects(grpcConfig({ ...env, GRPC_PUBLISHED_IP: '192.0.2.1' }, '.'), /TLS/);
+  assert.equal((await grpcConfig({ ...env, GRPC_PUBLISHED_IP: '127.0.0.1' }, '.')).host, env.GRPC_HOST);
 });
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
