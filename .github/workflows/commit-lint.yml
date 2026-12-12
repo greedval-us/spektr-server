@@ -1,0 +1,15 @@
+name: Commit and PR titles
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  titles:
+    if: github.event_name != 'push' || !github.event.deleted
+    uses: greedval-us/.github/.github/workflows/commit-lint.yml@main
