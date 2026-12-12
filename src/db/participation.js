@@ -1,4 +1,6 @@
 import { lockSql } from './lock-keys.js';
+import { failure } from '../errors.js';
+import { positiveId } from '../request-validation.js';
 import { transaction } from './pool.js';
 import { clearance } from './join-queue.js';
 
@@ -33,9 +35,11 @@ export async function listSessionInfo(pool, names, onlineSessions) {
   });
 }
 
-export async function setSessionParticipation(pool, monitor, { accountName, enabled }) {
+export async function setSessionParticipation(pool, monitor, { accountName, enabled, expectedUserId }) {
+  positiveId(expectedUserId);
   const session = monitor.connectedSessions().find(item => item.accountName === accountName);
   if (!session) throw unavailableAccount('session_offline');
+  if (session.userId !== expectedUserId) throw failure('ABORTED');
   try {
     return await transaction(pool, async client => {
       if (enabled) {
@@ -43,7 +47,7 @@ export async function setSessionParticipation(pool, monitor, { accountName, enab
           ${lockSql.account}) AS acquired,
           EXISTS (SELECT 1 FROM telegram_cleanup_runs WHERE account = $1 AND status IN ('queued', 'running')) AS cleaning,
           EXISTS (SELECT 1 FROM telegram_account_restrictions WHERE telegram_user_id = $2) AS restricted`,
-        [accountName, session.userId]);
+        [accountName, expectedUserId]);
         if (state.restricted) throw unavailableAccount('telegram_restricted');
         if (state.cleaning) throw unavailableAccount('cleanup_running');
         if (!state.acquired) throw unavailableAccount('session_busy');
@@ -53,7 +57,7 @@ export async function setSessionParticipation(pool, monitor, { accountName, enab
       ON CONFLICT (account) DO UPDATE SET accepts_joins = EXCLUDED.accepts_joins,
         join_capacity_reached = telegram_accounts.join_capacity_reached AND NOT EXCLUDED.accepts_joins
       WHERE telegram_accounts.telegram_user_id = EXCLUDED.telegram_user_id`,
-      [accountName, session.userId, enabled]);
+      [accountName, expectedUserId, enabled]);
       if (!result.rowCount) throw unavailableAccount('identity_conflict');
       if (enabled) {
         await client.query(`UPDATE telegram_cleanup_runs SET joins_resumed_at = now()

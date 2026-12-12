@@ -1,5 +1,7 @@
 import { ruleCatalogLimits } from '../config/telegram.js';
 import { failure } from '../errors.js';
+import { transaction } from './pool.js';
+import { readRuleRevision } from './rules.js';
 import { prepareRule } from '../rules/catalog-input.js';
 
 // Both inserts commit together. Input order determines which duplicate wins.
@@ -22,18 +24,29 @@ const insertBatch = `
   )
   SELECT count(*)::int AS added`;
 
-// The main SELECT sees the pre-write snapshot, and RETURNING includes only
-// the winning rows. Migration 036 advances the revision for both INSERT
-// statements, even if one type was absent. Any other change forces a reload.
 const importWithChanges = insertBatch + `,
-    (SELECT state.revision FROM rule_catalog_state state) AS "baseRevision",
     json_agg(json_build_object(
       'kind', r.kind, 'value', r.value, 'priority', r.priority, 'ruleId', r.id::text,
       'comment', r.comment, 'collectionId', r.collection_id::text, 'collectionName', c.name
     )) AS additions
   FROM inserted r LEFT JOIN rule_collections c ON c.id = r.collection_id`;
 const importCount = insertBatch + ' FROM inserted';
-const importRevisionSteps = 2n;
+
+// A writer which committed before our lock must be reflected in the base.
+// The first batch has no state row yet, so it always uses a full refresh.
+async function trackedBatch(pool, params) {
+  return transaction(pool, async db => {
+    const { rows: [state] } = await db.query('SELECT revision FROM rule_catalog_state FOR UPDATE');
+    const { rows: [batch] } = await db.query(importWithChanges, params);
+    if (state && (batch.additions?.length ?? 0) === batch.added) {
+      const revision = await readRuleRevision(db);
+      if (revision !== state.revision) {
+        batch.changes = { baseRevision: state.revision, revision, additions: batch.additions ?? [] };
+      }
+    }
+    return batch;
+  });
+}
 
 export async function importRules(pool, { rules = [] } = {}, saveRule, onChange) {
   if (!Array.isArray(rules) || rules.length > ruleCatalogLimits.maxBatchEntries) throw failure('INVALID_ARGUMENT');
@@ -53,13 +66,11 @@ export async function importRules(pool, { rules = [] } = {}, saveRule, onChange)
   if (!items.length) return result;
   let changes;
   try {
-    const { rows: [batch] } = await pool.query(onChange ? importWithChanges : importCount, [JSON.stringify(items)]);
+    const params = [JSON.stringify(items)];
+    const batch = onChange ? await trackedBatch(pool, params) : (await pool.query(importCount, params)).rows[0];
     result.added = batch.added;
     result.duplicates = items.length - batch.added;
-    if (batch.baseRevision != null && batch.additions?.length === batch.added) {
-      const { baseRevision, additions } = batch;
-      changes = { baseRevision, additions, revision: String(BigInt(baseRevision) + importRevisionSteps) };
-    }
+    changes = batch.changes;
   } catch (error) {
     // A deadlock between overlapping imports also rolls back the statement. Recover
     // the valid prefix and precise row number only for such definite failures.
@@ -77,7 +88,7 @@ export async function importRules(pool, { rules = [] } = {}, saveRule, onChange)
     }
   } finally {
     // The fallback can commit a prefix before reporting a bad row or losing the connection.
-    if (result.added) await onChange?.(changes);
+    if (result.added || changes) await onChange?.(changes);
   }
   return result;
 }

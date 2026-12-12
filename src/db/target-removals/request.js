@@ -1,5 +1,6 @@
 import { targetStatus, isCovered } from '../../contracts/targets.js';
 import { lockKeys, lockSql } from '../lock-keys.js';
+import { lockMembershipPublication } from '../memberships.js';
 import { failure } from '../../errors.js';
 import { transaction } from '../pool.js';
 
@@ -11,13 +12,27 @@ async function lock(client, key) {
   if (!result.rows[0].acquired) throw failure('ABORTED');
 }
 
-function checkSelection(row, { expectedAccountName, expectedChatId }) {
-  if ((expectedAccountName !== undefined && expectedAccountName !== (row.account ?? '')) ||
+async function lockMembershipIdentity(client, { accountName, expectedUserId }) {
+  await lock(client, lockKeys.account(accountName));
+  await lockMembershipPublication(client, accountName);
+  // The account name may have been reused while the confirmation was open.
+  // Check the snapshot even for a retry, before touching a previous departure.
+  const snapshot = await client.query(`SELECT 1 FROM telegram_membership_snapshots s
+    LEFT JOIN telegram_accounts a USING (account)
+    WHERE s.account = $1 AND s.telegram_user_id = $2
+      AND (a.account IS NULL OR a.telegram_user_id = s.telegram_user_id) FOR SHARE OF s`,
+  [accountName, expectedUserId]);
+  if (!snapshot.rowCount) throw failure('ABORTED');
+}
+
+function checkSelection(row, { expectedAccountName, expectedChatId, expectedUserId }) {
+  if ((expectedUserId !== undefined && expectedUserId !== row.telegram_user_id) ||
+      (expectedAccountName !== undefined && expectedAccountName !== (row.account ?? '')) ||
       (expectedChatId !== undefined && expectedChatId !== (row.chat_id ?? ''))) throw failure('ABORTED');
 }
 
 async function existing(client, id, account, chatId, request) {
-  const { rows: [job] } = await client.query(`SELECT id,status,account,chat_id FROM telegram_target_removals
+  const { rows: [job] } = await client.query(`SELECT id,status,account,chat_id,telegram_user_id FROM telegram_target_removals
     WHERE id = $1 OR (account = $2 AND chat_id = $3 AND status <> 'removed')
     ORDER BY id DESC LIMIT 1 FOR UPDATE`, [id, account, chatId]);
   if (!job) return;
@@ -57,12 +72,13 @@ export function requestTargetRemoval(pool, request) {
   return transaction(pool, async client => {
     // Joining by a second reference can reveal the peer only after Telegram replies.
     await lock(client, lockKeys.privateJoin);
+    if (!request.id) await lockMembershipIdentity(client, request);
     const saved = await existing(client, request.id, request.accountName, request.chatId, request);
     if (saved) return saved;
     const row = await resolveTarget(client, request);
     if (!row) return { id: request.id, status: targetStatus.removed };
     checkSelection(row, request);
-    if (row.account) await lock(client, lockKeys.account(row.account));
+    if (request.id && row.account) await lock(client, lockKeys.account(row.account));
     const prior = row.chat_id && await existing(client, null, row.account, row.chat_id, request);
     const aliases = await forgetAliases(client, row);
     if (prior) return { id: request.id || prior.id, status: prior.status };

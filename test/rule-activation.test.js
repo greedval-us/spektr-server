@@ -5,6 +5,22 @@ import { createMessageCollector } from '../src/collector.js';
 import { createRuleCatalog } from '../src/db/rule-catalog.js';
 import { createServices } from '../src/runtime/services.js';
 
+function transactionalPool(query) {
+  return {
+    query,
+    async connect() {
+      return {
+        on() {}, off() {}, release() {},
+        async query(sql, params) {
+          if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) return {};
+          if (sql.endsWith('FOR UPDATE')) return { rows: [] };
+          return query(sql, params);
+        },
+      };
+    },
+  };
+}
+
 const phrase = { kind: 'phrase', value: 'связь', priority: 1 };
 const key = { id: '2', version: '7' };
 
@@ -12,7 +28,7 @@ test('production catalog waits for activation after each mutation, including a p
   const gate = Promise.withResolvers();
   let revision = 0;
   let loads = 0;
-  const pool = { async query(sql) {
+  const pool = transactionalPool(async sql => {
     if (sql.includes('SELECT revision')) return { rows: [{ revision: String(revision) }] };
     if (sql.includes('SELECT rules.kind')) {
       if (++loads === 1) await gate.promise;
@@ -22,7 +38,7 @@ test('production catalog waits for activation after each mutation, including a p
     revision++;
     if (sql.includes('jsonb_to_recordset')) return { rows: [{ added: 1 }] };
     return { rowCount: 1 };
-  } };
+  });
   const { handlers: { ruleCatalog: catalog } } = createServices(pool, {});
   let complete = false;
   const first = catalog.saveRule(phrase).then(() => { complete = true; });
@@ -96,14 +112,14 @@ test('a failed post-commit refresh preserves the write result and the next poll 
 test('import refreshes only once for a committed fallback prefix even if a later write fails', async t => {
   const changed = t.mock.fn();
   let fallback = false;
-  const catalog = createRuleCatalog({ async query(sql, params) {
+  const catalog = createRuleCatalog(transactionalPool(async (sql, params) => {
     if (sql.includes('jsonb_to_recordset')) {
       if (!fallback) return { rows: [{ added: 0 }] };
       throw Object.assign(new Error(), { code: '40P01' });
     }
     if (params[0] === 'last') throw new Error('connection lost');
     return { rowCount: 1 };
-  } }, changed);
+  }), changed);
   await catalog.importRules({ rules: [phrase] });
   assert.equal(changed.mock.callCount(), 0);
   fallback = true;

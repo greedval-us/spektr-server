@@ -1,36 +1,36 @@
-import { createHmac, randomUUID } from 'node:crypto';
-import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { storedSecret } from '../config/secrets.js';
-
-function unavailable() {
-  return Object.assign(new Error('Не удалось проверить ограничения входа в PostgreSQL.'), { code: 'UNAVAILABLE' });
-}
+import { randomUUID } from 'node:crypto';
+import { failure } from '../errors.js';
+import { LoginWaitFallback } from './login-wait-fallback.js';
 
 // A Telegram wait must survive a failed database write and a process restart.
 export class LoginWaitStore {
   #pool;
-  #directory;
-  #fallbackWaits = new Map();
+  #fallback;
 
-  constructor(pool, directory) {
+  constructor(pool, directory, { fallback = new LoginWaitFallback(directory) } = {}) {
     this.#pool = pool;
-    this.#directory = directory;
+    this.#fallback = fallback;
   }
 
   async keyFor(phone) {
-    const secret = await storedSecret(this.#directory, '.telegram-login.key').catch(() => { throw unavailable(); });
-    if (!/^[\w-]{43}$/.test(secret)) throw unavailable();
-    return createHmac('sha256', secret).update(phone).digest();
+    return this.#fallback.keyFor(phone);
   }
 
-  #path(key) {
-    return join(this.#directory, '.login-wait-' + key.toString('hex'));
+  async fallbackDeadline(key) {
+    return this.#fallback.deadline(key);
+  }
+
+  async keepWait(key, seconds) {
+    return this.#fallback.keep(key, seconds);
+  }
+
+  async clearFallback(key) {
+    await this.#fallback.clear(key);
   }
 
   async #query(sql, params) {
     try { return await this.#pool.query(sql, params); }
-    catch { throw unavailable(); }
+    catch { throw failure('UNAVAILABLE', 'Не удалось проверить ограничения входа в PostgreSQL.'); }
   }
 
   async saveWait(key, seconds) {
@@ -41,41 +41,6 @@ export class LoginWaitStore {
           THEN greatest(telegram_login_guards.next_at, EXCLUDED.next_at) ELSE EXCLUDED.next_at END
         RETURNING next_at`, [key, seconds]);
     return rows[0].next_at.toISOString();
-  }
-
-  async fallbackDeadline(key) {
-    const path = this.#path(key);
-    let deadline = this.#fallbackWaits.get(path) ?? 0;
-    try {
-      const value = await readFile(path, 'utf8');
-      if (!/^\d{1,15}$/.test(value)) throw unavailable();
-      deadline = Math.max(deadline, Number(value));
-    } catch (error) {
-      if (error.code !== 'ENOENT' && deadline <= Date.now()) throw unavailable();
-    }
-    return deadline;
-  }
-
-  async keepWait(key, seconds) {
-    const path = this.#path(key);
-    const deadline = Date.now() + seconds * 1000;
-    this.#fallbackWaits.set(path, deadline);
-    const temp = join(this.#directory, '.pending-' + randomUUID());
-    try {
-      await writeFile(temp, String(deadline), { flag: 'wx', mode: 0o600 });
-      await rename(temp, path);
-    } catch {
-      console.warn('Не удалось записать резервный срок ожидания. Пауза сохранена в памяти.');
-    } finally {
-      await unlink(temp).catch(() => {});
-    }
-    return new Date(deadline).toISOString();
-  }
-
-  async clearFallback(key) {
-    const path = this.#path(key);
-    this.#fallbackWaits.delete(path);
-    await unlink(path).catch(error => { if (error.code !== 'ENOENT') throw unavailable(); });
   }
 
   async claim(key, leaseSeconds) {

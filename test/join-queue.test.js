@@ -360,7 +360,7 @@ databaseTest('the operator can resume after a terminal cleanup, and each new cle
     const target = await queue.add({ reference: '@group_' + status });
     assert.equal((await summaries())[0].acceptsJoins, false);
     assert.equal(await queue.processNext(), false);
-    const updated = await setSessionParticipation(pool, monitor, { accountName, enabled: true });
+    const updated = await setSessionParticipation(pool, monitor, { accountName, expectedUserId: '91', enabled: true });
     assert.equal(updated.acceptsJoins, true);
     assert.equal(await queue.processNext(), true);
     const completed = (await queue.list()).targets.find(row => row.id === target.id);
@@ -627,7 +627,7 @@ databaseTest('a paused applicant tracks the original chat after a public name mo
   const queue = service();
   const { id } = await queue.add({ reference: '@moderated' });
   assert.equal(await queue.processNext(), true);
-  await setSessionParticipation(pool, monitor, { accountName: 'applicant', enabled: false });
+  await setSessionParticipation(pool, monitor, { accountName: 'applicant', expectedUserId: '1', enabled: false });
   online.set('writer', '2');
   const state = async () => (await queue.list()).targets[0];
   await memberships.replace('writer', '2', [peer]);

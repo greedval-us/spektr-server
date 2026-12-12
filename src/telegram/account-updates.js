@@ -9,7 +9,7 @@ import { startUnreadReader } from './unread-reader.js';
 
 export function createAccountUpdates({ onMessage, unreadWaits, discussionStore, recordError, onMembershipChange,
   shouldRead = () => true, canReadChat = () => true, unreadTiming = unreadSchedule }, { active, isStopping, close }) {
-  const messages = createMessageHandler({ onMessage, shouldRead, isStopping });
+  const messages = createMessageHandler({ onMessage, shouldRead, canReadChat, isStopping });
 
   // Subscribe before the handshake so early messages wait for identity verification.
   function listen(entry) {
@@ -49,7 +49,7 @@ export function createAccountUpdates({ onMessage, unreadWaits, discussionStore, 
     entry.reader = startUnreadReader({
       userId, waits: unreadWaits, scan,
       isActive: () => active(entry) && shouldRead(),
-      processMessage: (message, discussion) => messages.processMessage(entry, message, discussion),
+      processMessage: (message, discussion, loadRoot) => messages.processMessage(entry, message, discussion, loadRoot),
       schedule: client.scheduleRequest ? { ...unreadTiming, requestGapMs: 0 } : unreadTiming,
     });
   }

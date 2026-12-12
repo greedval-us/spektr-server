@@ -10,9 +10,12 @@ function isGroupMessage(message) {
 
 export function normalizeMessage(account, message) {
   if (!isGroupMessage(message) || excludesCapture(message)) return null;
-  const { peerId, fromId } = message;
+  return toMessage(account, message, utils.getPeerId(message.peerId));
+}
+
+function toMessage(account, message, chatId) {
+  const { fromId } = message;
   const userId = fromId instanceof Api.PeerUser ? fromId.userId : null;
-  const chatId = utils.getPeerId(peerId);
   const senderId = userId > 0n ? String(userId) : null;
   return {
     account,
@@ -25,21 +28,48 @@ export function normalizeMessage(account, message) {
   };
 }
 
-export function createMessageHandler({ onMessage, shouldRead, isStopping }) {
+const readCancelled = Symbol('readCancelled');
+
+function liveRoots(client, chat, chatId, enabled) {
+  if (!client?.getMessages || !(chat instanceof Api.Channel) || chat.min || chat.accessHash == null ||
+      utils.getPeerId(chat) !== chatId) return;
+  function check() {
+    if (!enabled()) throw readCancelled;
+  }
+  return ids => {
+    check();
+    const run = () => client.getMessages(utils.getInputPeer(chat), { ids });
+    return client.withDispatchCheck ? client.withDispatchCheck(check, run) : run();
+  };
+}
+
+export function createMessageHandler({ onMessage, shouldRead, canReadChat = () => true, isStopping }) {
   const pending = new Set();
 
-  function processMessage(entry, message, discussion) {
+  async function processMessage(entry, message, discussion, loadRoot) {
+    if (!isGroupMessage(message)) return;
+    const chatId = utils.getPeerId(message.peerId);
+    const allowed = id => canReadChat(entry.name, entry.userId, id);
+    const enabled = () => !isStopping() && !entry.closing && shouldRead() && allowed(chatId);
+    if (!enabled() || excludesCapture(message)) return;
     // Only a fresh discussion scan verifies access through the channel.
     // A cached link adds context to a group message after its own access checks.
     const chat = message.chat;
     if (!discussion && chat && (!dialogMembership(chat) || chat.bannedRights?.viewMessages)) return;
     if (!discussion && chat instanceof Api.Channel && !chat.min && chat.date > message.date) return;
-    discussion ??= entry.discussions?.liveOrigin(message);
-    if (discussion === pendingDiscussionCheck || entry.discussions?.isProtectedSource(discussion)) return;
-    const normalized = normalizeMessage(entry.name, message);
-    if (!normalized) return;
+    if (!discussion && entry.discussions && message.replyTo) {
+      const fetch = loadRoot ? undefined : liveRoots(entry.client, chat, chatId, enabled);
+      discussion = await entry.discussions.resolveOrigin(message, chatId, loadRoot, fetch);
+      if (!enabled()) return;
+    }
+    if (discussion === pendingDiscussionCheck) {
+      if (!loadRoot) entry.reader?.wake();
+      return;
+    }
+    if (entry.discussions?.isProtectedSource(discussion)) return;
+    if (discussion && (chatId !== discussion.discussionChatId || !allowed(discussion.channelId))) return;
+    const normalized = toMessage(entry.name, message, chatId);
     if (discussion) {
-      if (normalized.chatId !== discussion.discussionChatId) return;
       entry.discussions?.rememberThread(discussion);
       const postUrl = `https://t.me/c/${discussion.channelId.slice('-100'.length)}/${discussion.postId}`;
       normalized.details.discussion = { ...discussion, postUrl, commentUrl: `${postUrl}?comment=${message.id}` };
@@ -54,11 +84,12 @@ export function createMessageHandler({ onMessage, shouldRead, isStopping }) {
     try {
       if (!isGroupMessage(message)) return;
       work = entry.verified.promise.then(accepted => {
-        if (accepted && shouldRead()) return processMessage(entry, message);
+        if (accepted) return processMessage(entry, message);
       });
       pending.add(work);
       await work;
-    } catch {
+    } catch (error) {
+      if (error === readCancelled || isStopping() || entry.closing) return;
       entry.reader?.wake();
       console.error(`Telegram message processing failed for account ${JSON.stringify(entry.name)}.`);
     } finally {

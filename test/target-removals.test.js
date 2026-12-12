@@ -97,11 +97,18 @@ test('removing a target cancels only its aliases, waits for Telegram and invalid
   await memberships.replace('reader','11',[peer,owned], oldScan);
   assert.deepEqual((await memberships.list({ accountName:'reader' })).memberships.map(m => m.chatId), ['-808']);
   assert.equal((await memberships.list({ accountName:'other' })).memberships.length, 2);
-  const planned = await targets.remove({ accountName: 'reader', chatId: '-808' });
+  const departure = { accountName: 'reader', chatId: '-808', expectedUserId: reader.userId };
+  const stale = { ...departure, expectedUserId: other.userId };
+  await assert.rejects(targets.remove({ accountName: 'reader', chatId: '-808' }), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(targets.remove(stale), { code: 'ABORTED' });
+  const planned = await targets.remove(departure);
   assert.equal(planned.status, 'removing');
+  assert.deepEqual(await targets.remove(departure), planned);
+  await assert.rejects(targets.remove(stale), { code: 'ABORTED' });
   assert.equal(await targets.processNext(), true);
   assert.equal((await targets.list()).targets.find(row => row.id === planned.id).failureReason, 'owner');
   await assert.rejects(targets.remove({ id: planned.id, expectedAccountName: 'other' }), { code: 'ABORTED' });
+  await assert.rejects(targets.remove(stale), { code: 'ABORTED' });
   assert.equal((await targets.list()).targets.find(row => row.id === planned.id).status, 'remove_failed');
 
   const pending = await pool.query(`INSERT INTO telegram_join_targets (account,target_kind,target_value,status,approval_check_failed)
@@ -116,6 +123,11 @@ test('removing a target cancels only its aliases, waits for Telegram and invalid
   assert.equal(attempts.at(-1), '-909');
   await removeSessionData(pool, 'reader', ['other']);
   assert.equal((await targets.list()).targets.some(row => row.chatId === '-808' && row.status === 'pending'), false);
+  // The current snapshot and a previous failed job can have different owners.
+  await memberships.replace('reader', '13', [owned]);
+  await assert.rejects(targets.remove(departure), { code: 'ABORTED' });
+  await assert.rejects(targets.remove({ ...departure, expectedUserId: '13' }), { code: 'ABORTED' });
+  assert.equal((await targets.list()).targets.find(row => row.id === planned.id).status, 'remove_failed');
   const target = await targets.add({ reference:'@new_group' });
   assert.equal(target.accountName, '');
   await pool.query("UPDATE telegram_join_targets SET account='other',chat_id=-1001,status='joined' WHERE id=$1", [target.id]);

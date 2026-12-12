@@ -1,9 +1,10 @@
 import { Api, utils } from 'teleproto';
-import { createDiscussionResolver } from './discussion-origin.js';
+import { createDiscussionResolver, discussionRootId } from './discussion-origin.js';
 import { excludesCapture } from './message-dto.js';
 import { isMissingPost } from './discussion-receipts.js';
 
-function createRootLoader({ client, request }, { page, peer, start }) {
+export function createRootLoader({ client, request }, { page, peer, start }) {
+  const groupId = utils.getPeerId(peer);
   const pageById = new Map(page.map(message => [message.id, message]));
   // Resolve any older roots together; a busy group can contain many independent threads.
   let olderRoots;
@@ -12,7 +13,7 @@ function createRootLoader({ client, request }, { page, peer, start }) {
     if (!olderRoots) {
       const ids = new Set();
       for (const message of page) {
-        const root = message.replyTo?.replyToTopId ?? message.replyTo?.replyToMsgId;
+        const root = discussionRootId(message, groupId);
         if (message.id > cursor && message.date >= start && root > 0 && !pageById.has(root)) ids.add(root);
       }
       const roots = await request(() => client.getMessages(peer, { ids: [...ids] }));

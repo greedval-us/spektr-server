@@ -5,24 +5,13 @@ import { grpcLimits } from '../config/network.js';
 import { matchKinds, telegramPages } from '../config/telegram.js';
 import { failure } from '../errors.js';
 import { isPublicUsername } from '../contracts/telegram.js';
-import { isPositiveId, isRulePriority } from '../validation.js';
+import { parseMatchPage } from '../contracts/matches.js';
 
-function invalidArgument() {
-  throw failure('INVALID_ARGUMENT', 'Invalid match feed request');
-}
-
-function text(value) {
-  if (typeof value !== 'string' || value.includes('\0') || !value.isWellFormed()) invalidArgument();
-  return value;
-}
-
-function parameters({ search = '', kind = '', collection = '', minPriority = '', beforeId = '', limit = 0 }) {
-  if (kind !== '' && !Object.values(matchKinds).includes(kind)) invalidArgument();
-  if (!Number.isInteger(limit) || limit < 0 || limit > telegramPages.maxSize) invalidArgument();
-  if (beforeId !== '' && !isPositiveId(beforeId)) invalidArgument();
-  if (minPriority !== '' && (typeof minPriority !== 'string' || !/^(0|[1-9]\d{0,9})$/.test(minPriority) ||
-      !isRulePriority(Number(minPriority)))) invalidArgument();
-  return [text(search).trim(), kind, text(collection), minPriority || null, beforeId || null, (limit || telegramPages.defaultSize) + 1];
+function parameters(request) {
+  const { value } = parseMatchPage(request);
+  if (!value) throw failure('INVALID_ARGUMENT', 'Invalid match feed request');
+  const { search, kind, collection, minPriority, beforeId, limit } = value;
+  return [search.trim(), kind, collection, minPriority || null, beforeId || null, (limit || telegramPages.defaultSize) + 1];
 }
 
 function telegramPost(peerId, messageId, username) {

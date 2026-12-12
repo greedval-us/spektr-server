@@ -1,5 +1,6 @@
 import { Api, utils } from 'teleproto';
 import { unreadSchedule } from '../config/telegram.js';
+import { createRootLoader } from './discussion-page.js';
 import { safeError } from './group-errors.js';
 import { dialogMembership } from './targets.js';
 import { unreadTopicPage } from './unread-dialogs.js';
@@ -39,6 +40,11 @@ export async function readUnreadPage(chat, { client, request, invoke, check, pro
   const messages = await request(() => client.getMessages(peer, {
     reverse: true, minId: chat.cursor, maxId: chat.top + 1, limit: unreadSchedule.pageSize, replyTo: chat.topicId,
   }));
+  let roots;
+  const loadRoot = id => {
+    roots ??= createRootLoader({ client, request }, { page: messages, peer, start: chat.joinedAt });
+    return roots(id, chat.cursor);
+  };
   let processedThrough = chat.cursor;
   let writeError;
   for (const message of messages) {
@@ -46,7 +52,7 @@ export async function readUnreadPage(chat, { client, request, invoke, check, pro
     if (message.id <= processedThrough || message.id > chat.top) continue;
     if (message instanceof Api.Message && !chat.entity.noforwards && message.date >= chat.joinedAt) {
       try {
-        await processMessage(message);
+        await processMessage(message, undefined, loadRoot);
       } catch (error) {
         writeError = safeError(error);
         if (writeError.code === 'RESOURCE_EXHAUSTED') throw writeError;

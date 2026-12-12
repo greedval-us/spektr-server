@@ -13,7 +13,7 @@ export function createMessageCollector({ loadRules, readRevision, fallbackMatchR
     const revision = await readRevision?.();
     if (readRevision && revision === loadedRevision) return;
     if (index && changes && loadedRevision === changes.baseRevision && changes.revision === revision) {
-      index.append(changes.additions);
+      if (changes.additions.length) index.append(changes.additions);
       loadedRevision = revision;
       return;
     }

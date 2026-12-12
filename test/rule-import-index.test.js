@@ -93,6 +93,10 @@ test('50 imports activate each batch with one catalog load and reload after an e
     await collector.receive({ text: 'fallback ' + rules[99].value });
     assert.deepEqual(saved.pop().map(m => [m.value, m.collectionName]), [[rules[99].value, 'News']]);
   }
+  // Duplicate-only statements also advance the statement-level revision.
+  assert.equal((await catalog.importRules({ rules: [{ kind: 'phrase', value: 'word_0000' }] })).added, 0);
+  await collector.refreshRules();
+  assert.deepEqual(loaded, [null, 100]);
   const sender = { kind: 'sender', value: '9007199254740993', comment: 'author' };
   assert.deepEqual(await catalog.importRules({ rules: [sender, sender, {}] }),
     { added: 1, duplicates: 1, failedRow: 3, errorCode: 'INVALID_ARGUMENT' });

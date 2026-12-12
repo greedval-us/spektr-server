@@ -174,7 +174,7 @@ test('persisted restrictions follow Telegram identity and keep it out of new joi
     assert.deepEqual(await waits.restrictions('77'), [{ method: 'messages.ImportChatInvite', reason: 'FROZEN_METHOD_INVALID' }]);
     assert.equal((await listSessionInfo(pool, ['renamed'], online))[0].acceptsJoins, false);
     await assert.rejects(setSessionParticipation(pool, { connectedSessions: () => online },
-      { accountName: 'renamed', enabled: true }), { participationReason: 'telegram_restricted' });
+      { accountName: 'renamed', expectedUserId: '77', enabled: true }), { participationReason: 'telegram_restricted' });
     await pool.query(`INSERT INTO telegram_join_targets(target_kind, target_value) VALUES ('username', 'example')`);
     assert.equal(await reserveNextTarget(pool, () => online, () => true), null);
     assert.deepEqual(await waits.restrictions('78'), []);

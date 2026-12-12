@@ -97,6 +97,10 @@ test('catalog edits reject stale forms, concurrent changes and reused sender IDs
   assert.deepEqual((await catalog.listRules({ knownCollectionsVersion: current.collectionsVersion })).collections, []);
   const [first] = (await catalog.listRules()).rules;
   await catalog.saveRule({ ...first, priority: 9 });
+  const unchangedDirectory = await catalog.listRules({ knownCollectionsVersion: current.collectionsVersion });
+  assert.equal(unchangedDirectory.collectionsVersion, current.collectionsVersion);
+  assert.deepEqual(unchangedDirectory.collections, []);
+  assert.equal(unchangedDirectory.total, 1);
   await assert.rejects(catalog.saveRule({ ...first, comment: 'старый черновик' }), stale);
   await assert.rejects(catalog.deleteRule(first), stale);
   const [latest] = (await catalog.listRules()).rules;

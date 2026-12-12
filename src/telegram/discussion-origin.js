@@ -41,6 +41,15 @@ async function autoForwardedPost(message, channelId, verifyPost) {
   return null;
 }
 
+export async function resolveDiscussionRoot(root, { rootId, groupId, channelId, verifyPost }) {
+  if (!(root instanceof Api.Message) || root.id !== rootId || !channelMatches(root.peerId, groupId)) return null;
+  const postId = await autoForwardedPost(root, channelId, verifyPost);
+  if (!postId) return null;
+  const origin = { channelId, postId: String(postId), discussionChatId: groupId, rootId: String(rootId) };
+  if (excludesCapture(root)) origin.protectedSource = true;
+  return origin;
+}
+
 export function createDiscussionResolver() {
   const roots = new Map();
   return async function resolve({ message, groupId, channelId, loadRoot, verifyPost }) {
@@ -50,13 +59,8 @@ export function createDiscussionResolver() {
     const key = `${groupId}:${channelId}:${rootId}`;
     if (roots.has(key)) return roots.get(key);
 
-    const root = await loadRoot(rootId);
-    if (!(root instanceof Api.Message) || root.id !== rootId || !channelMatches(root.peerId, groupId)) return null;
-    const postId = await autoForwardedPost(root, channelId, verifyPost);
-    if (!postId) return null;
-
-    const origin = { channelId, postId: String(postId), discussionChatId: groupId, rootId: String(rootId) };
-    if (excludesCapture(root)) origin.protectedSource = true;
+    const origin = await resolveDiscussionRoot(await loadRoot(rootId), { rootId, groupId, channelId, verifyPost });
+    if (!origin) return null;
     if (roots.size >= discussionSchedule.maxCachedRoots) roots.delete(roots.keys().next().value);
     roots.set(key, origin);
     return origin;

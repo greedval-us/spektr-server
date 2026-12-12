@@ -9,6 +9,8 @@ import { createJoinCoordinator } from './join-coordinator.js';
 import { processTargetRemoval } from './removal-service.js';
 import { reconcileSharedChat } from './shared-chat-service.js';
 import { createTargetQueue } from './target-queue.js';
+import { insertPendingBatch } from '../db/target-batch.js';
+import { TargetBatchImporter } from './batch-importer.js';
 
 export function createTargetService({ pool, monitor, isReadyForAssignment = () => true, listSavedSessions, refreshSessionMemberships,
   joinAttemptIntervalSeconds, onMembershipsChanged }) {
@@ -27,9 +29,9 @@ export function createTargetService({ pool, monitor, isReadyForAssignment = () =
     monitor, sessionNamesFor, isReadyForAssignment, refreshSessionMemberships, joinAttemptIntervalSeconds,
   });
   const service = {
-    async remove({ id = '', accountName = '', chatId = '', expectedAccountName, expectedChatId } = {}) {
+    async remove({ id = '', accountName = '', chatId = '', expectedAccountName, expectedChatId, expectedUserId } = {}) {
       if (id) {
-        if (accountName || chatId) throw failure('INVALID_ARGUMENT');
+        if (accountName || chatId || expectedUserId !== undefined) throw failure('INVALID_ARGUMENT');
         if (expectedAccountName !== undefined && expectedAccountName !== '') requireAccountName(expectedAccountName);
         if (expectedChatId !== undefined && expectedChatId !== '') requireChatId(expectedChatId);
         return requestTargetRemoval(pool, { id: positiveId(id), expectedAccountName, expectedChatId });
@@ -37,7 +39,7 @@ export function createTargetService({ pool, monitor, isReadyForAssignment = () =
       if (expectedAccountName !== undefined || expectedChatId !== undefined) throw failure('INVALID_ARGUMENT');
       requireAccountName(accountName);
       requireChatId(chatId);
-      return requestTargetRemoval(pool, { accountName, chatId });
+      return requestTargetRemoval(pool, { accountName, chatId, expectedUserId: positiveId(expectedUserId) });
     },
 
     async add({ reference, refreshMemberships = false }) {
@@ -92,5 +94,10 @@ export function createTargetService({ pool, monitor, isReadyForAssignment = () =
       join: work => service.join(work),
     }),
   };
-  return service;
+  const batch = new TargetBatchImporter({
+    add: service.add,
+    insertPending: (entries, cancelled) => insertPendingBatch(pool, entries, cancelled),
+    refresh: force => isReadyForAssignment(monitor?.connectedSessions?.() ?? [], force),
+  });
+  return { ...service, addBatch: batch.run };
 }

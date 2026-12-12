@@ -1,3 +1,4 @@
+import { writeFrame } from './stream.js';
 import { grpcLimits } from '../config/network.js';
 import { failure } from '../errors.js';
 import { rpcError } from './rpc.js';
@@ -47,21 +48,6 @@ function* frames({ items, collections }, serialize) {
   const item = items?.[0];
   if (item) yield* split(item.reasons ?? [], reasons => ({ items: [{ ...item, reasons }] }),
     reason => serialize({ items: [{ reasons: [reason] }] }).length, serialize);
-}
-
-// grpc-js can skip a pending write callback after cancellation. Always
-// reject the producer so its cursor and PostgreSQL connection are released.
-async function writeFrame(call, frame) {
-  if (call.cancelled) throw failure('CANCELLED');
-  const write = Promise.withResolvers();
-  const cancel = () => write.reject(failure('CANCELLED'));
-  call.once('cancelled', cancel);
-  try {
-    call.write(frame, error => error ? write.reject(error) : write.resolve());
-    await write.promise;
-  } finally {
-    call.off('cancelled', cancel);
-  }
 }
 
 export function streamMatch(authorize, feed, serialize) {

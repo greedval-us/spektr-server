@@ -4,7 +4,7 @@ import test from 'node:test';
 import grpc from '@grpc/grpc-js';
 import loader from '@grpc/proto-loader';
 import { startGrpcServer } from '../src/grpc/server.js';
-import { addTargetBatch } from '../src/grpc/target-import.js';
+import { TargetBatchImporter } from '../src/targets/batch-importer.js';
 import { maxTargetBatchEntries } from '../src/config/telegram.js';
 
 const proto = fileURLToPath(new URL('../proto/spektr/v1/telegram_sessions.proto', import.meta.url));
@@ -12,7 +12,7 @@ const { TelegramSessions } = grpc.loadPackageDefinition(loader.loadSync(proto, {
 
 async function start(t, add) {
   const token = 'test-only';
-  const handlers = { targets: { add } };
+  const handlers = { targets: { add, addBatch: new TargetBatchImporter({ add }).run } };
   const server = await startGrpcServer({ host: '127.0.0.1', port: 0, token, handlers });
   const client = new TelegramSessions('127.0.0.1:' + server.port, grpc.credentials.createInsecure());
   t.after(async () => { client.close(); await server.stop(); });
@@ -54,7 +54,7 @@ test('target batches return only confirmed ids, skip invalid rows, and report th
 test('a cancelled target import cannot start more writes', async () => {
   const calls = [];
   const add = async ({ reference }) => { calls.push(reference); return { id: '1' }; };
-  await assert.rejects(addTargetBatch({ references: ['@one', '@two'] }, add, () => calls.length > 0),
+  await assert.rejects(new TargetBatchImporter({ add }).run({ references: ['@one', '@two'] }, () => calls.length > 0),
     { code: 'CANCELLED' });
   assert.deepEqual(calls, ['@one']);
 });

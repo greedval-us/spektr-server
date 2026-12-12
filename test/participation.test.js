@@ -5,6 +5,15 @@ import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
 import { listSessionInfo, setSessionParticipation } from '../src/db/participation.js';
 
+test('a stale participation change cannot apply to another account under the same name', async () => {
+  const monitor = { connectedSessions: () => [{ accountName: 'reader', userId: '41' }] };
+  for (const enabled of [true, false]) {
+    const input = { accountName: 'reader', enabled };
+    await assert.rejects(setSessionParticipation(null, monitor, input), { code: 'INVALID_ARGUMENT' });
+    await assert.rejects(setSessionParticipation(null, monitor, { ...input, expectedUserId: '40' }), { code: 'ABORTED' });
+  }
+});
+
 test('participation defaults to active for a new connected identity, survives reconnect and cannot transfer to a different identity', {
   skip: !process.env.TEST_DATABASE_URL && 'Set TEST_DATABASE_URL to run the participation test',
 }, async () => {
@@ -30,26 +39,28 @@ test('participation defaults to active for a new connected identity, survives re
     assert.deepEqual(summaries.map(s => [s.accountName, s.joinedCount]), [
       ['empty', 0], ['reader', chats.length], ['unknown', undefined],
     ]);
-    const paused = await setSessionParticipation(pool, monitor, { accountName: 'reader', enabled: false });
+    const resume = { accountName: 'reader', expectedUserId: session.userId, enabled: true };
+    const paused = await setSessionParticipation(pool, monitor, { ...resume, enabled: false });
     assert.deepEqual(await list(), [paused]);
     assert.equal(paused.acceptsJoins, false);
     assert.equal(paused.joinedCount, chats.length);
     const [offline] = await listSessionInfo(pool, ['reader'], []);
     assert.equal(offline.connected, false);
     assert.equal(offline.joinedCount, chats.length);
-    await assert.rejects(setSessionParticipation(pool, { connectedSessions: () => [] }, { accountName: 'reader', enabled: true }),
+    await assert.rejects(setSessionParticipation(pool, { connectedSessions: () => [] }, resume),
       { code: 'FAILED_PRECONDITION', participationReason: 'session_offline' });
     const worker = await pool.connect();
     try {
       await worker.query("SELECT pg_advisory_lock(hashtextextended(current_schema() || ':spektr-account:reader', 0))");
-      await assert.rejects(setSessionParticipation(pool, monitor, { accountName: 'reader', enabled: true }),
+      await assert.rejects(setSessionParticipation(pool, monitor, resume),
         { code: 'FAILED_PRECONDITION', participationReason: 'session_busy' });
     } finally {
       await worker.query('SELECT pg_advisory_unlock_all()');
       worker.release();
     }
     session.userId = '41';
-    await assert.rejects(setSessionParticipation(pool, monitor, { accountName: 'reader', enabled: true }),
+    await assert.rejects(setSessionParticipation(pool, monitor, resume), { code: 'ABORTED' });
+    await assert.rejects(setSessionParticipation(pool, monitor, { ...resume, expectedUserId: session.userId }),
       { code: 'FAILED_PRECONDITION', participationReason: 'identity_conflict' });
     assert.equal((await list())[0].acceptsJoins, false);
     assert.equal(Object.hasOwn((await list())[0], 'joinedCount'), false);

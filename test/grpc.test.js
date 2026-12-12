@@ -268,14 +268,17 @@ test('group deletion and retry authenticate and route the exact selection', asyn
   const client = await serve(t, { targets: { remove, retry } });
   const rpc = (name, args, headers = metadata) => new Promise((resolve, reject) =>
     client[name](args, headers, options(), (error, result) => error ? reject(error) : resolve(result)));
-  for (const method of ['deleteTarget', 'retryTarget']) {
+  for (const method of ['deleteTarget', 'leaveMembershipChecked', 'retryTarget']) {
     await assert.rejects(rpc(method, { id }, new grpc.Metadata()), { code: grpc.status.UNAUTHENTICATED });
   }
   await assert.rejects(rpc('deleteTarget', {}), { code: grpc.status.INVALID_ARGUMENT });
   assert.equal((await rpc('deleteTarget', { id, expectedAccountName: '' })).status, 'removing');
-  assert.equal((await rpc('deleteTarget', { membership })).status, 'removing');
+  await assert.rejects(rpc('deleteTarget', { membership }), { code: grpc.status.FAILED_PRECONDITION });
+  const checked = { ...membership, expectedUserId: connected.userId };
+  await assert.rejects(rpc('leaveMembershipChecked', membership), { code: grpc.status.INVALID_ARGUMENT });
+  assert.equal((await rpc('leaveMembershipChecked', checked)).status, 'removing');
   assert.equal((await rpc('retryTarget', { id })).status, 'pending');
-  assert.deepEqual(remove.mock.calls.map(call => call.arguments), [[{ id, expectedAccountName: '' }], [membership]]);
+  assert.deepEqual(remove.mock.calls.map(call => call.arguments), [[{ id, expectedAccountName: '' }], [checked]]);
   assert.deepEqual(retry.mock.calls.map(call => call.arguments), [[{ id }]]);
 });
 
@@ -284,8 +287,9 @@ test('participation forwards only recognized precondition reasons on the partici
   let participationReason = 'cleanup_running';
   const deny = () => { throw Object.assign(new Error('private detail'), { code, participationReason }); };
   const client = await serve(t, { setParticipation: deny, connect: deny });
-  const request = () => new Promise((resolve, reject) => client.setParticipation(
-    { accountName: 'work', enabled: true }, metadata, options(), (error, reply) => error ? reject(error) : resolve(reply)));
+  const request = () => new Promise((resolve, reject) => client.setParticipationChecked(
+    { accountName: 'work', expectedUserId: connected.userId, enabled: true }, metadata, options(),
+    (error, reply) => error ? reject(error) : resolve(reply)));
   const check = (result, expected) => assert.rejects(result, error => {
     assert.equal(error.code, grpc.status[code]);
     assert.deepEqual(error.metadata.get('spektr-participation-reason'), expected);
@@ -453,7 +457,7 @@ test('queue management authenticates clients and forwards the membership refresh
         participantCount: 0, description: '', forum: false, source: 'cached' };
     },
     setParticipation(request) {
-      calls.push(['participation', request.accountName, request.enabled]);
+      calls.push(['participation', request.accountName, request.enabled, request.expectedUserId]);
       return { ...session, acceptsJoins: request.enabled };
     },
     targets: {
@@ -468,6 +472,7 @@ test('queue management authenticates clients and forwards the membership refresh
   }
   for (const [method, request] of [
     ['listSessions', {}], ['setParticipation', { accountName: 'reader', enabled: false }],
+    ['setParticipationChecked', { accountName: 'reader', enabled: false, expectedUserId: session.userId }],
     ['addTarget', { reference: '@fixture' }], ['listTargets', {}],
     ['listSessionTargets', page],
     ['listSessionMemberships', { accountName: 'reader' }],
@@ -485,7 +490,10 @@ test('queue management authenticates clients and forwards the membership refresh
   assert.equal(details.forum, false);
   assert.equal(details.description, '');
   assert.equal(details.role, undefined);
-  assert.equal((await rpc('setParticipation', { accountName: 'reader', enabled: false })).acceptsJoins, false);
-  await assert.rejects(rpc('setParticipation', { accountName: 'reader' }), { code: grpc.status.INVALID_ARGUMENT });
-  assert.deepEqual(calls, [['add', '@fixture', true], ['listSession', page], ['participation', 'reader', false]]);
+  const change = { accountName: 'reader', enabled: false, expectedUserId: session.userId };
+  await assert.rejects(rpc('setParticipation', change), { code: grpc.status.FAILED_PRECONDITION });
+  await assert.rejects(rpc('setParticipationChecked', { accountName: 'reader', enabled: false }), { code: grpc.status.INVALID_ARGUMENT });
+  await assert.rejects(rpc('setParticipationChecked', { ...change, enabled: undefined }), { code: grpc.status.INVALID_ARGUMENT });
+  assert.equal((await rpc('setParticipationChecked', change)).acceptsJoins, false);
+  assert.deepEqual(calls, [['add', '@fixture', true], ['listSession', page], ['participation', 'reader', false, session.userId]]);
 });

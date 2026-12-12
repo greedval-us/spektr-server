@@ -3,9 +3,7 @@ import { telegramConfig } from '../config/telegram.js';
 import { validFloodWaitSeconds } from '../telegram/flood-wait.js';
 import { rpcError, validField } from './rpc.js';
 
-const challengeKinds = new Set(['PHONE_CODE', 'PASSWORD', 'EMAIL_ADDRESS', 'EMAIL_CODE']);
-
-function startLogin(call, handlers, activeLogins) {
+function startLogin(call, handlers, activeLogins, challengeKinds) {
   const controller = new AbortController();
   let started = false;
   let ended = false;
@@ -88,7 +86,7 @@ function startLogin(call, handlers, activeLogins) {
   });
 }
 
-export function createLoginStreams(handlers, authorize) {
+export function createLoginStreams(handlers, authorize, challengeKinds) {
   const active = new Set();
   let stopping = false;
   return {
@@ -97,7 +95,7 @@ export function createLoginStreams(handlers, authorize) {
         await authorize(call);
         if (call.cancelled) return;
         if (stopping) call.emit('error', rpcError('UNAVAILABLE'));
-        else startLogin(call, handlers, active);
+        else startLogin(call, handlers, active, challengeKinds);
       } catch (error) {
         if (!call.cancelled) call.emit('error', rpcError(error?.code));
       }

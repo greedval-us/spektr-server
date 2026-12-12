@@ -1,5 +1,11 @@
 import { sessionLimits } from './limits.js';
 
+// The protobuf descriptor is the source of truth. Zero is unspecified.
+export function loginChallengeKinds(descriptor) {
+  const kind = descriptor.type.enumType.find(type => type.name === 'Kind');
+  return new Set(kind.value.filter(item => item.number !== 0).map(item => item.name));
+}
+
 // Windows device names cannot be used as session file names on the server.
 export const ACCOUNT_NAME_PATTERN = `(?!(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$)[a-z0-9][a-z0-9_\\-]{0,${sessionLimits.maxAccountNameLength - 1}}`;
 const account = new RegExp('^' + ACCOUNT_NAME_PATTERN + '$', 'v');

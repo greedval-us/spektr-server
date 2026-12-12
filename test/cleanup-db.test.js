@@ -20,7 +20,7 @@ test('PostgreSQL locks the account, pauses and reconciles assignments, persists 
     await migrate(pool);
     const name = 'sample';
     const monitor = { connectedSessions: () => [{ accountName: name, userId: '17' }] };
-    const participate = enabled => setSessionParticipation(pool, monitor, { accountName: name, enabled });
+    const participate = enabled => setSessionParticipation(pool, monitor, { accountName: name, expectedUserId: '17', enabled });
     await participate(true);
     await pool.query(`INSERT INTO telegram_join_targets (account,target_kind,target_value,chat_id,status) VALUES
       ('sample','username','alpha',-22,'joined'),('sample','username','beta',null,'assigned'),

@@ -15,6 +15,9 @@ service TelegramSessions {
   rpc GetMatchUnreadCount(EmptyRequest) returns (MatchUnreadCount);
   rpc MarkMatchesViewed(MatchViewRequest) returns (MatchUnreadCount);
   rpc ListRules(RulePageRequest) returns (RulePage);
+  // One snapshot. The first frame carries total and collections_version.
+  // Concatenate repeated fields in order, publish only after a successful end.
+  rpc StreamRules(RulePageRequest) returns (stream RulePage);
   rpc SaveRule(SaveRuleRequest) returns (EmptyRequest);
   rpc ImportRules(ImportRulesRequest) returns (ImportRulesReply);
   rpc DeleteRule(RuleKey) returns (EmptyRequest);
@@ -32,17 +35,21 @@ service TelegramSessions {
   rpc AddTarget(AddTargetRequest) returns (JoinTargetInfo);
   rpc AddTargets(AddTargetsRequest) returns (AddTargetsReply);
   rpc DeleteTarget(DeleteTargetRequest) returns (DeleteTargetResult);
+  // A membership belongs to the identity shown in the source snapshot.
+  rpc LeaveMembershipChecked(LeaveMembershipRequest) returns (DeleteTargetResult);
   rpc RetryTarget(TargetIdRequest) returns (JoinTargetInfo);
   rpc ListTargets(ListTargetsRequest) returns (TargetList);
   rpc ListSessionTargets(ListSessionTargetsRequest) returns (TargetList);
   rpc ListSessionMemberships(ListSessionMembershipsRequest) returns (MembershipPage);
   rpc GetSessionMembership(SessionMembershipRequest) returns (MembershipDetails);
   rpc ListCaptureScenarios(EmptyRequest) returns (CaptureCatalog);
+  rpc StreamCaptureScenarios(EmptyRequest) returns (stream CaptureCatalog);
   rpc SaveCaptureScenario(SaveCaptureScenarioRequest) returns (CaptureScenario);
   rpc DeleteCaptureScenario(CaptureScenarioKey) returns (EmptyRequest);
   rpc GetChatCapture(ChatCaptureSelection) returns (SelectedMemberships);
   rpc SetChatCapture(ChatCaptureRequest) returns (EmptyRequest);
-  rpc SetParticipation(ParticipationRequest) returns (SessionInfo);
+  rpc SetParticipation(ParticipationRequest) returns (SessionInfo) { option deprecated = true; }
+  rpc SetParticipationChecked(ParticipationRequest) returns (SessionInfo);
   rpc PreviewSessionCleanup(ConnectSessionRequest) returns (CleanupPreview);
   rpc CleanSession(CleanSessionRequest) returns (CleanupProgress);
   rpc GetSessionCleanup(CleanupStatusRequest) returns (CleanupProgress);
@@ -208,7 +215,8 @@ message TargetIdRequest {
 message DeleteTargetRequest {
   oneof selection {
     string id = 1;
-    SessionMembershipRequest membership = 2;
+    // Kept for wire compatibility. Use LeaveMembershipChecked for departures.
+    SessionMembershipRequest membership = 2 [deprecated = true];
   }
   // Compare the queue row with the assignment shown in the confirmation dialog.
   // An explicitly empty account means the row had no assigned session.
@@ -252,6 +260,12 @@ message MembershipInfo {
 message SessionMembershipRequest {
   string account_name = 1;
   string chat_id = 2;
+}
+
+message LeaveMembershipRequest {
+  string account_name = 1;
+  string chat_id = 2;
+  string expected_user_id = 3;
 }
 
 message MembershipDetails {
@@ -334,6 +348,7 @@ message ChatCaptureRequest {
 message ParticipationRequest {
   string account_name = 1;
   optional bool enabled = 2;
+  string expected_user_id = 3;
 }
 
 message JoinTargetInfo {

@@ -98,7 +98,7 @@ for (const scenario of [
 test('import checks the peer found in a snapshot even when its pending departure only has a chat ID', options, async t => {
   const { queue, state } = await fixture(t);
   state.online = [];
-  await queue.remove({ accountName: 'reader', chatId });
+  await queue.remove({ accountName: 'reader', chatId, expectedUserId: reader.userId });
   await assert.rejects(queue.add({ reference: '@group_with_alias' }), { code: 'FAILED_PRECONDITION' });
   assert.deepEqual((await queue.list()).targets.map(row => row.status), ['removing']);
   state.online = [reader];

@@ -69,6 +69,11 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
       list: targets.list,
       listSession: targets.listSession,
       add: updateTargets(targets.add),
+      async addBatch(request, cancelled) {
+        // Even a cancelled fallback can have committed a prefix.
+        try { return await targets.addBatch(request, cancelled); }
+        finally { worker.wake(); }
+      },
       retry: updateTargets(targets.retry),
       remove: updateTargets(targets.remove),
     },

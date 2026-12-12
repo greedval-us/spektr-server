@@ -3,7 +3,7 @@ import { positiveId } from '../request-validation.js';
 import { catalogName, prepareRule, requireKind, saveId } from '../rules/catalog-input.js';
 import { phraseKey } from '../rules/index.js';
 import { importRules } from './rule-import.js';
-import { listRules } from './rule-page.js';
+import { RulePageReader } from './rule-page.js';
 
 async function mutate(pool, sql, params, current) {
   try {
@@ -36,6 +36,8 @@ function change(pool, table, id, version, set, values = []) {
 }
 
 export function createRuleCatalog(pool, onChange) {
+  const pages = new RulePageReader(pool);
+
   async function committed(write) {
     const result = await write;
     await onChange?.();
@@ -61,7 +63,7 @@ export function createRuleCatalog(pool, onChange) {
   }
 
   return {
-    listRules: input => listRules(pool, input),
+    listRules: input => pages.list(input),
     saveRule: input => committed(saveRule(input)),
     importRules: input => importRules(pool, input, saveRule, onChange),
 
