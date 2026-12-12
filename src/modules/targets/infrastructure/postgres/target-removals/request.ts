@@ -4,7 +4,7 @@ import { planDeparture } from '../../../domain/removal-policy.ts';
 import type { Removal, RemovalResult } from '../../../ports/repository.ts';
 import { targetStatus } from '../../../../../contracts/targets.js';
 import { lockKeys, lockSql } from '../../../../../db/lock-keys.js';
-import { lockMembershipPublication } from '../../../../../db/memberships.js';
+import { lockMembershipPublication } from '../../../../../db/membership-lock.ts';
 import { failure } from '../../../../../errors.js';
 import { transaction } from '../../../../../db/pool.js';
 

@@ -1,8 +1,12 @@
+/** @import { Inspection, TargetReference } from '../../domain/target.ts' */
 import { Api, utils } from 'teleproto';
-import { GroupOperationError, safeError } from '../../../../telegram/group-errors.js';
+import { GroupOperationError, rpcErrorName, safeError } from '../../../../telegram/group-errors.js';
 import { isGroup } from '../../../../telegram/dialog-membership.js';
 
+/** @param {import('../../../../telegram/types.ts').Invoke} invoke
+ * @returns {Pick<import('../../ports/accounts.ts').TelegramAccount, 'inspect' | 'join'>} */
 export function createTargetMembership(invoke) {
+  /** @param {TargetReference} target @returns {Promise<Inspection & {channel?: Api.InputChannel, paymentRequired?: boolean}>} */
   async function resolve({ kind, value }) {
     if (kind === 'invite_hash') {
       const invite = await invoke(new Api.messages.CheckChatInvite({ hash: value }));
@@ -23,7 +27,7 @@ export function createTargetMembership(invoke) {
     const chat = result.chats.find(entity => (entity instanceof Api.Channel || entity instanceof Api.ChannelForbidden)
       && entity.id.toString() === channelId);
     if (chat instanceof Api.ChannelForbidden) throw new GroupOperationError('PERMISSION_DENIED');
-    if (!chat || chat.min || chat.accessHash == null) throw new GroupOperationError('UNAVAILABLE');
+    if (!(chat instanceof Api.Channel) || chat.min || chat.accessHash == null) throw new GroupOperationError('UNAVAILABLE');
     if (chat.monoforum) throw new GroupOperationError('FAILED_PRECONDITION', 'not_a_group');
     return {
       status: chat.left ? 'not_joined' : 'joined',
@@ -33,6 +37,7 @@ export function createTargetMembership(invoke) {
   }
 
   // Transport and RPC errors can contain the invite hash. Only expose classified failures.
+  /** @param {TargetReference} target */
   async function lookup(target) {
     try {
       return await resolve(target);
@@ -41,11 +46,14 @@ export function createTargetMembership(invoke) {
     }
   }
 
+  /** @param {TargetReference} target */
   async function inspect(target) {
     const { status, chatId } = await lookup(target);
     return { status, chatId };
   }
 
+  /** @param {TargetReference} target @param {() => Promise<boolean>} [beforeJoin]
+   * @returns {ReturnType<import('../../ports/accounts.ts').TelegramAccount['join']>} */
   async function join(target, beforeJoin) {
     const { status, chatId, channel, paymentRequired } = await lookup(target);
     if (target.chatId && chatId && target.chatId !== chatId) throw new GroupOperationError('FAILED_PRECONDITION');
@@ -60,17 +68,20 @@ export function createTargetMembership(invoke) {
     try {
       updates = await invoke(request);
     } catch (error) {
-      if (error?.errorMessage === 'INVITE_REQUEST_SENT') return { status: 'awaiting_approval', chatId };
-      if (error?.errorMessage !== 'USER_ALREADY_PARTICIPANT') throw safeError(error);
+      const name = rpcErrorName(error);
+      if (name === 'INVITE_REQUEST_SENT') return { status: 'awaiting_approval', chatId };
+      if (name !== 'USER_ALREADY_PARTICIPANT') throw safeError(error);
       alreadyMember = true;
     }
     if (chatId) return alreadyMember ? { status: 'joined', chatId, alreadyMember } : { status: 'joined', chatId };
     // A single-use invite may already be invalid by the time we receive its updates.
-    const joined = updates?.chats?.filter(chat => isGroup(chat) && !chat.left && !chat.min);
-    if (joined?.length === 1) return { status: 'joined', chatId: utils.getPeerId(joined[0]) };
+    /** @type {unknown[]} */
+    const chats = updates && 'chats' in updates && Array.isArray(updates.chats) ? updates.chats : [];
+    const joined = chats.filter(chat => isGroup(chat) && !chat.left && !('min' in chat && chat.min));
+    if (joined.length === 1 && isGroup(joined[0])) return { status: 'joined', chatId: utils.getPeerId(joined[0]) };
     const result = await inspect(target);
     if (result.status !== 'joined') throw new GroupOperationError('UNAVAILABLE');
-    return alreadyMember ? { ...result, alreadyMember } : result;
+    return { status: result.status, chatId: result.chatId, ...(alreadyMember && { alreadyMember }) };
   }
 
   return { inspect, join };

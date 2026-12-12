@@ -24,6 +24,34 @@ function transactionalPool(query) {
 const phrase = { kind: 'phrase', value: 'связь', priority: 1 };
 const key = { id: '2', version: '7' };
 
+test('single creates publish only committed insertions and do not activate duplicates', async t => {
+  const events = [];
+  const change = t.mock.fn(async () => events.push('activated'));
+  const addition = { ...phrase, ruleId: '7', collectionId: '4', collectionName: 'News', comment: 'note' };
+  let duplicate = false;
+  const catalog = createRuleCatalog({
+    async connect() {
+      return {
+        on() {}, off() {}, release() {},
+        async query(sql) {
+          if (sql.endsWith('FOR UPDATE')) return { rows: [{ revision: '5' }] };
+          if (sql.includes('SELECT revision')) return { rows: [{ revision: duplicate ? '5' : '6' }] };
+          if (sql.includes('INSERT')) return { rows: [duplicate ? { added: 0 } : { added: 1, additions: [addition] }] };
+          events.push(sql);
+          return {};
+        },
+      };
+    },
+  }, change);
+  const input = { ...phrase, collectionId: '4', comment: 'note' };
+  assert.deepEqual(await catalog.saveRule(input), {});
+  assert.deepEqual(events, ['BEGIN', 'COMMIT', 'activated']);
+  assert.deepEqual(change.mock.calls[0].arguments, [{ baseRevision: '5', revision: '6', additions: [addition] }]);
+  duplicate = true;
+  await assert.rejects(catalog.saveRule(input), { code: 'ALREADY_EXISTS' });
+  assert.equal(change.mock.callCount(), 1);
+});
+
 test('production catalog waits for activation after each mutation, including a partially accepted batch', async () => {
   const gate = Promise.withResolvers();
   let revision = 0;
@@ -107,6 +135,30 @@ test('a failed post-commit refresh preserves the write result and the next poll 
   await collector.refreshRules();
   assert.equal(loads, 2);
   assert.equal(collector.hasRules(), true);
+});
+
+test('a delivery waiting for one activation follows a second committed update too', async () => {
+  const started = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const saved = [];
+  let loads = 0;
+  const collector = createMessageCollector({
+    async loadRules() {
+      if (++loads === 1) {
+        started.resolve();
+        await gate.promise;
+      }
+      return [{ ...phrase, priority: loads }];
+    },
+    saveMessage: async (_, matches) => saved.push(matches[0].priority),
+  });
+  const first = collector.rulesChanged();
+  await started.promise;
+  const delivery = collector.receive({ text: phrase.value });
+  const second = collector.rulesChanged();
+  gate.resolve();
+  await Promise.all([delivery, first, second]);
+  assert.deepEqual(saved, [2]);
 });
 
 test('import refreshes only once for a committed fallback prefix even if a later write fails', async t => {

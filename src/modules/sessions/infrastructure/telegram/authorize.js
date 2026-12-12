@@ -1,13 +1,23 @@
+// @ts-check
+/** @import { LoginRequest, Credentials } from '../../ports/accounts.ts' */
+/** @import { RecordTelegramError } from '../../ports/telegram-journal.ts' */
 import { Logger, TelegramClient } from 'teleproto';
+import { LogLevel } from 'teleproto/extensions/Logger';
 import { StringSession } from 'teleproto/sessions';
 import { telegramConfig, telegramRpc } from '../../../../config/telegram.js';
 import { loginFailure as failure, isLoginFailure, fromTelegram } from './login-errors.js';
 
+/** @param {AbortSignal} signal */
 function aborted(signal) {
   return failure(signal.reason?.name === 'TimeoutError' || signal.reason?.code === 'DEADLINE_EXCEEDED'
     ? 'DEADLINE_EXCEEDED' : 'CANCELLED');
 }
 
+/**
+ * @param {Omit<LoginRequest,'signal'> & Credentials & {
+ *   signal?: AbortSignal, recordError?: RecordTelegramError | undefined, onWait?: (seconds:number) => Promise<string>
+ * }} options
+ */
 export async function authorizeTelegram({ apiId, apiHash, accountName, phoneNumber, ask, recordError, onWait,
   signal = AbortSignal.timeout(telegramConfig.loginTimeoutMs) }) {
   if (signal.aborted) throw aborted(signal);
@@ -15,14 +25,16 @@ export async function authorizeTelegram({ apiId, apiHash, accountName, phoneNumb
   if (!apiId || !apiHash) throw failure('FAILED_PRECONDITION');
   const session = new StringSession('');
   const client = new TelegramClient(session, apiId, apiHash, {
-    baseLogger: new Logger('none'),
+    baseLogger: new Logger(LogLevel.NONE),
     connectionRetries: telegramConfig.connectionRetries,
     floodSleepThreshold: telegramRpc.floodSleepThreshold,
   });
+  /** @type {PromiseWithResolvers<never>} */
   const interrupted = Promise.withResolvers();
   const onAbort = () => interrupted.reject(aborted(signal));
   signal.addEventListener('abort', onAbort, { once: true });
 
+  /** @param {Parameters<LoginRequest['ask']>[0]} kind */
   async function challenge(kind) {
     if (signal.aborted) throw aborted(signal);
     const answer = await Promise.race([ask(kind), interrupted.promise]);
@@ -32,17 +44,18 @@ export async function authorizeTelegram({ apiId, apiHash, accountName, phoneNumb
     return answer;
   }
 
+  /** @type {unknown} */
   let stepError;
   try {
     await Promise.race([client.start({
-      phoneNumber: () => phoneNumber,
+      phoneNumber: async () => phoneNumber,
       phoneCode: () => challenge('PHONE_CODE'),
       // Teleproto invokes this only for AuthorizationSignUpRequired. Never create an account.
       firstAndLastNames: async () => { throw failure('FAILED_PRECONDITION', 'unregistered'); },
       password: () => challenge('PASSWORD'),
       emailAddress: () => challenge('EMAIL_ADDRESS'),
       emailVerification: () => challenge('EMAIL_CODE'),
-      onError: error => {
+      onError: async error => {
         // Returning true makes Teleproto replace the RPC failure with AUTH_USER_CANCEL.
         stepError = error;
         return true;

@@ -1,21 +1,27 @@
+/** @import { Membership } from '../shared/membership.ts' */
 import { Api, utils } from 'teleproto';
 import { safeError } from './group-errors.js';
 
+/** @param {unknown} chat @returns {chat is Api.Chat | Api.Channel} */
 export function isGroup(chat) {
   return chat instanceof Api.Chat || chat instanceof Api.Channel;
 }
 
+/** @param {unknown} entity @returns {Membership | null} */
 export function dialogMembership(entity) {
-  if (!isGroup(entity) || entity.left || entity.deactivated || entity.migratedTo || entity.monoforum) return null;
+  if (!isGroup(entity) || entity.left) return null;
+  if (entity instanceof Api.Chat ? entity.deactivated || entity.migratedTo : entity.monoforum) return null;
   const chatId = utils.getPeerId(entity);
   return {
     chatId, title: entity.title || chatId,
-    username: entity.username || entity.usernames?.find(alias => alias.active)?.username || '',
+    username: entity instanceof Api.Channel ? entity.username || entity.usernames?.find(alias => alias.active)?.username || '' : '',
     kind: entity instanceof Api.Channel && !entity.megagroup && !entity.gigagroup ? 'channel' : 'group',
   };
 }
 
+/** @param {import('teleproto').TelegramClient} client @param {() => void} requireActive */
 export async function readDialogMemberships(client, requireActive) {
+  /** @type {Map<string, Membership>} */
   const memberships = new Map();
   try {
     requireActive();

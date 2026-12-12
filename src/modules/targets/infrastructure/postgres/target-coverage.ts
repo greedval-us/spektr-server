@@ -1,11 +1,15 @@
-import type { PoolClient } from 'pg';
+import type { SqlConnection as Connection } from '../../../../db/session-locks.ts';
 import type { Session, TargetRow, TargetStatus } from '../../domain/target.ts';
 import { targetStatus, canAttemptJoin, isCovered } from '../../../../contracts/targets.js';
 
-type Connection = Pick<PoolClient, 'query'>;
 type Options = { chatId?: string; owner?: Session | null; sessionNames?: string[] | null };
 type Lookup = { chatId: string; username: null } | { chatId: null; username: string };
 type Member = { account: string; user_id: string; chat_id: string; observed_at: string; registered: boolean };
+
+// An old snapshot must not claim a chat for a replaced account or a user
+// already registered under a different name. Both evidence queries use this check.
+const eligibleIdentity = `(a.account IS NULL OR a.telegram_user_id = e.user_id)
+  AND NOT EXISTS (SELECT 1 FROM telegram_accounts other WHERE other.telegram_user_id = e.user_id AND other.account <> e.account)`;
 
 const unfinished = (status: TargetStatus) => canAttemptJoin(status) || status === targetStatus.needsInvite;
 const pendingFields = `status = CASE WHEN target_kind = 'chat_id' THEN 'needs_invite' ELSE 'pending' END,
@@ -98,11 +102,26 @@ async function readEvidence(client: Connection, { chatId, username }: Lookup, { 
     )
     SELECT e.account, e.user_id, e.chat_id, e.observed_at::text, a.account IS NOT NULL AS registered
     FROM evidence e LEFT JOIN telegram_accounts a ON a.account = e.account
-    WHERE ($6::text[] IS NULL OR e.account = ANY($6)) AND (a.account IS NULL OR a.telegram_user_id = e.user_id)
-      AND NOT EXISTS (SELECT 1 FROM telegram_accounts other WHERE other.telegram_user_id = e.user_id AND other.account <> e.account)
+    WHERE ($6::text[] IS NULL OR e.account = ANY($6)) AND ${eligibleIdentity}
     ORDER BY e.priority, e.account COLLATE "C", e.chat_id LIMIT $5`,
   [chatId, username, owner?.accountName ?? null, owner?.userId ?? null, chatId ? 1 : null, sessionNames]);
   return matches.rows;
+}
+
+// Independent transfers have no joined target or live inspection. Their only
+// possible evidence is a matching snapshot, ordered just like readEvidence.
+export async function snapshotOwners(client: Connection, chatIds: string[], sessionNames: string[] | null) {
+  const { rows } = await client.query<Pick<Member, 'chat_id' | 'account' | 'user_id' | 'registered'>>(`
+    WITH evidence AS (
+      SELECT m.chat_id, m.account, s.telegram_user_id AS user_id
+      FROM telegram_memberships m JOIN telegram_membership_snapshots s USING (account)
+      WHERE m.chat_id = ANY($1::bigint[]) AND ($2::text[] IS NULL OR m.account = ANY($2))
+    )
+    SELECT DISTINCT ON (e.chat_id) e.chat_id, e.account, e.user_id, a.account IS NOT NULL AS registered
+    FROM evidence e LEFT JOIN telegram_accounts a ON a.account = e.account
+    WHERE ${eligibleIdentity}
+    ORDER BY e.chat_id, e.account COLLATE "C"`, [chatIds, sessionNames]);
+  return rows;
 }
 
 function selectMember(matches: Member[]) {

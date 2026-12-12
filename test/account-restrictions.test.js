@@ -5,10 +5,29 @@ import { Api, TelegramClient } from 'teleproto';
 import { RPCMessageToError } from 'teleproto/errors';
 import { createTelegramMonitor } from '../src/telegram/client.js';
 import { createRequestScheduler } from '../src/telegram/request-scheduler.js';
+import { deniedReason, rememberRestriction, shouldRefreshRestrictions } from '../src/telegram/method-policy.ts';
 import { createPool, migrate } from '../src/db/index.js';
 import { createUnreadWaitStore } from '../src/modules/matches/infrastructure/postgres/unread-waits.js';
 import { listSessionInfo, setSessionParticipation } from '../src/modules/sessions/infrastructure/postgres/participation.js';
 import { reserveNextTarget } from '../src/modules/targets/infrastructure/postgres/join-queue.js';
+
+test('join and cleanup restrictions track SDK method names and give a freeze priority', () => {
+  const joins = [Api.channels.JoinChannel, Api.messages.ImportChatInvite];
+  const cleanup = [Api.channels.LeaveChannel, Api.messages.DeleteChatUser, Api.messages.DeleteHistory];
+  const history = Api.messages.GetHistory.className;
+  const restrictions = new Map();
+  rememberRestriction(restrictions, joins[0].className, 'PEER_FLOOD');
+  for (const method of joins) assert.equal(deniedReason(restrictions, method.className), 'PEER_FLOOD');
+  for (const method of cleanup) assert.equal(deniedReason(restrictions, method.className), undefined);
+  rememberRestriction(restrictions, 'account', 'FROZEN_METHOD_INVALID');
+  rememberRestriction(restrictions, 'account', 'PEER_FLOOD');
+  for (const method of [...joins, ...cleanup]) {
+    assert.equal(shouldRefreshRestrictions(method.className), true);
+    assert.equal(deniedReason(restrictions, method.className), 'FROZEN_METHOD_INVALID');
+  }
+  assert.equal(shouldRefreshRestrictions(history), false);
+  assert.equal(deniedReason(restrictions, history), undefined);
+});
 
 for (const [errorMessage, errorCode, expectedReason] of [
   ['FROZEN_METHOD_INVALID', 420, 'account_frozen'], ['PEER_FLOOD', 400, 'restricted'],

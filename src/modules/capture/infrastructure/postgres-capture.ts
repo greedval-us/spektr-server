@@ -4,8 +4,8 @@ import { failure } from '../../../errors.js';
 import type { Selection } from '../domain/capture.ts';
 import type { CaptureRepository, CaptureTransaction, CatalogQuery, SendCatalog } from '../ports/repository.ts';
 import { captureRevisions, loadCapturePolicies } from './postgres/capture-policies.ts';
-import { listCaptureScenarios, removeScenario, saveScenario, streamCaptureScenarios } from './postgres/capture-scenarios.js';
-import { assignCapture, selectedMemberships } from './postgres/chat-capture.js';
+import { listCaptureScenarios, removeScenario, saveScenario, streamCaptureScenarios } from './postgres/capture-scenarios.ts';
+import { assignCapture, selectedMemberships } from './postgres/chat-capture.ts';
 
 function writer(db: PoolClient): CaptureTransaction {
   return {

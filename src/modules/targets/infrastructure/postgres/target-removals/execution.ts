@@ -1,9 +1,16 @@
 import { lockKeys } from '../../../../../db/lock-keys.js';
-import { lockMembershipPublication } from '../../../../../db/memberships.js';
-import { withSessionLocks } from '../../../../sessions/infrastructure/postgres/session-locks.js';
+import { lockMembershipPublication } from '../../../../../db/membership-lock.ts';
+import { withSessionLocks, type LockedConnection } from '../../../../../db/session-locks.ts';
+import type { Pool } from 'pg';
+import type { RemovalJob, RemovalStore } from '../../../ports/maintenance.ts';
+import type { Session } from '../../../domain/target.ts';
 import { transactionOnClient } from '../../../../../db/transaction-on-client.ts';
 
-async function complete(client, job, chatId) {
+type Candidate = { id: string; account: string };
+type Job = RemovalJob & Candidate;
+type Run = (job: Job, store: RemovalStore, signal: AbortSignal) => Promise<void>;
+
+async function complete(client: LockedConnection, job: Job, chatId: string) {
   await lockMembershipPublication(client, job.account);
   await client.query(`UPDATE telegram_target_removals SET status = 'removed', finished_at = clock_timestamp(),
     chat_id = $2 WHERE id = $1`, [job.id, chatId]);
@@ -12,7 +19,7 @@ async function complete(client, job, chatId) {
   [job.account, chatId, job.telegram_user_id]);
 }
 
-function removalStore(client, job) {
+function removalStore(client: LockedConnection, job: Job): RemovalStore {
   return {
     saveChatId(chatId) {
       return client.query('UPDATE telegram_target_removals SET chat_id = $2 WHERE id = $1', [job.id, chatId]);
@@ -34,10 +41,10 @@ function removalStore(client, job) {
   };
 }
 
-function tryRemoval(pool, candidate, run) {
+function tryRemoval(pool: Pool, candidate: Candidate, run: Run) {
   return withSessionLocks(pool, async (client, _lock, tryLock) => {
     if (!await tryLock(lockKeys.account(candidate.account))) return false;
-    const { rows: [job] } = await client.query(`SELECT r.* FROM telegram_target_removals r WHERE r.id = $1
+    const { rows: [job] } = await client.query<Job>(`SELECT r.* FROM telegram_target_removals r WHERE r.id = $1
       AND r.account = $2 AND r.status='removing' AND r.next_attempt_at <= now() AND NOT EXISTS (
         SELECT 1 FROM telegram_accounts a WHERE a.account=r.account AND a.telegram_user_id=r.telegram_user_id
         AND a.join_blocked_until > now())`, [candidate.id, candidate.account]);
@@ -47,10 +54,10 @@ function tryRemoval(pool, candidate, run) {
   });
 }
 
-export async function withNextRemoval(pool, online, run) {
+export async function withNextRemoval(pool: Pool, online: Session[], run: Run) {
   // The advisory lock covers an entire account. Seek just its earliest due
   // job so a busy account, even with a long backlog, costs one lock attempt.
-  const { rows } = await pool.query(`SELECT job.id, job.account
+  const { rows } = await pool.query<Candidate>(`SELECT job.id, job.account
     FROM unnest($1::text[], $2::bigint[]) sessions(name,uid)
     LEFT JOIN telegram_accounts a ON a.account=sessions.name
     CROSS JOIN LATERAL (

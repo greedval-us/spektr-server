@@ -1,8 +1,12 @@
+// @ts-check
+/** @import { SessionEntry } from '../../domain/session.ts' */
+/** @import { AcquireKey, UpdateLifecycle } from './types.ts' */
 import { logEvent } from '../../../../shared/logger.ts';
 import { createHash } from 'node:crypto';
 import { StringSession } from 'teleproto/sessions';
 import { invalidSession, MonitorError } from '../../../../telegram/monitor-error.js';
 
+/** @param {string} session */
 export async function parseSession(session) {
   try {
     const saved = new StringSession(session.trim());
@@ -15,13 +19,16 @@ export async function parseSession(session) {
   }
 }
 
+/** @param {SessionEntry} entry */
 export async function releaseSessionKey(entry) {
   // Shutdown can begin while the database is still granting this lock.
   const unlock = await entry.keyLock?.catch(() => null);
   await unlock?.();
 }
 
+/** @param {AcquireKey | undefined} acquireKey @param {UpdateLifecycle['close']} close */
 export function createSessionKeys(acquireKey, close) {
+  /** @param {SessionEntry} entry @param {() => Promise<boolean>} [isSaved] */
   async function lockForConnection(entry, isSaved) {
     if (acquireKey) {
       entry.keyLock = acquireKey(entry.keyId, () => {
@@ -35,6 +42,7 @@ export function createSessionKeys(acquireKey, close) {
     if (isSaved && !await isSaved()) throw new MonitorError('ABORTED', 'The saved Telegram session changed.');
   }
 
+  /** @template T @param {string} session @param {(check: () => void) => Promise<T>} operation */
   async function withRemovalLock(session, operation) {
     if (!acquireKey) return operation(() => {});
     let keyId;

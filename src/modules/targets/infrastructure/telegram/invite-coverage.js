@@ -1,7 +1,9 @@
+import { isOperationError } from '../../domain/target.ts';
 import { telegramConfig } from '../../../../config/telegram.js';
 
 // Per-monitor waits protect read-only probes until the server's persisted wait
 // is visible. Key by Telegram user ID so reconnecting under a name can't reset it.
+/** @type {WeakMap<object, Map<string, number>>} */
 const waitsByMonitor = new WeakMap();
 
 function unavailable() {
@@ -10,6 +12,11 @@ function unavailable() {
   });
 }
 
+/** @param {Partial<import('../../ports/accounts.ts').InviteChecks> & {
+ * reference: import('../../domain/target.ts').TargetReference, candidateName: string,
+ * sessions: import('../../domain/target.ts').Session[], signal: AbortSignal,
+ * monitor: import('../telegram-gateway.ts').TelegramMonitor
+ * }} options */
 export async function discoverInviteOwner({ reference, candidateName, monitor, sessions, signal, canInspect, onRateLimit }) {
   let waits = waitsByMonitor.get(monitor);
   if (!waits) {
@@ -20,7 +27,7 @@ export async function discoverInviteOwner({ reference, candidateName, monitor, s
   for (const session of sessions) {
     const { accountName, userId } = session;
     if (accountName === candidateName) continue;
-    if (waits.get(userId) > Date.now() || (canInspect && !await canInspect(session))) throw unavailable();
+    if ((waits.get(userId) ?? 0) > Date.now() || (canInspect && !await canInspect(session))) throw unavailable();
     waits.delete(userId);
     try {
       const account = monitor.targetAccount(accountName, signal);
@@ -33,8 +40,8 @@ export async function discoverInviteOwner({ reference, candidateName, monitor, s
       }
       if (status !== 'not_joined' || chatId !== '') throw unavailable();
     } catch (error) {
-      if (error?.code === 'RESOURCE_EXHAUSTED') {
-        const seconds = Number.isSafeInteger(error.retryAfterSeconds) && error.retryAfterSeconds > 0
+      if (isOperationError(error) && error.code === 'RESOURCE_EXHAUSTED') {
+        const seconds = typeof error.retryAfterSeconds === 'number' && Number.isSafeInteger(error.retryAfterSeconds) && error.retryAfterSeconds > 0
           ? error.retryAfterSeconds : telegramConfig.defaultFloodWaitSeconds;
         const until = error.accountAtCapacity && !onRateLimit ? Infinity : Date.now() + seconds * 1000;
         waits.set(userId, until);

@@ -6,10 +6,21 @@ import { createSessionService } from '../modules/sessions/index.ts';
 import { SessionCatalog } from '../modules/sessions/infrastructure/files.js';
 import { createGuardedLogin } from '../modules/sessions/infrastructure/telegram/login-guard.js';
 
+/** @param {import('pg').Pool} pool
+ * @param {{
+ *   directory: string, apiId: number | undefined, apiHash: string | undefined,
+ *   monitor: import('../telegram/types.ts').TelegramMonitor,
+ *   memberships: ReturnType<typeof import('../modules/sessions/memberships.js').createMembershipService>,
+ *   cleanup: ReturnType<typeof import('../modules/sessions/application/cleanup.js').createCleanupService>,
+ *   capture: ReturnType<typeof import('../modules/capture/index.ts').createCaptureService>,
+ *   recordError: ReturnType<typeof import('../modules/sessions/infrastructure/postgres/telegram-errors.js').createTelegramErrorRecorder>,
+ *   worker: Pick<ReturnType<typeof import('../modules/targets/application/join-worker.js').createJoinWorker>, 'wake'>
+ * }} options */
 export function createSessionRuntime(pool, { directory, apiId, apiHash, monitor, memberships, cleanup, capture, recordError, worker }) {
   const sessions = createSessionService({
     withRemovalLock: monitor.withRemovalLock,
-    directory, apiId, apiHash, authorize: createGuardedLogin(pool, { directory, recordError }),
+    directory, ...(apiId && apiHash ? { apiId, apiHash } : {}),
+    authorize: createGuardedLogin(pool, { directory, recordError }),
     async prepareRemoval(accountName) {
       await monitor.releaseInactive(accountName);
       await cleanup.forget(accountName);
@@ -38,6 +49,7 @@ export function createSessionRuntime(pool, { directory, apiId, apiHash, monitor,
     sessions,
     listSessionErrors: createSessionErrorReader(pool, {
       listNames: () => listAccountNames(directory, 'all'),
+      /** @param {string} name */
       onlineId: name => monitor.connectedSessions().find(session => session.accountName === name)?.userId,
     }),
     listSessions: () => sessionCatalog.list(monitor.connectedSessions()),

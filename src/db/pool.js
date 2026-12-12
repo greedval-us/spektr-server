@@ -3,6 +3,7 @@ import pg from 'pg';
 import { databaseTimeouts } from '../config/database.js';
 import { transactionOnClient } from './transaction-on-client.ts';
 
+/** @param {string} [connectionString] */
 export function createPool(connectionString) {
   const pool = new pg.Pool({ connectionString, connectionTimeoutMillis: databaseTimeouts.connectionMs });
   pool.on('error', () => logEvent('database.idle.lost'));
@@ -19,13 +20,16 @@ export async function transaction(pool, action) {
   const client = await pool.connect();
   // pg-pool only handles errors on idle clients. A checked-out connection can
   // emit multiple errors while the transaction callback is between queries.
+  /** @type {Error | undefined} */
   let connectionError;
+  /** @param {Error} [error] */
   function onLoss(error) {
     connectionError ??= error ?? new Error('PostgreSQL connection ended during transaction');
   }
   client.on('error', onLoss);
   client.on('end', onLoss);
   let discard = false;
+  /** @template R @param {() => Promise<R>} run */
   async function guarded(run) {
     if (connectionError) throw connectionError;
     try {
@@ -37,6 +41,7 @@ export async function transaction(pool, action) {
     }
   }
   const connection = {
+    /** @param {string} sql */
     query: sql => guarded(() => client.query(sql)),
     discard() { discard = true; },
   };

@@ -1,13 +1,15 @@
+// @ts-check
 import { matchKinds } from '../../../../config/telegram.js';
+import { channelPeer } from '../../domain/telegram-links.ts';
 
-// Common JS/PostgreSQL syntax. The -100 prefix plus at most 16 digits fits bigint.
-export const channelPeer = /^-100[1-9][0-9]{0,15}$/;
+export { channelPeer };
 
 // Filter on one snapshot row, then retrieve every historical reason for each selected capture.
 // The collection picker also reads the snapshots, including labels from deleted or renamed collections.
 const captureText = 'capture_search_text(s.body,s.account,s.chat_id,s.sender_id,s.message_id,s.message_details)';
 const reasonText = 'reason_search_text(r.value,r.matched_text,r.collection_name,r.comment)';
 
+/** @param {string} search */
 function selectPage(search, condition = '') {
   return `
     SELECT s.id FROM sources s
@@ -19,6 +21,7 @@ function selectPage(search, condition = '') {
     ORDER BY s.id DESC LIMIT $6`;
 }
 
+/** @param {string} search @param {boolean} indexed */
 function candidates(search, indexed) {
   if (!search) return selectPage("AND $1::text = ''");
   const pattern = 'LIKE lower($1 COLLATE pg_catalog.pg_c_utf8)';
@@ -51,6 +54,7 @@ const budgetedIds = `
     SELECT id FROM page WHERE position <= (SELECT max(position) FROM budget WHERE bytes <= $9)
   )`;
 
+/** @param {string} captureId */
 function reasonsFor(captureId) {
   return `SELECT kind, value, coalesce(matched_text, '') AS "matchedText", priority,
       coalesce(collection_name, '') AS collection, coalesce(comment, '') AS comment
@@ -60,6 +64,7 @@ function reasonsFor(captureId) {
 
 export const declareReasons = 'DECLARE feed_reasons NO SCROLL CURSOR FOR ' + reasonsFor('$1');
 
+/** @param {string} search */
 export function pageQuery(search, indexed = true, headerOnly = false) {
   const selection = headerOnly ? 'selected AS (SELECT id FROM page WHERE position = 1)' : budgetedIds;
   const reasons = headerOnly ? "'[]'::json" : `(SELECT json_agg(reason) FROM (${reasonsFor('p.id')}) reason)`;

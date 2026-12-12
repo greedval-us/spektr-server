@@ -54,9 +54,7 @@ test('a poll which already saw the committed batch cannot append it twice', asyn
   assert.equal(saved.length, 1);
 });
 
-test('50 imports activate each batch with one catalog load and reload after an external write', {
-  skip: !process.env.TEST_DATABASE_URL,
-}, async t => {
+async function catalogPool(t) {
   const schema = 'rule_import_' + randomUUID().replaceAll('-', '');
   const url = new URL(process.env.TEST_DATABASE_URL);
   const admin = createPool(url.href);
@@ -69,6 +67,13 @@ test('50 imports activate each batch with one catalog load and reload after an e
   });
   await admin.query('CREATE SCHEMA ' + schema);
   await migrate(pool);
+  return pool;
+}
+
+test('50 imports activate each batch with one catalog load and reload after an external write', {
+  skip: !process.env.TEST_DATABASE_URL,
+}, async t => {
+  const pool = await catalogPool(t);
   const loaded = [];
   const saved = [];
   const collector = createMessageCollector({
@@ -93,8 +98,9 @@ test('50 imports activate each batch with one catalog load and reload after an e
     await collector.receive({ text: 'fallback ' + rules[99].value });
     assert.deepEqual(saved.pop().map(m => [m.value, m.collectionName]), [[rules[99].value, 'News']]);
   }
-  // Duplicate-only statements also advance the statement-level revision.
+  const beforeDuplicates = await readRuleRevision(pool);
   assert.equal((await catalog.importRules({ rules: [{ kind: 'phrase', value: 'word_0000' }] })).added, 0);
+  assert.equal(await readRuleRevision(pool), beforeDuplicates);
   await collector.refreshRules();
   assert.deepEqual(loaded, [null, 100]);
   const sender = { kind: 'sender', value: '9007199254740993', comment: 'author' };
@@ -110,4 +116,50 @@ test('50 imports activate each batch with one catalog load and reload after an e
   await collector.receive({ text: 'word_0000 latest' });
   assert.deepEqual(saved.pop().map(m => m.value), ['latest']);
   assert.deepEqual(loaded, [null, 100, 5001]);
+});
+
+test('single creates append committed snapshots, edits and competing revisions replace the index', {
+  skip: !process.env.TEST_DATABASE_URL,
+}, async t => {
+  const pool = await catalogPool(t);
+  const saved = [];
+  const load = t.mock.fn(() => loadStoredRules(pool));
+  const collector = createMessageCollector({
+    readRevision: () => readRuleRevision(pool), loadRules: load,
+    fallbackMatchRules: compileRules([{ kind: 'phrase', value: 'fallback', priority: 0 }]),
+    saveMessage: async (_, matches) => saved.push(matches),
+  });
+  const catalog = createRuleCatalog(pool, collector.rulesChanged);
+  await collector.refreshRules();
+  await catalog.saveCollection({ name: 'News' });
+  const [collection] = (await catalog.listRules()).collections;
+  const sender = { kind: 'sender', value: '9007199254740993', comment: 'sender' };
+  const word = { kind: 'phrase', value: ' Cafe\u0301 ', collectionId: collection.id, priority: 10, comment: 'note' };
+  const message = { text: 'fallback CAFÉ today', senderId: sender.value };
+  async function check(loads) {
+    await collector.receive(message);
+    const expected = compileRules(await loadStoredRules(pool), { combineDuplicates: true })(message);
+    assert.deepEqual(saved.splice(0), expected.length ? [expected] : []);
+    assert.equal(load.mock.callCount(), loads);
+  }
+  await catalog.saveRule(sender);
+  await check(2); // An initialized DB catalog replaces the file fallback.
+  await catalog.saveRule(word);
+  await check(2);
+  await assert.rejects(catalog.saveRule({ ...word, value: 'CAFÉ' }), { code: 'ALREADY_EXISTS' });
+  await assert.rejects(catalog.saveRule(sender), { code: 'ALREADY_EXISTS' });
+  await assert.rejects(catalog.saveRule({ ...word, value: 'today', collectionId: '999' }), { code: 'NOT_FOUND' });
+  await check(2);
+  const [first] = (await catalog.listRules()).rules;
+  await catalog.saveRule({ ...first, value: 'edited' });
+  await check(3);
+  await catalog.saveRule({ ...word, value: 'today' });
+  await check(3);
+  await catalog.saveCollection({ ...collection, name: 'Local' });
+  await check(4);
+  await pool.query('UPDATE monitored_telegram_users SET enabled = false');
+  await catalog.saveRule({ ...word, value: 'CAFÉ' });
+  await check(5);
+  await catalog.deleteRule((await catalog.listRules()).rules[0]);
+  await check(6);
 });

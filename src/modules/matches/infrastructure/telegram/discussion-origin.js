@@ -1,23 +1,27 @@
+// @ts-check
+/** @import { VerifyPost, LoadRoot } from './types.ts' */
+/** @import { Discussion } from '../../domain/message.ts' */
 import { Api, utils } from 'teleproto';
 import { discussionSchedule } from '../../../../config/telegram.js';
 import { excludesCapture } from './message-dto.js';
+import { remember } from './discussion-cache.ts';
+import { isTelegramMessageId } from '../../domain/message.ts';
 
+/** @param {unknown} peer @param {string} markedId */
 function channelMatches(peer, markedId) {
   return peer instanceof Api.PeerChannel && utils.getPeerId(peer) === markedId;
 }
 
-function messageId(value) {
-  return Number.isInteger(value) && value > 0 && value <= 0x7fffffff;
-}
-
+/** @param {Api.Message} message @param {string} groupId */
 export function discussionRootId(message, groupId) {
   const reply = message.replyTo;
   if (!(reply instanceof Api.MessageReplyHeader) || reply.forumTopic || reply.replyToScheduled ||
       (reply.replyToPeerId && !channelMatches(reply.replyToPeerId, groupId))) return null;
   const rootId = reply.replyToTopId ?? reply.replyToMsgId;
-  return messageId(rootId) && rootId < message.id ? rootId : null;
+  return isTelegramMessageId(rootId) && rootId < message.id ? rootId : null;
 }
 
+/** @param {Api.Message} message @param {string} channelId */
 export function forwardedPost(message, channelId) {
   const forward = message.fwdFrom;
   if (!forward || forward.imported || !channelMatches(message.fromId, channelId)) return null;
@@ -25,15 +29,16 @@ export function forwardedPost(message, channelId) {
   // as its last forward source. fromId/channelPost inside fwdFrom describe the
   // original material, which may have been reposted from a different channel.
   if (forward.savedFromPeer != null || forward.savedFromMsgId != null) {
-    if (!channelMatches(forward.savedFromPeer, channelId) || !messageId(forward.savedFromMsgId)) return null;
+    if (!channelMatches(forward.savedFromPeer, channelId) || !isTelegramMessageId(forward.savedFromMsgId)) return null;
     return { postId: forward.savedFromMsgId, verified: true };
   }
   // A manual send-as forward can look identical without the last forward source.
   // GetDiscussionMessage must point back to this very group message.
-  if (!channelMatches(forward.fromId, channelId) || !messageId(forward.channelPost)) return null;
+  if (!channelMatches(forward.fromId, channelId) || !isTelegramMessageId(forward.channelPost)) return null;
   return { postId: forward.channelPost, verified: false };
 }
 
+/** @param {Api.Message} message @param {string} channelId @param {VerifyPost} [verifyPost] */
 async function autoForwardedPost(message, channelId, verifyPost) {
   const candidate = forwardedPost(message, channelId);
   if (!candidate) return null;
@@ -41,17 +46,21 @@ async function autoForwardedPost(message, channelId, verifyPost) {
   return null;
 }
 
+/** @param {unknown} root @param {{rootId:number, groupId:string, channelId:string, verifyPost?:VerifyPost | undefined}} options */
 export async function resolveDiscussionRoot(root, { rootId, groupId, channelId, verifyPost }) {
   if (!(root instanceof Api.Message) || root.id !== rootId || !channelMatches(root.peerId, groupId)) return null;
   const postId = await autoForwardedPost(root, channelId, verifyPost);
   if (!postId) return null;
+  /** @type {Discussion} */
   const origin = { channelId, postId: String(postId), discussionChatId: groupId, rootId: String(rootId) };
   if (excludesCapture(root)) origin.protectedSource = true;
   return origin;
 }
 
 export function createDiscussionResolver() {
+  /** @type {Map<string, Discussion>} */
   const roots = new Map();
+  /** @param {{message:Api.Message, groupId:string, channelId:string, loadRoot:LoadRoot, verifyPost?:VerifyPost}} options */
   return async function resolve({ message, groupId, channelId, loadRoot, verifyPost }) {
     if (!(message instanceof Api.Message) || groupId === channelId || !channelMatches(message.peerId, groupId)) return null;
     const rootId = discussionRootId(message, groupId);
@@ -61,8 +70,7 @@ export function createDiscussionResolver() {
 
     const origin = await resolveDiscussionRoot(await loadRoot(rootId), { rootId, groupId, channelId, verifyPost });
     if (!origin) return null;
-    if (roots.size >= discussionSchedule.maxCachedRoots) roots.delete(roots.keys().next().value);
-    roots.set(key, origin);
+    remember(roots, key, origin, discussionSchedule.maxCachedRoots);
     return origin;
   };
 }

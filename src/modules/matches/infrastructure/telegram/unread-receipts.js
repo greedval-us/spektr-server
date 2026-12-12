@@ -1,6 +1,8 @@
+// @ts-check
 import { Api, utils } from 'teleproto';
 import { acknowledgeDiscussion } from './discussion-receipts.js';
 
+/** @param {import('../../../../telegram/types.ts').Invoke} invoke @param {Api.TypeInputPeer} peer @param {number | undefined} topicId @param {number} maxId */
 export async function acknowledgeHistory(invoke, peer, topicId, maxId) {
   if (topicId) {
     return acknowledgeDiscussion(invoke, { peer, msgId: topicId, readMaxId: maxId }, false);

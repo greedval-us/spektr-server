@@ -1,23 +1,31 @@
+// @ts-check
+/** @import { MessageEntry, MessageHandlerOptions, LoadRoot, FetchRoots } from './types.ts' */
+/** @import { Discussion, IncomingMessage } from '../../domain/message.ts' */
 import { logEvent } from '../../../../shared/logger.ts';
 import { Api, utils } from 'teleproto';
 import { pendingDiscussionCheck } from './discussion-updates.js';
+import { discussionLinks } from '../../domain/telegram-links.ts';
+import { isPositiveId } from '../../../../validation.js';
 import { captureMessageDetails, excludesCapture } from './message-dto.js';
 import { dialogMembership } from '../../../../telegram/dialog-membership.js';
 
+/** @param {unknown} message @returns {message is Api.Message} */
 function isGroupMessage(message) {
   return message instanceof Api.Message &&
     (message.peerId instanceof Api.PeerChat || message.peerId instanceof Api.PeerChannel);
 }
 
+/** @param {string} account @param {unknown} message */
 export function normalizeMessage(account, message) {
   if (!isGroupMessage(message) || excludesCapture(message)) return null;
   return toMessage(account, message, utils.getPeerId(message.peerId));
 }
 
+/** @param {string} account @param {Api.Message} message @param {string} chatId */
 function toMessage(account, message, chatId) {
   const { fromId } = message;
-  const userId = fromId instanceof Api.PeerUser ? fromId.userId : null;
-  const senderId = userId > 0n ? String(userId) : null;
+  const userId = fromId instanceof Api.PeerUser ? String(fromId.userId) : null;
+  const senderId = isPositiveId(userId) ? userId : null;
   return {
     account,
     chatId,
@@ -31,6 +39,7 @@ function toMessage(account, message, chatId) {
 
 const readCancelled = Symbol('readCancelled');
 
+/** @param {MessageEntry['client']} client @param {Api.Message['chat']} chat @param {string} chatId @param {() => boolean} enabled @returns {FetchRoots | undefined} */
 function liveRoots(client, chat, chatId, enabled) {
   if (!client?.getMessages || !(chat instanceof Api.Channel) || chat.min || chat.accessHash == null ||
       utils.getPeerId(chat) !== chatId) return;
@@ -46,30 +55,38 @@ function liveRoots(client, chat, chatId, enabled) {
 
 // A fresh discussion scan has already verified access through the channel.
 // Cached links can only enrich messages readable in the group itself.
+/** @param {Api.Message} message */
 function readableInGroup({ chat, date }) {
   if (!chat) return true;
-  if (!dialogMembership(chat) || chat.bannedRights?.viewMessages) return false;
+  if (!dialogMembership(chat) || ('bannedRights' in chat && chat.bannedRights?.viewMessages)) return false;
   return !(chat instanceof Api.Channel && !chat.min && chat.date > date);
 }
 
+/** @param {MessageEntry} entry @param {Api.Message} message @param {string} chatId @param {Discussion} [discussion] @returns {IncomingMessage} */
 function withOrigin(entry, message, chatId, discussion) {
   const normalized = toMessage(entry.name, message, chatId);
-  normalized.details.sessionUserId = entry.userId;
-  if (discussion) {
-    entry.discussions?.rememberThread(discussion);
-    const postUrl = `https://t.me/c/${discussion.channelId.slice('-100'.length)}/${discussion.postId}`;
-    normalized.details.discussion = { ...discussion, postUrl, commentUrl: `${postUrl}?comment=${message.id}` };
-  }
-  return normalized;
+  if (discussion) entry.discussions?.rememberThread(discussion);
+  const details = {
+    ...normalized.details,
+    ...(entry.userId && { sessionUserId: entry.userId }),
+    ...(discussion && { discussion: { ...discussion, ...discussionLinks(discussion, chatId, normalized.messageId) } }),
+  };
+  return { ...normalized, details };
 }
 
+/** @param {MessageHandlerOptions} options */
 export function createMessageHandler({ onMessage, shouldRead, canReadChat = () => true, isStopping }) {
+  /** @type {Set<Promise<void>>} */
   const pending = new Set();
 
-  async function processMessage(entry, message, discussion, loadRoot) {
+  /** @param {MessageEntry} entry @param {Api.Message} message @param {Discussion} [source] @param {LoadRoot} [loadRoot] */
+  async function processMessage(entry, message, source, loadRoot) {
     if (!isGroupMessage(message)) return;
+    /** @type {Discussion | typeof pendingDiscussionCheck | undefined} */
+    let discussion = source;
     const chatId = utils.getPeerId(message.peerId);
-    const allowed = id => canReadChat(entry.name, entry.userId, id);
+    /** @param {string} id */
+    const allowed = id => canReadChat(entry.name, entry.userId ?? '', id);
     const enabled = () => !isStopping() && !entry.closing && shouldRead() && allowed(chatId);
     if (!enabled() || excludesCapture(message)) return;
     if (!discussion && !readableInGroup(message)) return;
@@ -87,6 +104,7 @@ export function createMessageHandler({ onMessage, shouldRead, canReadChat = () =
     return onMessage(withOrigin(entry, message, chatId, discussion));
   }
 
+  /** @param {MessageEntry} entry @param {{message: Api.TypeMessage}} event */
   async function receive(entry, { message }) {
     if (isStopping() || entry.closing) return;
     let work;
@@ -102,7 +120,7 @@ export function createMessageHandler({ onMessage, shouldRead, canReadChat = () =
       entry.reader?.wake();
       logEvent('telegram.message.failed', { accountName: entry.name });
     } finally {
-      pending.delete(work);
+      if (work) pending.delete(work);
     }
   }
 

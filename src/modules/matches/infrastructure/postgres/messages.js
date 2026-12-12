@@ -1,5 +1,12 @@
+// @ts-check
 import { transaction } from '../../../../db/pool.js';
+import { failure } from '../../../../errors.js';
 
+/**
+ * @param {import('pg').Pool} pool
+ * @param {import('../../domain/message.ts').IncomingMessage} message
+ * @param {import('../../../rules/domain/rule.ts').RuleMatch[]} matches
+ */
 export async function saveMatches(pool, message, matches) {
   if (message.details?.protectedContent || message.details?.ttlSeconds || message.details?.media?.ttlSeconds) return;
   const discussion = message.details?.discussion;
@@ -20,6 +27,7 @@ export async function saveMatches(pool, message, matches) {
   await transaction(pool, async client => {
     // Preserve the first text and sender. A later scan can still identify
     // the discussion, but evidence must describe exactly the stored snapshot.
+    /** @type {{rows: {id:string, same_snapshot:boolean}[]}} */
     const observation = await client.query(`
       INSERT INTO captured_messages (account, chat_id, message_id, sender_id, body, sent_at, message_details)
       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
@@ -33,7 +41,9 @@ export async function saveMatches(pool, message, matches) {
       message.account, message.chatId, message.messageId,
       message.senderId, message.text, message.sentAt, details,
     ]);
-    const { id, same_snapshot } = observation.rows[0];
+    const [snapshot] = observation.rows;
+    if (!snapshot) throw failure('INTERNAL');
+    const { id, same_snapshot } = snapshot;
     if (!same_snapshot) return;
     await client.query(`
       WITH incoming AS (

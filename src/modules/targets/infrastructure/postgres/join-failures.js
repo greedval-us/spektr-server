@@ -1,8 +1,11 @@
+// @ts-check
+/** @import { TargetRow, OperationError } from '../../domain/target.ts' */
 import { targetStatus } from '../../../../contracts/targets.js';
 import { joinRetry, telegramConfig } from '../../../../config/telegram.js';
 import { GroupOperationError } from '../../../../telegram/group-errors.js';
 import { transactionOnClient } from '../../../../db/transaction-on-client.ts';
 
+/** @param {OperationError} error @param {boolean} retryable */
 function failureReason(error, retryable) {
   if (error instanceof GroupOperationError && error.failureReason) return error.failureReason;
   if (error.accountAtCapacity) return 'capacity';
@@ -13,6 +16,11 @@ function failureReason(error, retryable) {
   return 'failed';
 }
 
+/**
+ * @param {import('../../../../db/session-locks.ts').LockedConnection} client
+ * @param {TargetRow} row
+ * @param {OperationError} error
+ */
 export async function recordJoinError(client, row, error, accountName = row.account, readOnly = false) {
   const retryable = error.retryable ?? ['UNAVAILABLE', 'DEADLINE_EXCEEDED', 'ABORTED', 'CANCELLED'].includes(error.code);
   const reason = failureReason(error, retryable);

@@ -1,39 +1,22 @@
 import { logEvent } from '../shared/logger.ts';
+import type { UnreadWaitStore } from '../modules/matches/ports/history.ts';
 import { effectiveFloodWaitSeconds } from './flood-wait.js';
-import { accountRestriction, floodWait, GroupOperationError, safeError } from './group-errors.js';
+import { floodWait, GroupOperationError, safeError } from './group-errors.js';
+import { deniedReason, rememberRestriction, restrictionFor, shouldRefreshRestrictions, type Restrictions } from './method-policy.ts';
 
-const joinMethods = new Set(['channels.JoinChannel', 'messages.ImportChatInvite']);
-const cleanupMethods = new Set(['channels.LeaveChannel', 'messages.DeleteChatUser', 'messages.DeleteHistory']);
-
-function rememberRestriction(restrictions, method, reason) {
-  if (restrictions.get(method) !== 'FROZEN_METHOD_INVALID') restrictions.set(method, reason);
-}
-
-function deniedReason(restrictions, method) {
-  let denied;
-  for (const [deniedMethod, reason] of restrictions) {
-    if (deniedMethod === method || joinMethods.has(method) ||
-        (reason === 'FROZEN_METHOD_INVALID' && cleanupMethods.has(method))) {
-      if (reason === 'FROZEN_METHOD_INVALID') return reason;
-      denied = reason;
-    }
-  }
-  return denied;
-}
-
-function waitError(seconds) {
+function waitError(seconds: number) {
   return Object.assign(new GroupOperationError('RESOURCE_EXHAUSTED', undefined, seconds), { managedWait: true });
 }
 
-export function createRequestLimits(waits) {
+export function createRequestLimits(waits: UnreadWaitStore) {
   // Pending writes follow the Telegram identity across connections to this monitor.
-  const unpersisted = new Map();
-  const pendingWaits = new Map();
+  const unpersisted = new Map<string, Restrictions>();
+  const pendingWaits = new Map<string, number>();
 
-  return function forAccount(userId) {
+  return function forAccount(userId: string) {
     let blockedUntil = 0;
     let restored = false;
-    const restrictions = new Map();
+    const restrictions: Restrictions = new Map();
 
     async function persistWait() {
       const until = pendingWaits.get(userId);
@@ -64,14 +47,14 @@ export function createRequestLimits(waits) {
       return true;
     }
 
-    async function check(method) {
+    async function check(method: string) {
       if (pendingWaits.has(userId)) await persistWait();
       await persistRestrictions();
       if (!restored) {
         const remaining = await waits.remaining(userId);
         blockedUntil = Math.max(blockedUntil, Date.now() + remaining);
       }
-      if (!restored || joinMethods.has(method) || cleanupMethods.has(method)) {
+      if (!restored || shouldRefreshRestrictions(method)) {
         // Another session of this identity can observe a restriction while we are online.
         for (const row of await waits.restrictions?.(userId) ?? []) rememberRestriction(restrictions, row.method, row.reason);
         restored = true;
@@ -82,13 +65,11 @@ export function createRequestLimits(waits) {
       if (remaining > 0) throw waitError(Math.ceil(remaining / 1000));
     }
 
-    async function applyFailure(method, error) {
-      const reason = accountRestriction(error);
-      if (reason) {
-        // FROZEN_PARTICIPANT_MISSING denies one peer, not all reads using this method.
-        const deniedMethod = error.errorMessage === 'FROZEN_PARTICIPANT_MISSING' ? 'account' : method;
-        const pending = unpersisted.get(userId) ?? new Map();
-        rememberRestriction(pending, deniedMethod, reason);
+    async function applyFailure(method: string, error: unknown): Promise<{ failure: unknown; retryAt?: string }> {
+      const restriction = restrictionFor(method, error);
+      if (restriction) {
+        const pending: Restrictions = unpersisted.get(userId) ?? new Map();
+        rememberRestriction(pending, restriction.method, restriction.reason);
         unpersisted.set(userId, pending);
         if (!await persistRestrictions()) {
           logEvent('telegram.limit.failed');

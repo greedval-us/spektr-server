@@ -6,6 +6,23 @@ import { createPool, migrate, saveMatches } from '../src/db/index.js';
 import { createRuleCatalog } from '../src/modules/rules/infrastructure/postgres/rule-catalog.js';
 import { loadStoredRules } from '../src/modules/rules/infrastructure/postgres/rules.js';
 import { compileRules } from '../src/modules/rules/domain/index.js';
+import { ruleCatalogLimits } from '../src/contracts/limits.js';
+
+test('collection names reserve wire space for edits and filters after NFC normalization', async t => {
+  const query = t.mock.fn(async () => ({ rowCount: 1 }));
+  const catalog = createRuleCatalog({ query });
+  const size = ruleCatalogLimits.maxCollectionNameBytes;
+  const name = 'e\u0301'.repeat(size / 2);
+  const versioned = { id: '1', version: '2' };
+  await catalog.saveCollection({ name: ' ' + name + ' ' });
+  await catalog.saveCollection({ ...versioned, name });
+  assert.equal(Buffer.byteLength(query.mock.calls[0].arguments[1][0]), size);
+  for (const identity of [{}, versioned]) {
+    await assert.rejects(catalog.saveCollection({ ...identity, name: name + 'x' }), { code: 'INVALID_ARGUMENT' });
+  }
+  await catalog.saveRule({ kind: 'phrase', value: 'x'.repeat(size + 1) });
+  assert.equal(query.mock.callCount(), 3);
+});
 
 test('rejects invalid rule IDs, text, priorities and page limits before querying PostgreSQL', async () => {
   const catalog = createRuleCatalog({});

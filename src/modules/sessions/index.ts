@@ -1,6 +1,6 @@
 import { listAccountNames } from '../../config/index.js';
 import { createSessionCommands } from './application/service.ts';
-import { sessionFiles } from './infrastructure/files.js';
+import { sessionFiles } from './infrastructure/files.ts';
 import type { Credentials, SessionPorts } from './ports/accounts.ts';
 
 type SessionsConfig = Omit<SessionPorts, 'storage'> & Partial<Credentials> & { directory: string };

@@ -1,4 +1,9 @@
+// @ts-check
+/** @import { RuntimeEntry } from '../../../../telegram/types.ts' */
+/** @import { RecordTelegramError } from '../../ports/telegram-journal.ts' */
 import { Api } from 'teleproto';
+import { isPositiveId } from '../../../../validation.js';
+import { rpcErrorName } from '../../../../telegram/group-errors.js';
 import { invalidSession, MonitorError, stoppingError } from '../../../../telegram/monitor-error.js';
 
 const authorizationErrors = new Set([
@@ -6,6 +11,7 @@ const authorizationErrors = new Set([
   'SESSION_EXPIRED', 'SESSION_REVOKED', 'USER_DEACTIVATED', 'USER_DEACTIVATED_BAN',
 ]);
 
+/** @param {RuntimeEntry} entry @param {{isStopping():boolean, recordError?: RecordTelegramError | undefined}} options */
 export function identifySession(entry, { isStopping, recordError }) {
   async function identify() {
     try {
@@ -14,7 +20,10 @@ export function identifySession(entry, { isStopping, recordError }) {
       return await entry.client.getMe();
     } catch (error) {
       if (!isStopping() && !entry.closing) await recordError?.({ operation: 'connect', accountName: entry.name, error });
-      if (error?.code === 401 || authorizationErrors.has(error?.errorMessage)) throw invalidSession();
+      if (error && typeof error === 'object' && (('code' in error && error.code === 401) ||
+          authorizationErrors.has(rpcErrorName(error)))) {
+        throw invalidSession();
+      }
       throw new MonitorError('UNAVAILABLE', 'Could not reach Telegram to verify this account.');
     }
   }
@@ -22,7 +31,10 @@ export function identifySession(entry, { isStopping, recordError }) {
   return Promise.race([identify(), entry.cancel.promise]);
 }
 
+/** @param {unknown} self */
 export function personalUserId(self) {
-  if (!(self instanceof Api.User) || self.bot || !(self.id > 0n)) throw invalidSession();
-  return String(self.id);
+  if (!(self instanceof Api.User) || self.bot) throw invalidSession();
+  const userId = String(self.id);
+  if (!isPositiveId(userId)) throw invalidSession();
+  return userId;
 }

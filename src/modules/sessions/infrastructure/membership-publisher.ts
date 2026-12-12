@@ -1,18 +1,13 @@
 import type { Pool, PoolClient } from 'pg';
-import { lockSql } from '../../../db/lock-keys.js';
+import { lockMembershipPublication } from '../../../db/membership-lock.ts';
 import { transaction } from '../../../db/pool.js';
-import { coverLinklessTargets } from '../../targets/infrastructure/postgres/linkless-targets.js';
-import { recheckImportedTargets } from '../../targets/infrastructure/postgres/target-coverage.ts';
 import { failure } from '../../../errors.js';
 import { positiveId, requireAccountName } from '../../../request-validation.js';
 import { invalidList, type Membership } from '../domain/membership.ts';
 import type { MembershipPublisher } from '../ports/memberships.ts';
 
-type Notifications = { onMembershipsChanged?: (accountName: string) => Promise<unknown> | void };
-
-export function lockMembershipPublication(client: Pick<PoolClient, 'query'>, accountName: string) {
-  return client.query(`SELECT pg_advisory_xact_lock(${lockSql.snapshot})`, [accountName]);
-}
+export type Notifications = { onMembershipsChanged?: (accountName: string) => Promise<unknown> | void };
+type ApplySnapshot = (client: PoolClient, accountName: string, userId: string) => Promise<void>;
 
 async function writeSnapshot(client: PoolClient, accountName: string, userId: string,
   memberships: readonly Membership[], startedAt: string | null) {
@@ -40,18 +35,8 @@ async function writeSnapshot(client: PoolClient, accountName: string, userId: st
   [accountName, JSON.stringify(memberships)]);
 }
 
-async function wakeApproved(client: PoolClient, accountName: string, userId: string) {
-  // Wake the owner of an accepted request as soon as its new snapshot is
-  // published. The worker serializes the result with removals and aliases.
-  await client.query(`UPDATE telegram_join_targets t SET next_join_at = greatest(now(), a.join_blocked_until)
-    FROM telegram_membership_snapshots s JOIN telegram_memberships m USING (account)
-    JOIN telegram_accounts a ON a.account = s.account AND a.telegram_user_id = s.telegram_user_id
-    WHERE t.account = $1 AND t.status = 'awaiting_approval' AND t.chat_id = m.chat_id
-      AND s.account = t.account AND s.telegram_user_id = $2
-      AND s.scan_started_at >= coalesce(t.approval_requested_at,t.created_at)`, [accountName, userId]);
-}
-
-export function createMembershipPublisher(pool: Pool, { onMembershipsChanged }: Notifications = {}): MembershipPublisher {
+export function createMembershipPublisher(pool: Pool, applySnapshot: ApplySnapshot,
+  { onMembershipsChanged }: Notifications = {}): MembershipPublisher {
   async function identify(accountName: string, userId: string) {
     requireAccountName(accountName, invalidList);
     positiveId(userId, invalidList);
@@ -76,9 +61,7 @@ export function createMembershipPublisher(pool: Pool, { onMembershipsChanged }: 
         WHERE account=$1 AND telegram_user_id=$2 AND last_conflict_exit_at >= $3::timestamptz`,
       [accountName, userId, startedAt])).rowCount) return false;
       await writeSnapshot(client, accountName, userId, memberships, startedAt);
-      await coverLinklessTargets(client, accountName, userId);
-      await wakeApproved(client, accountName, userId);
-      await recheckImportedTargets(client, accountName);
+      await applySnapshot(client, accountName, userId);
       return true;
     });
     if (published) await onMembershipsChanged?.(accountName);

@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import grpc from '@grpc/grpc-js';
 import loader from '@grpc/proto-loader';
 import { createRuleCatalog } from '../src/modules/rules/infrastructure/postgres/rule-catalog.js';
 import { rpcMetadata } from '../src/contracts/transport.js';
+import { sessionHandlers } from '../src/grpc/session-handlers.ts';
+import { writeFrame } from '../src/grpc/stream.js';
 import { startGrpcServer } from '../src/grpc/server.js';
 
 const protoFile = fileURLToPath(new URL('../proto/spektr/v1/telegram_sessions.proto', import.meta.url));
@@ -539,4 +541,27 @@ test('queue management authenticates clients and forwards the membership refresh
   await assert.rejects(rpc('setParticipationChecked', { ...change, enabled: undefined }), { code: grpc.status.INVALID_ARGUMENT });
   assert.equal((await rpc('setParticipationChecked', change)).acceptsJoins, false);
   assert.deepEqual(calls, [['add', '@fixture', true], ['listSession', page], ['participation', 'reader', false, session.userId]]);
+});
+
+test('an RPC cancelled during authorization cannot start a deletion', async () => {
+  const permission = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  let deletions = 0;
+  const service = sessionHandlers({ remove: () => { deletions++; } }, () => permission.promise, {}, TelegramSessions.service);
+  const call = { request: { accountName: 'work', expectedRevision: 'v1' }, cancelled: false };
+  service.deleteSessionChecked(call, reply.resolve);
+  call.cancelled = true;
+  permission.resolve('viewer');
+  assert.equal((await reply.promise).code, grpc.status.CANCELLED);
+  assert.equal(deletions, 0);
+});
+
+test('a stalled gRPC write releases its producer and detaches cancellation listeners', async () => {
+  const call = Object.assign(new EventEmitter(), { write() {} });
+  await assert.rejects(writeFrame(call, {}, 5), { code: 'DEADLINE_EXCEEDED' });
+  assert.equal(call.listenerCount('cancelled'), 0);
+  const frame = writeFrame(call, {});
+  call.emit('cancelled');
+  await assert.rejects(frame, { code: 'CANCELLED' });
+  assert.equal(call.listenerCount('cancelled'), 0);
 });

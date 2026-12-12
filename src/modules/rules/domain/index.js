@@ -1,5 +1,7 @@
+// @ts-check
+/** @import { Rule, CompiledRule } from './rule.ts' */
 import { phraseKey } from '../../../contracts/text.js';
-import { RuleIndex } from './rule-index.js';
+import { RuleIndex } from './rule-index.ts';
 import { russianStem } from './russian-words.ts';
 import { isPositiveId, isRulePriority, MAX_RULE_PRIORITY } from '../../../validation.js';
 
@@ -8,16 +10,17 @@ export { phraseKey };
 const fields = new Set(['kind', 'value', 'priority']);
 const storedFields = new Set([...fields, 'ruleId', 'collectionId', 'collectionName', 'comment']);
 
+/** @param {unknown} input @param {string} label @param {Set<string>} allowedFields @returns {Rule} */
 function normalizeRule(input, label, allowedFields) {
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
       Object.keys(input).some(field => !allowedFields.has(field))) {
     throw new TypeError(`${label} must be an object with kind, value and priority`);
   }
-  const { kind, value, priority } = input;
+  const { kind, value, priority, ruleId, collectionId, collectionName, comment } = /** @type {Record<string, unknown>} */ (input);
   if (kind !== 'phrase' && kind !== 'sender') {
     throw new TypeError(`${label}.kind must be phrase or sender`);
   }
-  if (!isRulePriority(priority)) {
+  if (typeof priority !== 'number' || !isRulePriority(priority)) {
     throw new TypeError(`${label}.priority must be an integer between 0 and ${MAX_RULE_PRIORITY}`);
   }
   if (typeof value !== 'string') {
@@ -30,14 +33,20 @@ function normalizeRule(input, label, allowedFields) {
   if (kind === 'sender' && !isPositiveId(value)) {
     throw new TypeError(`${label}.value must be a positive signed 64-bit decimal ID without leading zeros`);
   }
-  return { ...input, value: canonicalValue };
+  if ((ruleId != null && !isPositiveId(ruleId)) || (collectionId != null && !isPositiveId(collectionId)) ||
+      (collectionName != null && typeof collectionName !== 'string') || (comment != null && typeof comment !== 'string')) {
+    throw new TypeError(`${label} has invalid catalog metadata`);
+  }
+  return { ...input, kind, value: canonicalValue, priority };
 }
 
+/** @param {unknown} rawRules @param {boolean} combineDuplicates @returns {CompiledRule[]} */
 function compileEntries(rawRules, combineDuplicates) {
   if (!Array.isArray(rawRules)) {
     throw new TypeError('Rules must be an array');
   }
 
+  /** @type {Record<Rule['kind'], Map<string, Rule>>} */
   const seen = { phrase: new Map(), sender: new Map() };
   const allowedFields = combineDuplicates ? storedFields : fields;
   const compiled = [];
@@ -65,17 +74,21 @@ function compileEntries(rawRules, combineDuplicates) {
  * Match literal substrings or the start of a Russian word sharing a stem of
  * sufficient length with a single-word rule. Preserve the original text
  * of the earliest match. Sender IDs are always exact strings.
+ * @param {unknown} rawRules
+ * @param {{combineDuplicates?: boolean}} [options]
  */
 export function compileRules(rawRules, { combineDuplicates = false } = {}) {
   const index = new RuleIndex(compileEntries(rawRules, combineDuplicates));
   return Object.assign(index.match, { ruleCount: index.ruleCount });
 }
 
+/** @param {readonly Rule[]} rows */
 export function createCatalogIndex(rows) {
   const index = new RuleIndex(compileEntries(rows, true));
   return {
     get ruleCount() { return index.ruleCount; },
     match: index.match,
+    /** @param {readonly Rule[]} additions */
     append: additions => index.append(compileEntries(additions, true)),
   };
 }

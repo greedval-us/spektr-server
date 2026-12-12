@@ -1,3 +1,4 @@
+import { errorCode } from './errors.js';
 import { once } from 'node:events';
 import { listAccountNames, loadConfig } from './config/index.js';
 import { createPool, migrate } from './db/index.js';
@@ -43,7 +44,8 @@ async function main() {
     await stopped;
   } catch (error) {
     // External clients can embed connection details in error messages.
-    const code = /^[A-Z0-9_]{1,40}$/.test(error.code) ? ` (${error.code})` : '';
+    const key = errorCode(error);
+    const code = key && /^[A-Z0-9_]{1,40}$/.test(key) ? ` (${key})` : '';
     throw new Error(`Ошибка на этапе «${stage}»${code}`);
   } finally {
     stop();

@@ -1,16 +1,22 @@
 import { lockSql } from '../../../../db/lock-keys.js';
+/** @typedef {{client: import('pg').PoolClient, keys: Map<string, () => void>, onLoss: () => void}} LockConnection */
+
 // All active MTProto keys on this server share one PostgreSQL connection.
 // Session-level advisory locks are released by PostgreSQL if that connection dies.
+/** @param {import('pg').Pool} pool */
 export function createSessionKeyLocks(pool) {
+  /** @type {LockConnection | undefined} */
   let connection;
   let tail = Promise.resolve();
 
+  /** @template T @param {() => Promise<T>} operation */
   function serialize(operation) {
     const work = tail.then(operation);
-    tail = work.catch(() => {});
+    tail = work.then(() => {}, () => {});
     return work;
   }
 
+  /** @param {LockConnection} state @param {boolean} [lost] */
   function releaseConnection(state, lost = false) {
     if (connection !== state) return;
     connection = undefined;
@@ -21,6 +27,7 @@ export function createSessionKeyLocks(pool) {
     state.keys.clear();
   }
 
+  /** @param {LockConnection} state @param {string} sql @param {string} key */
   async function query(state, sql, key) {
     try {
       return await state.client.query(sql, [key]);
@@ -30,9 +37,11 @@ export function createSessionKeyLocks(pool) {
     }
   }
 
+  /** @param {string} key @param {() => void} onLost */
   return (key, onLost) => serialize(async () => {
     if (!connection) {
       const client = await pool.connect();
+      /** @type {LockConnection} */
       const state = { client, keys: new Map(), onLoss: () => releaseConnection(state, true) };
       connection = state;
       client.once('error', state.onLoss);
