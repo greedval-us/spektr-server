@@ -246,7 +246,9 @@ test('chat scenarios select exact rule reasons, pause individual peers and survi
   await assert.rejects(assign({ userId: '22' }), { code: 'ABORTED' });
   await assert.rejects(assign({ paused: true, chatIds: [chat.chatId, '-999'] }), { code: 'NOT_FOUND' });
   await assert.rejects(service.remove({ id, version }), { code: 'FAILED_PRECONDITION' });
-  await assert.rejects(catalog.deleteCollection({ id: collectionId }), { code: 'FAILED_PRECONDITION' });
+  const [collection] = (await service.list()).collections;
+  assert.ok(collection.version);
+  await assert.rejects(catalog.deleteCollection(collection), { code: 'FAILED_PRECONDITION' });
   assert.equal((await list({ capture: 'paused' })).memberships.length, 0);
 
   const saved = [];

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { createPool, saveMatches } from '../src/db/index.js';
+import { createPool, migrate, saveMatches } from '../src/db/index.js';
 import { createRuleCatalog } from '../src/db/rule-catalog.js';
 import { loadStoredRules } from '../src/db/rules.js';
 import { compileRules } from '../src/rules/index.js';
@@ -25,6 +25,19 @@ test('rejects invalid rule IDs, text, priorities and page limits before querying
   await assert.rejects(catalog.deleteCollection({ id: '' }), invalid);
 });
 
+test('the losing batch of a deadlock retries confirmed rollbacks in input order', async () => {
+  const inputs = [];
+  const catalog = createRuleCatalog({ async query(sql, params) {
+    if (sql.includes('jsonb_to_recordset')) throw Object.assign(new Error(), { code: '40P01' });
+    inputs.push(params[0]);
+    if (inputs.length === 1) throw Object.assign(new Error(), { code: '23505' });
+    return { rowCount: 1 };
+  } });
+  const rules = ['first', 'second'].map(value => ({ kind: 'phrase', value }));
+  assert.deepEqual(await catalog.importRules({ rules }), { added: 1, duplicates: 1, failedRow: 0, errorCode: '' });
+  assert.deepEqual(inputs, ['first', 'second']);
+});
+
 test('an omitted proto3 priority is stored as zero', async () => {
   let parameters;
   const catalog = createRuleCatalog({ async query(sql, values) {
@@ -33,6 +46,76 @@ test('an omitted proto3 priority is stored as zero', async () => {
   } });
   await catalog.saveRule({ kind: 'sender', value: '42' });
   assert.deepEqual(parameters, ['42', 0, '', null]);
+});
+
+test('editing or deleting catalog entries always requires the observed version', async () => {
+  const catalog = createRuleCatalog({});
+  const rule = { id: '1', kind: 'phrase', value: 'тема' };
+  const collection = { id: '1', name: 'Новости' };
+  for (const [method, item] of [
+    ['saveRule', rule], ['deleteRule', rule], ['saveCollection', collection], ['deleteCollection', collection],
+  ]) {
+    await assert.rejects(catalog[method](item), { code: 'FAILED_PRECONDITION' });
+    await assert.rejects(catalog[method]({ ...item, version: '0' }), { code: 'INVALID_ARGUMENT' });
+  }
+  await assert.rejects(catalog.saveRule({ ...rule, id: '', version: '1' }), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(catalog.saveCollection({ ...collection, id: '', version: '1' }), { code: 'INVALID_ARGUMENT' });
+  assert.deepEqual(await catalog.importRules({ rules: [{ ...rule, id: '', version: '1' }] }),
+    { added: 0, duplicates: 0, failedRow: 1, errorCode: 'INVALID_ARGUMENT' });
+});
+
+test('catalog edits reject stale forms, concurrent changes and reused sender IDs', {
+  skip: !process.env.TEST_DATABASE_URL,
+}, async t => {
+  const url = new URL(process.env.TEST_DATABASE_URL);
+  const schema = 'catalog_' + randomUUID().replaceAll('-', '');
+  const admin = createPool(url.href);
+  url.searchParams.set('options', '-c search_path=' + schema);
+  const pool = createPool(url.href);
+  t.after(async () => {
+    await pool.end();
+    try { await admin.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE'); }
+    finally { await admin.end(); }
+  });
+  await admin.query('CREATE SCHEMA ' + schema);
+  await migrate(pool);
+  const catalog = createRuleCatalog(pool);
+  const stale = { code: 'ABORTED' };
+  await catalog.saveCollection({ name: 'Русский' });
+  const [group] = (await catalog.listRules()).collections;
+  await catalog.saveCollection({ ...group, name: 'Темы' });
+  await assert.rejects(catalog.saveCollection({ ...group, name: 'Новости' }), stale);
+  await assert.rejects(catalog.deleteCollection(group), stale);
+  const sender = { kind: 'sender', value: '42', priority: 1, collectionId: group.id };
+  await catalog.saveRule(sender);
+  const [first] = (await catalog.listRules()).rules;
+  await catalog.saveRule({ ...first, priority: 9 });
+  await assert.rejects(catalog.saveRule({ ...first, comment: 'старый черновик' }), stale);
+  await assert.rejects(catalog.deleteRule(first), stale);
+  const [latest] = (await catalog.listRules()).rules;
+  assert.equal(latest.priority, 9);
+  await catalog.deleteRule(latest);
+  await catalog.saveRule(sender);
+  await assert.rejects(catalog.deleteRule(first), stale);
+  const { rules: [recreated], collections: [renamed] } = await catalog.listRules();
+  await catalog.deleteCollection(renamed);
+  await assert.rejects(catalog.saveRule(recreated), stale);
+  assert.equal((await catalog.listRules()).rules[0].collectionId, '');
+
+  const query = t.mock.fn(pool.query.bind(pool));
+  const batch = createRuleCatalog({ query });
+  const phrase = { kind: 'phrase', value: 'Сеть', priority: 2 };
+  const rows = [phrase, { ...phrase, value: 'сеть', priority: 9 }, { kind: 'sender', value: '19' }];
+  assert.deepEqual(await batch.importRules({ rules: rows }), { added: 2, duplicates: 1, failedRow: 0, errorCode: '' });
+  assert.equal(query.mock.callCount(), 1);
+  const [original] = (await catalog.listRules()).rules;
+  assert.equal(original.value, 'Сеть');
+  assert.equal(original.priority, 2);
+  const writes = await Promise.allSettled([catalog.saveRule({ ...original, priority: 3 }),
+    catalog.saveRule({ ...original, priority: 4 })]);
+  assert.equal(writes.filter(write => write.status === 'fulfilled').length, 1);
+  assert.equal(writes.find(write => write.status === 'rejected').reason.code, 'ABORTED');
+  await assert.rejects(catalog.deleteRule(original), stale);
 });
 
 test('upgrades legacy rules and manages both rule types, collections and empty catalog state', {
@@ -60,6 +143,7 @@ test('upgrades legacy rules and manages both rule types, collections and empty c
       SELECT id, 'phrase', 'Сеть', 3 FROM legacy
     `);
     await pool.query(await migration('019_match_snapshots.sql'));
+    await pool.query(await migration('034_rule_versions.sql'));
     const snapshots = async messageId => (await pool.query(`
       SELECT m.kind, m.value, m.priority, m.rule_id AS "ruleId", m.comment,
              m.collection_id AS "collectionId", m.collection_name AS "collectionName", m.matched_text AS "matchedText"
@@ -71,18 +155,19 @@ test('upgrades legacy rules and manages both rule types, collections and empty c
       collectionId: null, collectionName: null, matchedText: null,
     }]);
     const catalog = createRuleCatalog(pool);
-    const legacy = { id: '1', kind: 'phrase', value: 'Сеть', priority: 0, comment: '', collectionId: '', enabled: false };
+    const legacy = { id: '1', kind: 'phrase', value: 'Сеть', priority: 0, comment: '', collectionId: '', enabled: false, version: '1' };
     assert.deepEqual(await catalog.listRules(), { rules: [legacy], collections: [], total: 1 });
     assert.deepEqual(await loadStoredRules(pool), []);
     await catalog.saveRule({ ...legacy, value: 'Узел', comment: 'старое правило' });
     assert.equal((await catalog.listRules()).rules[0].enabled, false);
-    await catalog.deleteRule(legacy);
+    await catalog.deleteRule((await catalog.listRules()).rules[0]);
     assert.deepEqual(await loadStoredRules(pool), []);
 
     await catalog.saveCollection({ name: '  Новости ' });
     await assert.rejects(catalog.saveCollection({ name: 'НОВОСТИ' }), { code: 'ALREADY_EXISTS' });
-    const [{ id: collectionId }] = (await catalog.listRules()).collections;
-    await catalog.saveCollection({ id: collectionId, name: 'Сигналы' });
+    const [collection] = (await catalog.listRules()).collections;
+    const collectionId = collection.id;
+    await catalog.saveCollection({ ...collection, name: 'Сигналы' });
 
     const phrase = { kind: 'phrase', value: ' Café ', priority: 8, comment: 'Текст\nпояснения', collectionId };
     const sender = { kind: 'sender', value: '9007199254740993', priority: 11, comment: 'Автор' };
@@ -94,16 +179,17 @@ test('upgrades legacy rules and manages both rule types, collections and empty c
     await assert.rejects(catalog.saveRule(sender), { code: 'ALREADY_EXISTS' });
 
     const page = await catalog.listRules({ limit: 1 });
-    const storedSender = { ...sender, id: sender.value, collectionId: '', enabled: true };
-    assert.deepEqual(page, { total: 2, rules: [storedSender], collections: [{ id: collectionId, name: 'Сигналы' }] });
+    const storedSender = { ...sender, id: sender.value, collectionId: '', enabled: true, version: page.rules[0].version };
+    const signals = { id: collectionId, name: 'Сигналы', version: page.collections[0].version };
+    assert.deepEqual(page, { total: 2, rules: [storedSender], collections: [signals] });
     const filtered = await catalog.listRules({ collectionId });
-    const [{ id: phraseId }] = filtered.rules;
+    const [{ id: phraseId, version }] = filtered.rules;
     assert.equal(filtered.total, 1);
-    assert.deepEqual(filtered.rules, [{ ...phrase, id: phraseId, value: 'Café', enabled: true }]);
+    assert.deepEqual(filtered.rules, [{ ...phrase, id: phraseId, version, value: 'Café', enabled: true }]);
     assert.deepEqual((await catalog.listRules({ limit: 1, offset: 1 })).rules, filtered.rules);
     assert.deepEqual(await catalog.listRules({ offset: 5 }), { ...page, rules: [] });
 
-    const editedSender = { ...sender, id: sender.value, value: '9223372036854775807', priority: 5, collectionId };
+    const editedSender = { ...storedSender, value: '9223372036854775807', priority: 5, collectionId };
     await catalog.saveRule(editedSender);
     const rules = await loadStoredRules(pool);
     assert.deepEqual(rules, [
@@ -118,17 +204,17 @@ test('upgrades legacy rules and manages both rule types, collections and empty c
     await capture(rules);
     const original = [{ ...rules[0], matchedText: 'CAFE\u0301' }, { ...rules[1], matchedText: message.senderId }];
     assert.deepEqual(await snapshots(2), original);
-    await catalog.saveCollection({ id: collectionId, name: 'Переименовано' });
-    await catalog.saveRule({ ...phrase, id: phraseId, value: 'café', priority: 99, comment: 'Новая версия' });
+    await catalog.saveCollection({ ...signals, name: 'Переименовано' });
+    await catalog.saveRule({ ...phrase, id: phraseId, version, value: 'café', priority: 99, comment: 'Новая версия' });
     await capture(await loadStoredRules(pool));
     assert.deepEqual(await snapshots(2), original);
     assert.equal((await pool.query('SELECT priority FROM captured_messages WHERE message_id = 2')).rows[0].priority, 8);
     await assert.rejects(catalog.deleteRule(storedSender), { code: 'NOT_FOUND' });
-    await catalog.deleteCollection({ id: collectionId });
-    assert.deepEqual((await catalog.listRules()).rules.map(rule => rule.collectionId), ['', '']);
-    await assert.rejects(catalog.saveRule({ ...phrase, id: phraseId }), { code: 'NOT_FOUND' });
-    await catalog.deleteRule({ kind: 'phrase', id: phraseId });
-    await catalog.deleteRule({ kind: 'sender', id: editedSender.value });
+    await catalog.deleteCollection((await catalog.listRules()).collections[0]);
+    const detached = (await catalog.listRules()).rules;
+    assert.deepEqual(detached.map(rule => rule.collectionId), ['', '']);
+    await assert.rejects(catalog.saveRule({ ...detached[0], collectionId }), { code: 'NOT_FOUND' });
+    for (const rule of detached) await catalog.deleteRule(rule);
     assert.deepEqual(await snapshots(2), original);
     assert.deepEqual(await catalog.listRules(), { rules: [], collections: [], total: 0 });
     assert.deepEqual(await loadStoredRules(pool), []);
