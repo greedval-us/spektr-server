@@ -25,11 +25,13 @@ export function createCleanupStore(pool) {
     let acquired = false;
     const onError = () => { lost = true; };
     client.on('error', onError);
+    client.on('end', onError);
     async function release() {
       try {
         if (!lost && acquired) await client.query(`SELECT pg_advisory_unlock(${accountLock})`, [accountName]);
       } catch { lost = true; }
       client.removeListener('error', onError);
+      client.removeListener('end', onError);
       client.release(lost);
     }
     try {

@@ -29,14 +29,19 @@ export function createDialogCleanup(client, requireActive) {
     }
   }
 
-  async function invoke(request) {
-    requireActive();
-    return client.invoke(request, undefined, telegramRpc);
-  }
-
   async function remove(dialog, topId, check = () => {}) {
     if (dialog.owned || dialog.unsupported) return 'blocked';
     const peer = dialog.inputEntity;
+    function checkDispatch() {
+      check();
+      requireActive();
+    }
+    function invoke(request) {
+      checkDispatch();
+      // The account lock can be lost while a previous request occupies the queue.
+      const send = () => client.invoke(request, undefined, telegramRpc);
+      return client.withDispatchCheck ? client.withDispatchCheck(checkDispatch, send) : send();
+    }
     try {
       if (dialog.kind === 'channel' || dialog.kind === 'supergroup') {
         if (dialog.left) return 'blocked';
@@ -52,7 +57,6 @@ export function createDialogCleanup(client, requireActive) {
       if (topId <= 0) return 'blocked';
       let result;
       do {
-        check();
         result = await invoke(new Api.messages.DeleteHistory({ peer, maxId: topId, revoke: false, justClear: false }));
       } while (result.offset > 0);
       return dialog.kind === 'private' ? 'removed' : 'left';

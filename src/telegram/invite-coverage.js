@@ -1,4 +1,4 @@
-import { joinRetry } from '../config/telegram.js';
+import { telegramConfig } from '../config/telegram.js';
 
 // Per-monitor waits protect read-only probes until the server's persisted wait
 // is visible. Key by Telegram user ID so reconnecting under a name can't reset it.
@@ -35,7 +35,7 @@ export async function discoverInviteOwner({ reference, candidateName, monitor, s
     } catch (error) {
       if (error?.code === 'RESOURCE_EXHAUSTED') {
         const seconds = Number.isSafeInteger(error.retryAfterSeconds) && error.retryAfterSeconds > 0
-          ? error.retryAfterSeconds : joinRetry.defaultFloodWaitSeconds;
+          ? error.retryAfterSeconds : telegramConfig.defaultFloodWaitSeconds;
         const until = error.accountAtCapacity && !onRateLimit ? Infinity : Date.now() + seconds * 1000;
         waits.set(userId, until);
         if (onRateLimit) await onRateLimit(session, error);

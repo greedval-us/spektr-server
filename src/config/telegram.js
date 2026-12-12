@@ -3,6 +3,7 @@ export const telegramConfig = Object.freeze({
   maxConcurrentRestores: 2,
   loginTimeoutMs: 5 * 60_000,
   loginLeaseGraceSeconds: 30,
+  defaultFloodWaitSeconds: 60,
   maxFloodWaitSeconds: 2_147_483_647,
   maxAccountNameLength: 64,
   maxPhoneNumberBytes: 64,
@@ -36,14 +37,12 @@ export const sessionCleanup = Object.freeze({
   previewTtlMs: 10 * 60_000,
   // Each active cleanup holds a pooled PostgreSQL connection for its account lock.
   maxConcurrentJobs: 2,
-  defaultFloodWaitSeconds: 60,
 });
 
 export const joinRetry = Object.freeze({
   approvalPollSeconds: 15 * 60,
   initialDelaySeconds: 15,
   maxDelaySeconds: 3600,
-  defaultFloodWaitSeconds: 60,
 });
 
 export const removalRetry = Object.freeze({
@@ -55,8 +54,9 @@ export const joinWorkerSchedule = Object.freeze({
   reservationSeconds: 60,
   pollMs: 5_000,
   busyPollMs: 1_000,
-  batchSize: 4,
   dispatchGapMs: 10_000,
+  // Only workers explicitly configured with a zero dispatch gap run batches.
+  batchSize: 4,
 });
 export const joinAttemptIntervalSeconds = 75 * 60;
 

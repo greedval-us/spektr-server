@@ -4,7 +4,8 @@ import { failure } from '../errors.js';
 import { positiveId, requireAccountName } from '../request-validation.js';
 import { isNegativeId } from '../validation.js';
 import { transaction } from './pool.js';
-import { coverTarget, recheckImportedTargets } from './target-coverage.js';
+import { coverLinklessTargets } from './linkless-targets.js';
+import { recheckImportedTargets } from './target-coverage.js';
 
 const invalidList = 'Invalid membership list argument.';
 
@@ -52,10 +53,7 @@ export function createMembershipStore(pool, { onMembershipsChanged } = {}) {
           SET title = EXCLUDED.title, username = EXCLUDED.username, kind = EXCLUDED.kind
           WHERE (m.title, m.username, m.kind) IS DISTINCT FROM (EXCLUDED.title, EXCLUDED.username, EXCLUDED.kind)`,
       [accountName, JSON.stringify(memberships)]);
-      const linkless = await client.query(`SELECT t.* FROM telegram_join_targets t
-        JOIN telegram_memberships m ON m.chat_id = t.chat_id AND m.account = $1
-        WHERE t.status = 'needs_invite' ORDER BY t.id`, [accountName]);
-      for (const row of linkless.rows) await coverTarget(client, row, { sessionNames: [accountName] });
+      await coverLinklessTargets(client, accountName, userId);
       // Wake the owner of an accepted request as soon as its new snapshot is
       // published. The worker serializes the result with removals and aliases.
       await client.query(`UPDATE telegram_join_targets t SET next_join_at = greatest(now(), a.join_blocked_until)

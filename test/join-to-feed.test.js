@@ -203,7 +203,8 @@ test('one assigned session joins a group, retries its unread suffix, and serves 
   } });
   const token = randomUUID();
   server = await startGrpcServer({ host: '127.0.0.1', port: 0, token, handlers: {
-    ...sessions, ruleCatalog: createRuleCatalog(pool), matchFeed: createMatchFeed(pool), matchViews: createMatchViews(pool),
+    ...sessions, ruleCatalog: createRuleCatalog(pool, collector.rulesChanged),
+    matchFeed: createMatchFeed(pool), matchViews: createMatchViews(pool),
     async listSessions() { return { sessions: await listSessionInfo(pool, await saved(), monitor.connectedSessions()) }; },
     targets: { ...targets, async add(request) { const added = await targets.add(request); worker.wake(); return added; } },
   } });
@@ -213,7 +214,7 @@ test('one assigned session joins a group, retries its unread suffix, and serves 
   const rpc = (name, request = {}) => promisify(client[name].bind(client))(request, headers, { deadline: Date.now() + 5000 });
   await rpc('saveRule', { kind: 'phrase', value: 'связь', priority: 7 });
   await rpc('saveRule', { kind: 'sender', value: String(sender.id), priority: 5 });
-  await collector.refreshRules();
+  assert.equal(collector.hasRules(), true, 'successful writes activate the matcher before the first poll');
   const data = Buffer.concat([Buffer.from([2, 127, 0, 0, 1, 1, 187]), Buffer.alloc(256, 7)]);
   await writeFile(join(directory, accountName + '.session'), '1' + data.toString('base64'));
   assert.deepEqual(await rpc('connectSession', { accountName }), { accountName, userId: '77' });

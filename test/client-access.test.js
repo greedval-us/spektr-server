@@ -57,8 +57,13 @@ test('enrollment uses a separate public service; only a verified device bearer o
 
 test('enrollment validates inputs before touching storage and non-local listeners require TLS', async () => {
   const access = createClientAccess(null);
-  await assert.rejects(access.request({ proof: 'short' }, 'peer'), { code: 'INVALID_ARGUMENT' });
-  await assert.rejects(access.approve('../invalid'), { code: 'INVALID_ARGUMENT' });
+  for (const proof of ['short', 'a'.repeat(63), 'a'.repeat(65), 'A'.repeat(64), 'z'.repeat(64)]) {
+    await assert.rejects(access.request({ proof }, 'peer'), { code: 'INVALID_ARGUMENT' });
+    await assert.rejects(access.approve('0123ABCD', proof), { code: 'INVALID_ARGUMENT' });
+  }
+  for (const code of ['../invalid', '0123abcD', '0123ABC', '0123ABCDE', '0123ABCG']) {
+    await assert.rejects(access.approve(code), { code: 'INVALID_ARGUMENT' });
+  }
   assert.equal(await access.accepts('not-a-device-token'), false);
   await assert.rejects(grpcConfig({ GRPC_HOST: '0.0.0.0' }, '.'), /TLS/);
   const env = { GRPC_HOST: '0.0.0.0', GRPC_TOKEN: randomBytes(32).toString('hex') };

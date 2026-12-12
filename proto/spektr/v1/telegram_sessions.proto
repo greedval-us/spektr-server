@@ -9,6 +9,9 @@ service TelegramSessions {
   // Check access without enumerating stored sessions or their chats.
   rpc Ping(EmptyRequest) returns (EmptyRequest);
   rpc ListMatches(MatchFeedRequest) returns (MatchFeedPage);
+  // Only when one item or the collection picker exceeds the unary budget.
+  // Append collections and same-ID reasons in order. The last frame carries the cursor.
+  rpc StreamMatch(MatchFeedRequest) returns (stream MatchFeedPage);
   rpc GetMatchUnreadCount(EmptyRequest) returns (MatchUnreadCount);
   rpc MarkMatchesViewed(MatchViewRequest) returns (MatchUnreadCount);
   rpc ListRules(RulePageRequest) returns (RulePage);

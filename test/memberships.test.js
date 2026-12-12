@@ -31,7 +31,81 @@ test('identify waits for invalidation only when it has removed another identityâ
   assert.deepEqual(changes, ['alpha']);
 });
 
+test('publishing many linkless memberships uses a fixed number of queries', async () => {
+  async function count(size) {
+    const rows = Array.from({ length: size }, (_, index) => ({
+      id: String(index + 1), chat_id: String(-1 - index), status: 'needs_invite',
+    }));
+    const chats = rows.map(row => ({ chatId: row.chat_id, title: 'Group', username: '', kind: 'group' }));
+    let queries = 0;
+    const client = {
+      on() {}, off() {}, release() {},
+      async query(sql) {
+        queries++;
+        return { rows: /SELECT t\..*FROM telegram_join_targets t/.test(sql) ? rows : [] };
+      },
+    };
+    const store = createMembershipStore({ connect: async () => client });
+    assert.equal(await store.replace('reader', '17', chats), true);
+    return queries;
+  }
+  assert.equal(await count(500), await count(1));
+});
+
 const databaseUrl = process.env.TEST_DATABASE_URL;
+
+test('a batch of linkless targets respects competing claims, identity and participation', {
+  skip: !databaseUrl && 'Set TEST_DATABASE_URL to run the batch coverage test',
+}, async t => {
+  const schema = 'spektr_linkless_' + randomUUID().replaceAll('-', '');
+  const admin = createPool(databaseUrl);
+  const url = new URL(databaseUrl);
+  url.searchParams.set('options', '-c search_path=' + schema);
+  const pool = createPool(url.toString());
+  t.after(async () => {
+    await pool.end();
+    try { await admin.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE'); } finally { await admin.end(); }
+  });
+  await admin.query('CREATE SCHEMA ' + schema);
+  await migrate(pool);
+  const chats = Array.from({ length: 500 }, (_, i) => ({
+    chatId: String(-1 - i), title: 'Group ' + i, username: '', kind: 'group',
+  }));
+  await pool.query(`INSERT INTO telegram_join_targets (target_kind, target_value, chat_id, status)
+    SELECT 'chat_id', id::text, id, 'needs_invite' FROM generate_series(-501, -1) AS peers(id)`);
+  await pool.query(`INSERT INTO telegram_accounts (account, telegram_user_id, accepts_joins)
+    VALUES ('first', 10, false), ('second', 20, false)`);
+  const store = createMembershipStore(pool);
+  await store.replace('first', '30', chats); // Account name reused by a different identity.
+  await store.replace('other', '20', chats); // Identity already registered under another name.
+  assert.equal((await pool.query("SELECT 1 FROM telegram_join_targets WHERE account IS NOT NULL")).rowCount, 0);
+
+  const client = await pool.connect();
+  const query = client.query.bind(client);
+  let calls = 0;
+  const spy = t.mock.method(client, 'query', async (sql, ...args) => {
+    calls++;
+    if (sql.includes('INSERT INTO telegram_accounts')) {
+      // A different publisher wins one of the targets after the candidate scan.
+      await pool.query("UPDATE telegram_join_targets SET account='second', status='already_member' WHERE chat_id=-1");
+    }
+    return query(sql, ...args);
+  });
+  try {
+    await createMembershipStore({ connect: async () => client }).replace('first', '10', chats);
+    assert.ok(calls < 15, 'query count must be independent of chat count');
+  } finally { spy.mock.restore(); }
+  const { rows } = await pool.query(`SELECT account, status, count(*)::int AS n FROM telegram_join_targets
+    GROUP BY account, status ORDER BY account`);
+  assert.deepEqual(rows, [
+    { account: 'first', status: 'already_member', n: 499 },
+    { account: 'second', status: 'already_member', n: 1 },
+    { account: null, status: 'needs_invite', n: 1 },
+  ]);
+  assert.equal((await pool.query("SELECT 1 FROM telegram_accounts WHERE accepts_joins")).rowCount, 0);
+  await store.replace('late', '40', [{ ...chats[0], chatId: '-501' }]);
+  assert.equal((await pool.query("SELECT account FROM telegram_join_targets WHERE chat_id=-501")).rows[0].account, 'late');
+});
 
 test('membership snapshots reconcile a complete list atomically, page by signed IDs, and isolate identities', {
   skip: !databaseUrl && 'Set TEST_DATABASE_URL to run the PostgreSQL membership test',

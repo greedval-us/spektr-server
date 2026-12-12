@@ -6,6 +6,7 @@ export const networkDefaults = Object.freeze({
 
 export const grpcLimits = Object.freeze({
   maxRequestBytes: 8 * 1024,
+  maxFeedPageBytes: 4 * 1024 * 1024,
   shutdownGraceMs: 2_000,
 });
 

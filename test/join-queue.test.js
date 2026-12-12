@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { setImmediate as flush, setTimeout as delay } from 'node:timers/promises';
+import { joinWorkerSchedule } from '../src/config/telegram.js';
 import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
 import { listSessionInfo, setSessionParticipation } from '../src/db/participation.js';
@@ -34,10 +35,10 @@ test('worker coalesces wake-ups, drains an active operation on stop, and leaves 
   assert.equal(calls, 1);
 });
 
-test('a burst of imports cannot bring forward the next Telegram join dispatch', async t => {
+test('the default worker preserves the dispatch gap despite a burst of imports', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
   const dispatched = [];
-  const worker = createJoinWorker({ dispatchGapMs: 10_000, targets: {
+  const worker = createJoinWorker({ targets: {
     async processNext() { dispatched.push(Date.now()); return true; },
   } });
   t.after(() => worker.stop());
@@ -45,12 +46,31 @@ test('a burst of imports cannot bring forward the next Telegram join dispatch', 
   t.mock.timers.tick(0);
   await flush();
   for (let i = 0; i < 300; i++) worker.wake();
-  t.mock.timers.tick(9999);
+  t.mock.timers.tick(joinWorkerSchedule.dispatchGapMs - 1);
   await flush();
   assert.deepEqual(dispatched, [1000]);
   t.mock.timers.tick(1);
   await flush();
-  assert.deepEqual(dispatched, [1000, 11_000]);
+  assert.deepEqual(dispatched, [1000, 1000 + joinWorkerSchedule.dispatchGapMs]);
+});
+
+test('explicit zero gap drains a bounded batch and yields before continuing', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  let calls = 0;
+  const worker = createJoinWorker({ dispatchGapMs: 0, batchSize: 3, targets: {
+    async processNext() { calls++; return true; },
+  } });
+  t.after(() => worker.stop());
+  worker.start();
+  t.mock.timers.tick(0);
+  await flush();
+  assert.equal(calls, 3);
+  t.mock.timers.tick(joinWorkerSchedule.busyPollMs - 1);
+  await flush();
+  assert.equal(calls, 3);
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(calls, 6);
 });
 
 const databaseUrl = process.env.TEST_DATABASE_URL;

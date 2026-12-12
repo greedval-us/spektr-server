@@ -1,10 +1,44 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { Api } from 'teleproto';
-import { sessionCleanup } from '../src/config/telegram.js';
+import { Api, Logger, TelegramClient } from 'teleproto';
+import { StringSession } from 'teleproto/sessions';
+import { sessionCleanup, telegramConfig } from '../src/config/telegram.js';
 import { createCleanupService } from '../src/sessions/cleanup.js';
 import { createDialogCleanup } from '../src/telegram/cleanup.js';
+import { createRequestScheduler } from '../src/telegram/request-scheduler.js';
+import { ScheduledTelegramClient } from '../src/telegram/scheduled-client.js';
+
+for (const [kind, peer] of [
+  ['private', new Api.InputPeerSelf()],
+  ['group', new Api.InputPeerChat({ chatId: 8n })],
+  ['channel', new Api.InputPeerChannel({ channelId: 9n, accessHash: 5n })],
+]) {
+  test(`a lost cleanup lock cancels a queued ${kind} operation before dispatch`, async t => {
+    const client = new ScheduledTelegramClient(new StringSession(''), 123, 'x'.repeat(32),
+      { baseLogger: new Logger('none') });
+    const send = t.mock.method(TelegramClient.prototype, 'invoke', async () => ({ offset: 0 }));
+    const scheduler = createRequestScheduler({ remaining: async () => 0 }, { globalGapMs: 0, accountGapMs: 0 });
+    const schedule = scheduler('17', new AbortController().signal);
+    const release = Promise.withResolvers();
+    const queued = Promise.withResolvers();
+    const preceding = schedule(() => release.promise, undefined, 'messages.GetDialogs');
+    client.scheduleRequest = (...args) => {
+      queued.resolve();
+      return schedule(...args);
+    };
+    let lost = false;
+    const check = () => { if (lost) throw Object.assign(new Error(), { code: 'UNAVAILABLE' }); };
+    const cleanup = createDialogCleanup(client, () => {});
+    const work = cleanup.remove({ kind, inputEntity: peer }, 30, check);
+    await Promise.race([queued.promise, work.then(() => assert.fail('operation was never queued'))]);
+    lost = true;
+    release.resolve();
+    await preceding;
+    await assert.rejects(work, { code: 'UNAVAILABLE' });
+    assert.equal(send.mock.callCount(), 0);
+  });
+}
 
 test('normal and archived conversations, including Saved Messages, use self-only removal operations', async () => {
   const requests = [];
@@ -118,6 +152,16 @@ test('Telegram flood wait stops immediately and reports the remaining wait inste
   assert.doesNotMatch(result.reason, /private/);
   assert.deepEqual(t.records, []);
   await assert.rejects(t.service.preview({ accountName: 'work' }), { code: 'RESOURCE_EXHAUSTED' });
+});
+
+test('cleanup uses the shared Telegram delay when the server omits the wait duration', async () => {
+  const t = setup();
+  const plan = await t.service.preview({ accountName: 'work' });
+  t.cleanup.remove = async () => { throw Object.assign(new Error(), { code: 'RESOURCE_EXHAUSTED' }); };
+  await t.service.start(plan);
+  await t.finished;
+  const result = await t.service.status({ accountName: 'work', jobId: plan.previewId });
+  assert.equal(result.retryAfterSeconds, telegramConfig.defaultFloodWaitSeconds);
 });
 
 test('cleanup skips changed dialog types and records a permanent failure without stopping the next item', async () => {

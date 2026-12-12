@@ -1,40 +1,10 @@
-import { timingSafeEqual } from 'node:crypto';
-import { lstat, readFile, rename, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
-import { listAccountNames, removingSessionSuffix, sessionSuffix } from '../config/index.js';
-import { writeNewSecret } from '../config/secrets.js';
+import { listAccountNames } from '../config/index.js';
 import { failure } from '../errors.js';
 import { requireAccountName } from '../request-validation.js';
+import { sessionFiles } from './files.js';
 
 function sessionBusy() {
   return Object.assign(failure('FAILED_PRECONDITION'), { participationReason: 'session_busy' });
-}
-
-async function hasFile(path) {
-  try {
-    if (!(await lstat(path)).isFile()) throw failure('FAILED_PRECONDITION');
-    return true;
-  } catch (error) {
-    if (error.code === 'ENOENT') return false;
-    throw error;
-  }
-}
-
-async function readSession(path) {
-  try {
-    if (!await hasFile(path)) return null;
-    return (await readFile(path, 'utf8')).trim();
-  } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  }
-}
-
-async function matchesSession(path, session) {
-  const current = await readSession(path);
-  if (current === null) return false;
-  const left = Buffer.from(current), right = Buffer.from(session);
-  return left.length === right.length && timingSafeEqual(left, right);
 }
 
 export function createSessionService({ directory, apiId, apiHash, authorize, connect, prepareRemoval, removeData, changeParticipation,
@@ -49,12 +19,11 @@ export function createSessionService({ directory, apiId, apiHash, authorize, con
       if (kind === 'create' && previous.kind === 'create') throw failure('ALREADY_EXISTS');
       throw sessionBusy();
     }
-    const path = join(directory, accountName + sessionSuffix);
-    const marker = join(directory, accountName + removingSessionSuffix);
+    const files = sessionFiles(directory, accountName);
     const work = (async () => {
-      const removing = await hasFile(marker);
+      const removing = await files.pendingRemoval();
       if (removing && kind !== 'remove') throw sessionBusy();
-      return perform(path, marker, removing);
+      return perform(files, removing);
     })().finally(() => operations.delete(accountName));
     operations.set(accountName, { kind, work });
     return work;
@@ -65,60 +34,54 @@ export function createSessionService({ directory, apiId, apiHash, authorize, con
   }
 
   async function create({ accountName, phoneNumber, ask, signal }) {
-    return run(accountName, 'create', async (path, marker) => {
+    return run(accountName, 'create', async files => {
       if (typeof phoneNumber !== 'string' || !/^\+[1-9][0-9]{4,14}$/.test(phoneNumber)) {
         throw failure('INVALID_ARGUMENT');
       }
       requireCredentials();
-      if (await hasFile(path)) throw failure('ALREADY_EXISTS');
+      if (await files.exists()) throw failure('ALREADY_EXISTS');
       if (signal.aborted) throw failure('CANCELLED');
       const session = await authorize({ apiId, apiHash, accountName, phoneNumber, ask, signal });
       if (signal.aborted) throw failure('CANCELLED');
+      await files.save(session);
       try {
-        await writeNewSecret(path, session);
-      } catch (error) {
-        if (error.code === 'EEXIST') throw failure('ALREADY_EXISTS');
-        throw error;
-      }
-      try {
-        return await connectCurrent(accountName, session, path, marker);
+        return await connectCurrent(accountName, session, files);
       } catch (error) {
         // Keep the key on transient errors so ConnectSession can retry.
-        if (error.code === 'ALREADY_EXISTS') await unlink(path);
+        if (error.code === 'ALREADY_EXISTS') await files.discard();
         throw error;
       }
     });
   }
 
-  function connectCurrent(name, session, path, marker) {
-    return connect({ name, session, isSaved: async () => !await hasFile(marker) && await matchesSession(path, session) });
+  function connectCurrent(name, session, files) {
+    return connect({ name, session, isSaved: async () => !await files.pendingRemoval() && await files.matches(session) });
   }
 
   async function connectSaved({ accountName }) {
-    return run(accountName, 'connect', async (path, marker) => {
-      const session = await readSession(path);
+    return run(accountName, 'connect', async files => {
+      const session = await files.read();
       if (session === null) throw failure('NOT_FOUND');
       requireCredentials();
-      return connectCurrent(accountName, session, path, marker);
+      return connectCurrent(accountName, session, files);
     });
   }
 
   async function remove({ accountName }) {
-    return run(accountName, 'remove', async (path, marker, removing) => {
-      const source = removing ? marker : path;
-      const session = await readSession(source);
+    return run(accountName, 'remove', async (files, removing) => {
+      const session = await files.read(removing);
       if (session === null) throw failure('NOT_FOUND');
       await prepareRemoval(accountName);
       return withRemovalLock(session, async checkLock => {
-        if (!await matchesSession(source, session) || (!removing && await hasFile(marker))) throw failure('ABORTED');
+        if (!await files.matches(session, removing) || (!removing && await files.pendingRemoval())) throw failure('ABORTED');
         checkLock();
-        if (!removing) await rename(path, marker);
+        if (!removing) await files.markRemoval();
         const remaining = (await listAccountNames(directory)).filter(name => name !== accountName);
         checkLock();
         const counts = await removeData(accountName, remaining);
         // Preserve the marker for recovery if ownership was lost during the database commit.
         checkLock();
-        await unlink(marker);
+        await files.finishRemoval();
         return { accountName, ...counts };
       });
     });
