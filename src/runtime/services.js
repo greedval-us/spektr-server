@@ -8,7 +8,7 @@ import { createMembershipDetailsStore } from '../db/membership-details.js';
 import { createCleanupStore } from '../db/cleanup.js';
 import { listSessionInfo, setSessionParticipation } from '../db/participation.js';
 import { removeSessionData } from '../db/remove-session.js';
-import { loadStoredRules } from '../db/rules.js';
+import { loadStoredRules, readRuleRevision } from '../db/rules.js';
 import { createUnreadWaitStore } from '../db/unread-waits.js';
 import { createTelegramErrorRecorder } from '../db/telegram-errors.js';
 import { createSessionErrorReader } from '../db/session-errors.js';
@@ -26,12 +26,14 @@ import { createGuardedLogin } from '../telegram/login-guard.js';
 import { createTelegramMonitor } from '../telegram/client.js';
 import { createMonitoringRefresh } from './monitoring-refresh.js';
 
-export function createServices(pool, { directory, apiId, apiHash, matchRules }) {
+export function createServices(pool, { directory, apiId, apiHash, matchRules,
+  joinInterval = joinAttemptIntervalSeconds, refreshInterval }) {
   const recordError = createTelegramErrorRecorder(pool);
   const capture = createCaptureService(pool);
   const collector = createMessageCollector({
     capture,
     loadRules: () => loadStoredRules(pool),
+    readRevision: () => readRuleRevision(pool),
     fallbackMatchRules: matchRules,
     saveMessage: (message, matches) => saveMatches(pool, message, matches),
   });
@@ -45,7 +47,7 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules }) 
     onSynchronized: () => worker.wake(),
   });
   const targets = createTargetService({
-    joinAttemptIntervalSeconds,
+    joinAttemptIntervalSeconds: joinInterval,
     onMembershipsChanged: capture.refresh,
     refreshSessionMemberships: memberships.connected,
     pool, monitor, isReadyForAssignment: memberships.isReadyForAssignment,
@@ -112,6 +114,6 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules }) 
       return result;
     };
   }
-  const refresh = createMonitoringRefresh(collector.refreshRules, capture.refresh);
+  const refresh = createMonitoringRefresh(collector.refreshRules, capture.refresh, refreshInterval);
   return { handlers, cleanupStore, sessions, worker, cleanup, monitor, memberships, refresh };
 }

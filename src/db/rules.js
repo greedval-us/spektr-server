@@ -1,3 +1,8 @@
+export async function readRuleRevision(pool) {
+  const { rows } = await pool.query('SELECT revision FROM rule_catalog_state');
+  return rows[0]?.revision ?? null;
+}
+
 export async function loadStoredRules(pool) {
   const { rows } = await pool.query(`
     SELECT rules.kind, rules.value, rules.priority, rules.id AS "ruleId", rules.comment,

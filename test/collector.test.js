@@ -3,6 +3,23 @@ import test from 'node:test';
 import { createMessageCollector } from '../src/collector.js';
 import { compileRules } from '../src/rules/index.js';
 
+test('unchanged revisions skip rule loads and a failed compilation never acknowledges a revision', async () => {
+  let revision = null;
+  let loads = 0;
+  const collector = createMessageCollector({
+    readRevision: async () => revision,
+    loadRules: async () => ++loads === 2 ? [{}] : [],
+  });
+  await collector.refreshRules();
+  await collector.refreshRules();
+  assert.equal(loads, 1);
+  revision = '1';
+  await assert.rejects(collector.refreshRules(), TypeError);
+  await collector.refreshRules();
+  await collector.refreshRules();
+  assert.equal(loads, 3);
+});
+
 test('collects only matches and keeps the previous rule snapshot if a refresh fails', async () => {
   const fallback = { kind: 'phrase', value: 'резерв', priority: 1 };
   const phrase = { kind: 'phrase', value: 'Срочно', priority: 4 };
