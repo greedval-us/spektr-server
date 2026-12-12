@@ -4,7 +4,7 @@ import { Api, Logger, TelegramClient, utils } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
 import { createRequestScheduler } from '../src/telegram/request-scheduler.js';
 import { ScheduledTelegramClient } from '../src/telegram/scheduled-client.js';
-import { createUnreadHistory } from '../src/telegram/unread-history.js';
+import { createUnreadHistory } from '../src/modules/matches/infrastructure/telegram/unread-history.js';
 
 const channel = new Api.Channel({ id: 333n, accessHash: 7n, broadcast: true, hasLink: true, date: 1 });
 const group = new Api.Channel({ id: 777n, accessHash: 8n, megagroup: true, date: 1 });

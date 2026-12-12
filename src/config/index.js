@@ -1,6 +1,7 @@
+import { logEvent } from '../shared/logger.ts';
 import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { isValidAccountName } from '../contracts/telegram.js';
-import { compileRules } from '../rules/index.js';
+import { compileRules } from '../modules/rules/domain/index.js';
 import { networkDefaults, readPort } from './network.js';
 import { joinAttemptIntervalSeconds, telegramConfig } from './telegram.js';
 
@@ -53,7 +54,7 @@ export async function listAccountNames(directory, state = 'saved') {
       const accounts = pending ? removing : saved;
       accounts.add(validateAccountName(file.name.slice(0, -suffix.length)));
     } catch {
-      console.warn('Пропущен файл сессии с недопустимым именем.');
+      logEvent('session.filename.invalid');
     }
   }
   if (state === 'removing') return [...removing];

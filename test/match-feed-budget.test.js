@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { matchFeedConfig } from '../src/config/database.js';
 import { createPool, migrate } from '../src/db/index.js';
-import { createMatchFeed } from '../src/db/match-feed.js';
+import { createMatchFeed } from '../src/modules/matches/infrastructure/postgres/match-feed.js';
 import { streamMatch } from '../src/grpc/match-pages.js';
 
 test('a cancelled write releases the stream cursor even when gRPC skips the callback', { timeout: 2000 }, async () => {

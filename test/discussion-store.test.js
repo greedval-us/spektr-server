@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { createDiscussionStore } from '../src/db/discussion-store.js';
+import { createDiscussionStore } from '../src/modules/matches/infrastructure/postgres/discussion-store.js';
 import { createPool, migrate, saveMatches } from '../src/db/index.js';
 
 test('PostgreSQL persists discussion cursors and enriches previous captures', {
@@ -26,12 +26,14 @@ test('PostgreSQL persists discussion cursors and enriches previous captures', {
       await store.setRotation({ ...other, offsetId: 18 });
       await Promise.all([41, 52, 40].map(cursor => store.advanceThread({ ...thread, cursor })));
       const reopened = createDiscussionStore(pool);
-      assert.equal((await reopened.open(other, initial + 100)).startedAt, initial);
-      assert.equal(await reopened.rotation(other), 18);
-      assert.equal(await reopened.threadCursor(thread), 52);
-      assert.equal(await reopened.threadCursor({ ...thread, postId: 862 }), 0);
+      const state = await reopened.open(other, initial + 100);
+      assert.equal(state.startedAt, initial);
+      assert.equal(state.offsetId, 18);
+      const positions = await reopened.threadCursors({ ...other, postIds: [thread.postId, 862] });
+      assert.equal(positions.get(thread.postId), 52);
+      assert.equal(positions.has(862), false);
       await reopened.setRotation({ ...other, offsetId: 0 });
-      assert.equal(await reopened.rotation(other), 0);
+      assert.equal((await reopened.open(other)).offsetId, 0);
     });
     await t.test('cursor survives reopen, stale workers and changes of channel, group or identity', async () => {
       const store = createDiscussionStore(pool);
@@ -46,7 +48,7 @@ test('PostgreSQL persists discussion cursors and enriches previous captures', {
       await Promise.all([18, 40, 25].map(cursor => store.advance({ ...key, cursor })));
       await store.advance({ ...key, cursor: 5 });
       assert.deepEqual(await createDiscussionStore(pool).open(key), {
-        cursor: 40, startedAt: Date.parse('2026-01-02T00:00:00Z') / 1000,
+        cursor: 40, offsetId: 0, startedAt: Date.parse('2026-01-02T00:00:00Z') / 1000,
       });
       for (const change of [{ userId: '9007199254740992' }, { channelId: '-1000000000102' }, { groupId: '-1000000000501' }]) {
         assert.equal((await store.open({ ...key, ...change })).cursor, 0);

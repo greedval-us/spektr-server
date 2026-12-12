@@ -5,8 +5,8 @@ import { Writable } from 'node:stream';
 import { sessionDirectory, telegramCredentials, validateAccountName } from '../config/index.js';
 import { writeNewSecret } from '../config/secrets.js';
 import { createPool, migrate } from '../db/index.js';
-import { createTelegramErrorRecorder } from '../db/telegram-errors.js';
-import { createGuardedLogin } from '../telegram/login-guard.js';
+import { createTelegramErrorRecorder } from '../modules/sessions/infrastructure/postgres/telegram-errors.js';
+import { createGuardedLogin } from '../modules/sessions/infrastructure/telegram/login-guard.js';
 
 async function login() {
   const name = validateAccountName(process.argv[2]);

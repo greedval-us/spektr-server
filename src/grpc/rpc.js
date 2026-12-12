@@ -1,9 +1,10 @@
+import { participationReasons, rpcMetadata } from '../contracts/transport.js';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import grpc from '@grpc/grpc-js';
 import { rpcErrorMessages } from '../resources/errors.js';
 
 const bearerPrefix = 'Bearer ';
-const participationReasons = new Set(['cleanup_running', 'session_offline', 'identity_conflict', 'session_busy', 'telegram_wait', 'telegram_restricted']);
+
 
 function digest(value) {
   return createHash('sha256').update(value).digest();
@@ -16,9 +17,9 @@ export function rpcError(code) {
 
 export function participationError(error) {
   const reply = rpcError(error?.code);
-  if (reply.code === grpc.status.FAILED_PRECONDITION && participationReasons.has(error?.participationReason)) {
+  if (reply.code === grpc.status.FAILED_PRECONDITION && participationReasons.includes(error?.participationReason)) {
     reply.metadata = new grpc.Metadata();
-    reply.metadata.set('spektr-participation-reason', error.participationReason);
+    reply.metadata.set(rpcMetadata.participation, error.participationReason);
   }
   return reply;
 }

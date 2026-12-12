@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { Api } from 'teleproto';
-import { createCaptureService } from '../src/capture/service.js';
+import { createCaptureService } from '../src/modules/capture/index.ts';
 import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
-import { removeSessionData } from '../src/db/remove-session.js';
+import { removeSessionData } from '../src/modules/sessions/infrastructure/postgres/remove-session.js';
 import { createTargetService } from '../src/db/targets.js';
-import { leaveGroup } from '../src/telegram/leave-group.js';
+import { leaveGroup } from '../src/modules/targets/infrastructure/telegram/leave-group.js';
 
 test('a single departure only leaves the matching group, including archived channels, protecting owners and private dialogs', async () => {
   const client = { async *iterDialogs(options) {

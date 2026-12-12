@@ -5,12 +5,12 @@ import { setImmediate as flush, setTimeout as delay } from 'node:timers/promises
 import { joinWorkerSchedule } from '../src/config/telegram.js';
 import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
-import { listSessionInfo, setSessionParticipation } from '../src/db/participation.js';
+import { listSessionInfo, setSessionParticipation } from '../src/modules/sessions/infrastructure/postgres/participation.js';
 import { createTargetService } from '../src/db/targets.js';
-import { createJoinWorker } from '../src/join-worker.js';
+import { createJoinWorker } from '../src/modules/targets/application/join-worker.js';
 import { Api } from 'teleproto';
 import { RPCMessageToError } from 'teleproto/errors';
-import { createTargetMembership } from '../src/telegram/targets.js';
+import { createTargetMembership } from '../src/modules/targets/infrastructure/telegram/targets.js';
 
 test('worker coalesces wake-ups, drains an active operation on stop, and leaves the queue idle afterwards', async () => {
   const release = Promise.withResolvers();

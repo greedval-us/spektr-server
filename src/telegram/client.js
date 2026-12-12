@@ -1,15 +1,16 @@
+import { logEvent } from '../shared/logger.ts';
 import { Logger, TelegramClient } from 'teleproto';
 import { telegramConfig, telegramRpc } from '../config/telegram.js';
-import { createAccountUpdates } from './account-updates.js';
+import { createAccountUpdates } from '../modules/sessions/infrastructure/telegram/account-updates.js';
 import { invalidSession, MonitorError, stoppingError } from './monitor-error.js';
 import { createRequestScheduler } from './request-scheduler.js';
 import { ScheduledTelegramClient } from './scheduled-client.js';
-import { identifySession, personalUserId } from './session-identity.js';
-import { createSessionKeys, parseSession } from './session-keys.js';
-import { createSessionRegistry } from './session-registry.js';
-import { createTargetAccount } from './target-account.js';
+import { identifySession, personalUserId } from '../modules/sessions/infrastructure/telegram/session-identity.js';
+import { createSessionKeys, parseSession } from '../modules/sessions/infrastructure/telegram/session-keys.js';
+import { createSessionRegistry } from '../modules/sessions/infrastructure/session-registry.ts';
+import { createTargetAccount } from '../modules/targets/infrastructure/telegram/target-account.js';
 
-export { normalizeMessage } from './incoming-messages.js';
+export { normalizeMessage } from '../modules/matches/infrastructure/telegram/incoming-messages.js';
 
 export function createTelegramMonitor(options) {
   const { apiId, apiHash, recordError, acquireKey, unreadWaits, requestSchedule, onMembershipChange } = options;
@@ -30,7 +31,6 @@ export function createTelegramMonitor(options) {
 
   async function activate(entry, isSaved) {
     const { client, name } = entry;
-    const label = JSON.stringify(name);
     try {
       await lockForConnection(entry, isSaved);
       if (isStopping() || entry.closing) throw stoppingError();
@@ -49,10 +49,9 @@ export function createTelegramMonitor(options) {
       }
       updates.start(entry);
       entry.verified.resolve(true);
-      console.info(`Telegram account ${label} connected.`);
+      logEvent('telegram.connected', { accountName: name });
       return Object.freeze({ accountName: name, userId: entry.userId });
     } catch (error) {
-      await close(entry).catch(() => console.warn(`Failed to close Telegram account ${label}.`));
       if (error instanceof MonitorError) throw error;
       throw new MonitorError('UNAVAILABLE', 'Could not activate the Telegram account.');
     }
@@ -90,7 +89,7 @@ export async function startTelegram({ accounts, ...options }) {
   const results = await Promise.allSettled(accounts.map(account => monitor.connect(account)));
   results.forEach((result, index) => {
     if (result.status === 'rejected') {
-      console.warn(`Telegram account ${JSON.stringify(accounts[index].name)} skipped. ${result.reason.message}`);
+      logEvent('telegram.skipped', { accountName: accounts[index].name, code: result.reason?.code });
     }
   });
   if (accounts.length && results.every(result => result.status === 'rejected')) {

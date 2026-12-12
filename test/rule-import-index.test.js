@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { createMessageCollector } from '../src/collector.js';
+import { createMessageCollector } from '../src/modules/matches/application/collector.js';
 import { createPool, migrate } from '../src/db/index.js';
-import { createRuleCatalog } from '../src/db/rule-catalog.js';
-import { loadStoredRules, readRuleRevision } from '../src/db/rules.js';
-import { compileRules, createCatalogIndex } from '../src/rules/index.js';
+import { createRuleCatalog } from '../src/modules/rules/infrastructure/postgres/rule-catalog.js';
+import { loadStoredRules, readRuleRevision } from '../src/modules/rules/infrastructure/postgres/rules.js';
+import { compileRules, createCatalogIndex } from '../src/modules/rules/domain/index.js';
 
 const phrase = (ruleId, value) => ({ kind: 'phrase', ruleId, value, priority: 1, collectionId: '7' });
 

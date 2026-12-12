@@ -4,7 +4,7 @@ import { Api, TelegramClient } from 'teleproto';
 import { FloodWaitError, RPCMessageToError } from 'teleproto/errors';
 import { BinaryReader } from 'teleproto/extensions';
 import { createTelegramMonitor } from '../src/telegram/client.js';
-import { createTargetMembership } from '../src/telegram/targets.js';
+import { createTargetMembership } from '../src/modules/targets/infrastructure/telegram/targets.js';
 
 const username = { kind: 'username', value: 'publicgroup' };
 const invite = { kind: 'invite_hash', value: 'A_b-C' };

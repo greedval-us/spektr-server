@@ -3,7 +3,7 @@ import test from 'node:test';
 import { Api, TelegramClient } from 'teleproto';
 import { FloodWaitError, PhoneCodeInvalidError, PhoneNumberInvalidError } from 'teleproto/errors';
 import { StringSession } from 'teleproto/sessions';
-import { authorizeTelegram } from '../src/telegram/authorize.js';
+import { authorizeTelegram } from '../src/modules/sessions/infrastructure/telegram/authorize.js';
 
 const options = { apiId: 12345, apiHash: 'a'.repeat(32), phoneNumber: '+15550100123' };
 
@@ -29,6 +29,20 @@ test('asks for Telegram challenges and returns the saved session after sign-in',
   assert.equal(destroy.mock.callCount(), 1);
 });
 
+test('a Telegram signup response stops before registration without parsing SDK messages', async t => {
+  const rpc = t.mock.method(TelegramClient.prototype, 'invoke', async request => {
+    assert.ok(request instanceof Api.auth.SendCode);
+    return new Api.auth.SentCodeSuccess({ authorization: new Api.auth.AuthorizationSignUpRequired({}) });
+  });
+  t.mock.method(TelegramClient.prototype, 'start', function (params) {
+    return this.signInUser(options, params);
+  });
+  t.mock.method(TelegramClient.prototype, 'destroy', async () => {});
+  await assert.rejects(authorizeTelegram({ ...options, ask: assert.fail }),
+    { code: 'FAILED_PRECONDITION', loginReason: 'unregistered' });
+  assert.equal(rpc.mock.callCount(), 1);
+});
+
 test('classifies Telegram errors and hides raw request and transport details', async t => {
   const cases = [
     [new PhoneNumberInvalidError({ request: { className: 'secret' } }), 'INVALID_ARGUMENT'],
@@ -40,7 +54,7 @@ test('classifies Telegram errors and hides raw request and transport details', a
     [{ errorMessage: 'PEER_FLOOD', code: 400 }, 'PERMISSION_DENIED'],
     [new FloodWaitError({ capture: '17', request: { className: 'secret' } }), 'RESOURCE_EXHAUSTED'],
     [{ errorMessage: 'PHONE_NUMBER_UNOCCUPIED' }, 'FAILED_PRECONDITION'],
-    [new Error('No account is registered with this phone number: secret'), 'FAILED_PRECONDITION'],
+    [new Error('No account is registered with this phone number: secret'), 'UNAVAILABLE'],
     [new Error('secret transport error'), 'UNAVAILABLE'],
   ];
   const destroy = t.mock.method(TelegramClient.prototype, 'destroy', async () => {});

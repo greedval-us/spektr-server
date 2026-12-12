@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SessionOperations } from '../src/sessions/operations.js';
+import { SessionOperations } from '../src/modules/sessions/application/operations.ts';
 
 test('only identical removals share work, and failure releases just that account', async () => {
   const gate = Promise.withResolvers();

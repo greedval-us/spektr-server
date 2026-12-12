@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Api } from 'teleproto';
-import { createDiscussionResolver } from '../src/telegram/discussion-origin.js';
+import { createDiscussionResolver } from '../src/modules/matches/infrastructure/telegram/discussion-origin.js';
 
 const group = new Api.PeerChannel({ channelId: 2000000010n });
 const channel = new Api.PeerChannel({ channelId: 2000000020n });

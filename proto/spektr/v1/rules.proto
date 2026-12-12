@@ -8,6 +8,9 @@ message RulePageRequest {
   string collection_id = 3;
   // Send an empty string to request the first versioned collection list.
   optional string known_collections_version = 4;
+  // Present (empty for the first page) opts into revision-checked keyset pages
+  // and bounded directory reads. Omit for legacy offset pagination.
+  optional string cursor = 5;
 }
 
 // Leave id and version empty on create. Edits and deletes must include
@@ -70,4 +73,5 @@ message RulePage {
   uint32 total = 3;
   // When equal to the supplied version, the client keeps its existing list.
   optional string collections_version = 4;
+  optional string next_cursor = 5;
 }

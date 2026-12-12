@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createPool, migrate } from '../src/db/index.js';
-import { loadStoredRules, readRuleRevision } from '../src/db/rules.js';
-import { compileRules } from '../src/rules/index.js';
+import { loadStoredRules, readRuleRevision } from '../src/modules/rules/infrastructure/postgres/rules.js';
+import { compileRules } from '../src/modules/rules/domain/index.js';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 

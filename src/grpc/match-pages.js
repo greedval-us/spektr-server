@@ -6,15 +6,15 @@ import { rpcError } from './rpc.js';
 // Repeated fields are encoded independently, including the length of each
 // observation. Count complete entries only, reserving the exact cursor size.
 export function boundedPage(page, serialize, budget = grpcLimits.maxFeedPageBytes) {
-  const { items = [], collections } = page;
-  let bytes = serialize({ collections }).length;
+  const { items = [], collections, collectionsVersion } = page;
+  let bytes = serialize({ collections, collectionsVersion }).length;
   if (bytes > budget) throw failure('OUT_OF_RANGE');
   for (const [index, item] of items.entries()) {
     bytes += serialize({ items: [item] }).length;
     const nextBeforeId = index + 1 === items.length ? page.nextBeforeId : item.id;
     if (bytes + serialize({ nextBeforeId }).length > budget) {
       if (!index) throw failure('OUT_OF_RANGE');
-      return { collections, items: items.slice(0, index), nextBeforeId: items[index - 1].id };
+      return { ...page, items: items.slice(0, index), nextBeforeId: items[index - 1].id };
     }
   }
   return page;
@@ -55,7 +55,9 @@ export function streamMatch(authorize, feed, serialize) {
     try {
       const viewer = await authorize(call);
       if (call.cancelled) return;
+      let collectionsVersion;
       async function send(batch) {
+        if (batch.collectionsVersion) collectionsVersion = batch.collectionsVersion;
         for (const frame of frames(batch, serialize)) await writeFrame(call, frame);
       }
       let nextBeforeId;
@@ -65,7 +67,8 @@ export function streamMatch(authorize, feed, serialize) {
         await send(page);
         nextBeforeId = page.nextBeforeId;
       }
-      await writeFrame(call, { nextBeforeId });
+      // Only a complete stream may publish a new client-side label cache.
+      await writeFrame(call, { nextBeforeId, collectionsVersion });
       call.end();
     } catch (error) {
       if (!call.cancelled) call.emit('error', rpcError(error?.code));

@@ -1,5 +1,6 @@
+import { logEvent } from '../shared/logger.ts';
 import { effectiveFloodWaitSeconds } from './flood-wait.js';
-import { accountRestriction, floodWait, GroupOperationError, safeError } from './group-errors.js';
+import { accountRestriction, floodWait, GroupOperationError, safeError } from '../modules/targets/infrastructure/telegram/group-errors.js';
 
 const joinMethods = new Set(['channels.JoinChannel', 'messages.ImportChatInvite']);
 const cleanupMethods = new Set(['channels.LeaveChannel', 'messages.DeleteChatUser', 'messages.DeleteHistory']);
@@ -45,7 +46,7 @@ export function createRequestLimits(waits) {
         if (pendingWaits.get(userId) === until) pendingWaits.delete(userId);
         return stored?.retryAt;
       } catch {
-        console.warn('Не удалось сохранить паузу Telegram. Повторим запись при следующем запросе.');
+        logEvent('telegram.wait.failed');
       }
     }
 
@@ -90,7 +91,7 @@ export function createRequestLimits(waits) {
         rememberRestriction(pending, deniedMethod, reason);
         unpersisted.set(userId, pending);
         if (!await persistRestrictions()) {
-          console.warn('Не удалось сохранить ограничение Telegram. Сервер повторит запись при следующем запросе.');
+          logEvent('telegram.limit.failed');
         }
         return { failure: safeError(error) };
       }

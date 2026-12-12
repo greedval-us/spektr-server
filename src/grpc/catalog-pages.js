@@ -26,7 +26,7 @@ export function* catalogFrames(page, serialize, budget = grpcLimits.maxFeedPageB
   yield frame;
 }
 
-export function catalogEndpoint(authorize, read, serialize) {
+export function catalogEndpoint(authorize, read, serialize, streamSnapshot) {
   return {
     async list(request) {
       const page = await read(request);
@@ -37,8 +37,11 @@ export function catalogEndpoint(authorize, read, serialize) {
       try {
         await authorize(call);
         if (call.cancelled) return;
-        const page = await read(call.request);
-        for (const frame of catalogFrames(page, serialize)) await writeFrame(call, frame);
+        const send = async page => {
+          for (const frame of catalogFrames(page, serialize)) await writeFrame(call, frame);
+        };
+        if (streamSnapshot) await streamSnapshot(call.request, send);
+        else await send(await read(call.request));
         call.end();
       } catch (error) {
         if (!call.cancelled) call.emit('error', rpcError(error?.code));

@@ -1,11 +1,12 @@
+import { cleanupReply } from '../src/grpc/cleanup.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { Api, Logger, TelegramClient } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
 import { sessionCleanup, telegramConfig } from '../src/config/telegram.js';
-import { createCleanupService } from '../src/sessions/cleanup.js';
-import { createDialogCleanup } from '../src/telegram/cleanup.js';
+import { createCleanupService } from '../src/modules/sessions/application/cleanup.js';
+import { createDialogCleanup } from '../src/modules/sessions/infrastructure/telegram/cleanup.js';
 import { createRequestScheduler } from '../src/telegram/request-scheduler.js';
 import { ScheduledTelegramClient } from '../src/telegram/scheduled-client.js';
 
@@ -149,7 +150,13 @@ test('Telegram flood wait stops immediately and reports the remaining wait inste
   assert.equal(result.status, 'partial');
   assert.equal(result.retryAfterSeconds, 88);
   assert.equal(result.live, null);
-  assert.doesNotMatch(result.reason, /private/);
+  assert.equal(result.reason, 'rate_limited');
+  const reply = cleanupReply(result);
+  assert.equal(reply.reasonCode, 'rate_limited');
+  assert.match(reply.reason, /Telegram/);
+  assert.doesNotMatch(reply.reason, /private/);
+  const legacy = { reason: 'Обновите список групп.' };
+  assert.deepEqual(cleanupReply(legacy), legacy);
   assert.deepEqual(t.records, []);
   await assert.rejects(t.service.preview({ accountName: 'work' }), { code: 'RESOURCE_EXHAUSTED' });
 });

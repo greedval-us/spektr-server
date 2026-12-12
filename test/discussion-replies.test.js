@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Api, utils } from 'teleproto';
-import { createAccountUpdates } from '../src/telegram/account-updates.js';
-import { createDiscussionUpdates } from '../src/telegram/discussion-updates.js';
-import { createMessageHandler } from '../src/telegram/incoming-messages.js';
-import { readUnreadPage } from '../src/telegram/unread-pages.js';
+import { createAccountUpdates } from '../src/modules/sessions/infrastructure/telegram/account-updates.js';
+import { createDiscussionUpdates } from '../src/modules/matches/infrastructure/telegram/discussion-updates.js';
+import { createMessageHandler } from '../src/modules/matches/infrastructure/telegram/incoming-messages.js';
+import { readUnreadPage } from '../src/modules/matches/infrastructure/telegram/unread-pages.js';
 import { discussionSchedule } from '../src/config/telegram.js';
 
 const chat = new Api.Channel({ id: 777n, accessHash: 7n, date: 10, megagroup: true, hasLink: true });

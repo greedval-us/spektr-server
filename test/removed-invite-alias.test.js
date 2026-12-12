@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
-import { reconcileRemovedJoin } from '../src/db/target-removals/reconciliation.js';
+import { reconcileRemovedJoin } from '../src/modules/targets/infrastructure/postgres/target-removals/reconciliation.js';
 import { createTargetService } from '../src/db/targets.js';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;

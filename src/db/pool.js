@@ -1,9 +1,11 @@
+import { logEvent } from '../shared/logger.ts';
 import pg from 'pg';
 import { databaseTimeouts } from '../config/database.js';
+import { transactionOnClient } from './transaction-on-client.ts';
 
 export function createPool(connectionString) {
   const pool = new pg.Pool({ connectionString, connectionTimeoutMillis: databaseTimeouts.connectionMs });
-  pool.on('error', () => console.error('Потеряно свободное соединение с PostgreSQL'));
+  pool.on('error', () => logEvent('database.idle.lost'));
   return pool;
 }
 
@@ -18,21 +20,22 @@ export async function transaction(pool, action) {
   client.on('error', onLoss);
   client.on('end', onLoss);
   let discard = false;
-  try {
-    await client.query('BEGIN');
-    if (connectionError) throw connectionError;
-    const result = await action(client);
-    if (connectionError) throw connectionError;
-    await client.query('COMMIT');
-    return result;
-  } catch (error) {
+  async function guarded(run) {
     if (connectionError) throw connectionError;
     try {
-      await client.query('ROLLBACK');
-    } catch {
-      discard = true;
+      const result = await run();
+      if (connectionError) throw connectionError;
+      return result;
+    } catch (error) {
+      throw connectionError ?? error;
     }
-    throw error;
+  }
+  const connection = {
+    query: sql => guarded(() => client.query(sql)),
+    discard() { discard = true; },
+  };
+  try {
+    return await transactionOnClient(connection, () => guarded(() => action(client)));
   } finally {
     client.off('error', onLoss);
     client.off('end', onLoss);

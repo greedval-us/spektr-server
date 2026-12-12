@@ -5,7 +5,7 @@ import { Api, TelegramClient } from 'teleproto';
 import { FloodWaitError, RPCMessageToError } from 'teleproto/errors';
 import { createPool, migrate } from '../src/db/index.js';
 import { createTelegramMonitor } from '../src/telegram/client.js';
-import { createTelegramErrorRecorder } from '../src/db/telegram-errors.js';
+import { createTelegramErrorRecorder } from '../src/modules/sessions/infrastructure/postgres/telegram-errors.js';
 
 const request = new Api.messages.ImportChatInvite({ hash: 'private-invite' });
 const flood = () => RPCMessageToError({ errorCode: 420, errorMessage: 'FLOOD_WAIT_159' }, request);

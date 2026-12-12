@@ -1,3 +1,4 @@
+import { logEvent } from '../shared/logger.ts';
 import { telegramConfig } from '../config/telegram.js';
 
 export async function restoreAccounts(accounts, sessions, signal) {
@@ -8,7 +9,7 @@ export async function restoreAccounts(accounts, sessions, signal) {
       try {
         await sessions.connect({ accountName });
       } catch (error) {
-        if (!signal.aborted) console.warn(`Не удалось подключить ${accountName} (${error.code ?? 'UNAVAILABLE'})`);
+        if (!signal.aborted) logEvent('session.restore.failed', { accountName, code: error?.code });
       }
     }
   }

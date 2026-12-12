@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { isNegativeId } from '../src/validation.js';
-import { positiveId, requireAccountName, requireChatId } from '../src/targets/model.js';
+import { positiveId, requireAccountName, requireChatId } from '../src/request-validation.js';
 
 test('chat IDs must be canonical negative int64 strings, including the exact minimum', () => {
   for (const id of ['-1', '-9007199254740993', '-9223372036854775808']) {

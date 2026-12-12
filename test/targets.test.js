@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createPool, migrate } from '../src/db/index.js';
 import { createTargetService, parseTargetReference } from '../src/db/targets.js';
-import { formatInviteLink } from '../src/telegram/target-reference.js';
+import { formatInviteLink } from '../src/modules/targets/domain/reference.ts';
 
 test('normalizes Telegram public links and retains case in private invitations', () => {
   for (const reference of ['@Public_News', ' https://t.me/Public_News/ ', 't.me/Public_News', 'http://telegram.me/Public_News',

@@ -1,3 +1,4 @@
+import { logEvent } from '../shared/logger.ts';
 import { ruleRefreshIntervalMs } from '../config/index.js';
 
 export function createMonitoringRefresh(refreshRules, refreshPolicies, interval = ruleRefreshIntervalMs) {
@@ -15,7 +16,7 @@ export function createMonitoringRefresh(refreshRules, refreshPolicies, interval 
       await reload();
       timer = setInterval(() => {
         pending ??= reload().catch(() => {
-          console.warn('Не удалось обновить правила или сценарии сбора. Повторим попытку при следующей проверке.');
+          logEvent('monitoring.refresh.failed');
         }).finally(() => { pending = undefined; });
       }, interval);
       timer.unref();

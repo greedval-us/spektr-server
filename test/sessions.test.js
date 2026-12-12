@@ -3,8 +3,8 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createSessionService } from '../src/sessions/service.js';
-import { sessionFiles, SessionCatalog } from '../src/sessions/files.js';
+import { createSessionService } from '../src/modules/sessions/index.ts';
+import { sessionFiles, SessionCatalog } from '../src/modules/sessions/infrastructure/files.js';
 import { listAccountNames, removingSessionSuffix, sessionSuffix } from '../src/config/index.js';
 import { grpcToken } from '../src/config/secrets.js';
 

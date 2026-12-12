@@ -1,3 +1,4 @@
+import { loginReasons, rpcMetadata } from '../contracts/transport.js';
 import grpc from '@grpc/grpc-js';
 import { telegramConfig } from '../config/telegram.js';
 import { validFloodWaitSeconds } from '../telegram/flood-wait.js';
@@ -16,7 +17,7 @@ function startLogin(call, handlers, activeLogins, challengeKinds) {
     activeLogins.delete(fail);
   }
 
-  function fail(code, retryAfterSeconds) {
+  function fail(code, retryAfterSeconds, reason) {
     if (finished) return;
     finish();
     const error = Object.assign(new Error('Login interrupted.'), { code });
@@ -27,7 +28,10 @@ function startLogin(call, handlers, activeLogins, challengeKinds) {
       const reply = rpcError(code);
       if (code === 'RESOURCE_EXHAUSTED' && validFloodWaitSeconds(retryAfterSeconds) && retryAfterSeconds > 0) {
         reply.metadata = new grpc.Metadata();
-        reply.metadata.set('spektr-retry-after-seconds', String(retryAfterSeconds));
+        reply.metadata.set(rpcMetadata.retryAfter, String(retryAfterSeconds));
+      } else if (Object.hasOwn(loginReasons, reason) && loginReasons[reason] === code) {
+        reply.metadata = new grpc.Metadata();
+        reply.metadata.set(rpcMetadata.login, reason);
       }
       call.emit('error', reply);
     }
@@ -56,7 +60,7 @@ function startLogin(call, handlers, activeLogins, challengeKinds) {
       finish();
       call.end();
     } catch (error) {
-      fail(error?.code, error?.retryAfterSeconds);
+      fail(error?.code, error?.retryAfterSeconds, error?.loginReason);
     }
   }
 

@@ -9,6 +9,8 @@ message MatchFeedRequest {
   string min_priority = 4;
   string before_id = 5;
   uint32 limit = 6;
+  // Send the labels revision previously returned on this channel, or empty to opt in.
+  string known_collections_version = 7;
 }
 
 message MatchReason {
@@ -48,4 +50,6 @@ message MatchFeedPage {
   repeated MatchObservation items = 1;
   string next_before_id = 2;
   repeated string collections = 3;
+  // A matching revision permits omitting the labels. StreamMatch publishes it in the final frame.
+  string collections_version = 4;
 }

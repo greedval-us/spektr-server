@@ -11,7 +11,7 @@ import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
 import { createTargetService } from '../src/db/targets.js';
 import { startGrpcServer } from '../src/grpc/server.js';
-import { createTargetMembership } from '../src/telegram/targets.js';
+import { createTargetMembership } from '../src/modules/targets/infrastructure/telegram/targets.js';
 
 const proto = fileURLToPath(new URL('../proto/spektr/v1/telegram_sessions.proto', import.meta.url));
 const { TelegramSessions } = grpc.loadPackageDefinition(loader.loadSync(proto)).spektr.v1;

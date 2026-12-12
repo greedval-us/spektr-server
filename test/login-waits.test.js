@@ -3,8 +3,8 @@ import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createGuardedLogin } from '../src/telegram/login-guard.js';
-import { LoginWaitStore } from '../src/telegram/login-waits.js';
+import { createGuardedLogin } from '../src/modules/sessions/infrastructure/telegram/login-guard.js';
+import { LoginWaitStore } from '../src/modules/sessions/infrastructure/telegram/login-waits.js';
 
 async function temporaryDirectory(t) {
   const directory = await mkdtemp(join(tmpdir(), 'spektr-waits-'));

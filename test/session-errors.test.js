@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createPool, migrate } from '../src/db/index.js';
-import { removeSessionData } from '../src/db/remove-session.js';
-import { createSessionErrorReader } from '../src/db/session-errors.js';
+import { removeSessionData } from '../src/modules/sessions/infrastructure/postgres/remove-session.js';
+import { createSessionErrorReader } from '../src/modules/sessions/infrastructure/postgres/session-errors.js';
 
 test('rejects invalid journal scope and cursor before reading the database', async () => {
   const list = createSessionErrorReader({}, { listNames: async () => ['work'], onlineId: () => undefined });

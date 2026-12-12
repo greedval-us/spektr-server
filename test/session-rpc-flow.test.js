@@ -9,8 +9,8 @@ import loader from '@grpc/proto-loader';
 import { Api, TelegramClient } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
 import { startGrpcServer } from '../src/grpc/server.js';
-import { createSessionService } from '../src/sessions/service.js';
-import { authorizeTelegram } from '../src/telegram/authorize.js';
+import { createSessionService } from '../src/modules/sessions/index.ts';
+import { authorizeTelegram } from '../src/modules/sessions/infrastructure/telegram/authorize.js';
 import { createTelegramMonitor } from '../src/telegram/client.js';
 
 const proto = fileURLToPath(new URL('../proto/spektr/v1/telegram_sessions.proto', import.meta.url));

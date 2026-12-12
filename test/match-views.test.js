@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createPool, migrate, saveMatches } from '../src/db/index.js';
-import { createMatchFeed } from '../src/db/match-feed.js';
-import { createMatchViews } from '../src/db/match-views.js';
+import { createMatchFeed } from '../src/modules/matches/infrastructure/postgres/match-feed.js';
+import { createMatchViews } from '../src/modules/matches/infrastructure/postgres/match-views.js';
 
 test('rejects malformed view batches and capture IDs before querying', async () => {
   const views = createMatchViews({});

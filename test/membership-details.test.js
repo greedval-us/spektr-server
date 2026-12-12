@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Api, utils } from 'teleproto';
-import { createMembershipDetailsStore } from '../src/db/membership-details.js';
-import { createMembershipService } from '../src/session-memberships.js';
-import { readMembershipDetails } from '../src/telegram/membership-details.js';
+import { createMembershipDetailsStore } from '../src/modules/sessions/infrastructure/postgres/membership-details.js';
+import { createMembershipService } from '../src/modules/sessions/memberships.js';
+import { readMembershipDetails } from '../src/modules/sessions/infrastructure/telegram/membership-details.js';
 
 const membership = { chatId: '-10039', username: 'musicclub', title: 'Music Club', kind: 'group' };
 

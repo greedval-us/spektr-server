@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
-import { startUnreadReader } from '../src/telegram/unread-reader.js';
-import { createUnreadWaitStore } from '../src/db/unread-waits.js';
+import { startUnreadReader } from '../src/modules/matches/infrastructure/telegram/unread-reader.js';
+import { createUnreadWaitStore } from '../src/modules/matches/infrastructure/postgres/unread-waits.js';
 import { createPool, migrate } from '../src/db/index.js';
 import { randomUUID } from 'node:crypto';
 
