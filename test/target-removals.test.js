@@ -5,6 +5,10 @@ import { Api } from 'teleproto';
 import { createCaptureService } from '../src/modules/capture/index.ts';
 import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
+import { isCovered, isScheduled, isRemovalResult, targetStatus } from '../src/contracts/targets.js';
+import { lockSql } from '../src/db/lock-keys.js';
+import { processTargetRemoval } from '../src/modules/targets/infrastructure/queue-maintenance.ts';
+import { planDeparture } from '../src/modules/targets/domain/removal-policy.ts';
 import { removeSessionData } from '../src/modules/sessions/infrastructure/postgres/remove-session.js';
 import { createTargetService } from '../src/db/targets.js';
 import { leaveGroup } from '../src/modules/targets/infrastructure/telegram/leave-group.js';
@@ -31,9 +35,28 @@ test('a single departure only leaves the matching group, including archived chan
   assert(requests[0].userId instanceof Api.InputUserSelf);
 });
 
-test('removing a target cancels only its aliases, waits for Telegram and invalidates stale membership scans', {
+const database = {
   skip: !process.env.TEST_DATABASE_URL && 'Set TEST_DATABASE_URL to run the PostgreSQL target removal tests',
-}, async t => {
+};
+
+test('a departure is planned only for owned targets with evidence or an unresolved join', () => {
+  const row = { account: 'reader', status: 'assigned', chat_id: null };
+  const waiting = { status: 'awaiting_approval', approval_check_failed: false };
+  const failed = { status: 'failed', approval_check_failed: true };
+  const confirmed = { status: 'already_member', approval_check_failed: false };
+  const check = { account: 'reader', checkApproval: true };
+  const leave = { account: 'reader', checkApproval: false };
+  assert.equal(planDeparture(row, [], false), null);
+  assert.equal(planDeparture({ ...row, account: null }, [confirmed], true), null);
+  assert.equal(planDeparture({ ...row, status: 'failed' }, [], false), null);
+  assert.deepEqual(planDeparture({ ...row, status: 'failed', chat_id: '-7' }, [], false), leave);
+  assert.deepEqual(planDeparture(row, [waiting], false), check);
+  assert.deepEqual(planDeparture(row, [failed], false), check);
+  assert.deepEqual(planDeparture(row, [waiting, confirmed], false), leave);
+  assert.deepEqual(planDeparture(row, [waiting], true), leave);
+});
+
+async function databaseFor(t) {
   const schema = 'test_remove_target_' + randomUUID().replaceAll('-', '');
   const admin = createPool(process.env.TEST_DATABASE_URL);
   await admin.query('CREATE SCHEMA ' + schema);
@@ -45,6 +68,65 @@ test('removing a target cancels only its aliases, waits for Telegram and invalid
     try { await admin.query('DROP SCHEMA ' + schema + ' CASCADE'); } finally { await admin.end(); }
   });
   await migrate(pool);
+  return pool;
+}
+
+test('session page SQL agrees with the public waiting and joined status predicates', database, async t => {
+  const pool = await databaseFor(t);
+  const accountName = 'reader';
+  const targets = createTargetService({ pool });
+  await pool.query('INSERT INTO telegram_accounts (account, telegram_user_id) VALUES ($1, 11)', [accountName]);
+  const assigned = [];
+  for (const [index, status] of Object.values(targetStatus).entries()) {
+    if (isRemovalResult(status)) continue;
+    // Pending and linkless targets cannot have an owner until assigned.
+    const owner = [targetStatus.pending, targetStatus.needsInvite].includes(status) ? null : accountName;
+    const chat = String(-100 - index);
+    const linkless = status === targetStatus.needsInvite;
+    await pool.query(`INSERT INTO telegram_join_targets (account, status, chat_id, target_kind, target_value)
+      VALUES ($1, $2, $3, $4, $5)`, [owner, status, chat, linkless ? 'chat_id' : 'username', linkless ? chat : status]);
+    if (owner) assigned.push(status);
+  }
+  for (const [category, predicate] of [['waiting', isScheduled], ['joined', isCovered]]) {
+    const page = await targets.listSession({ accountName, category });
+    assert.deepEqual(page.targets.map(item => item.status).sort(), assigned.filter(predicate).sort());
+  }
+});
+
+test('a busy account cannot stall departures for another account', database, async t => {
+  const pool = await databaseFor(t);
+  const sessions = [{ accountName: 'first', userId: '11' }, { accountName: 'second', userId: '12' }];
+  const left = [];
+  const monitor = {
+    connectedSessions: () => sessions,
+    targetAccount(name) {
+      const session = sessions.find(s => s.accountName === name);
+      return { userId: session.userId, async leaveGroup(chatId) { left.push([name, chatId]); return 'left'; } };
+    },
+  };
+  await pool.query(`INSERT INTO telegram_target_removals
+    (account, telegram_user_id, chat_id, target_kind, target_value, check_approval, next_attempt_at)
+    VALUES ('first',11,-1,'chat_id','-1',false,now()-interval '2 minutes'),
+           ('first',11,-2,'chat_id','-2',false,now()-interval '1 minute'),
+           ('second',12,-3,'chat_id','-3',false,now())`);
+  const busy = await pool.connect();
+  try {
+    await busy.query(`SELECT pg_advisory_lock(${lockSql.account})`, ['first']);
+    assert.equal(await processTargetRemoval(pool, monitor), true);
+    assert.equal(await processTargetRemoval(pool, monitor), false);
+    assert.deepEqual(left, [['second', '-3']]);
+  } finally {
+    try { await busy.query(`SELECT pg_advisory_unlock(${lockSql.account})`, ['first']); }
+    finally { busy.release(true); }
+  }
+  assert.equal(await processTargetRemoval(pool, monitor), true);
+  assert.equal(await processTargetRemoval(pool, monitor), true);
+  assert.equal(await processTargetRemoval(pool, monitor), false);
+  assert.deepEqual(left, [['second', '-3'], ['first', '-1'], ['first', '-2']]);
+});
+
+test('removing a target cancels only its aliases, waits for Telegram and invalidates stale membership scans', database, async t => {
+  const pool = await databaseFor(t);
   const memberships = createMembershipStore(pool);
   const reader = { accountName: 'reader', userId: '11' };
   const other = { accountName: 'other', userId: '12' };

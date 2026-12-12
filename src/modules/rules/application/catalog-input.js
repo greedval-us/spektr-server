@@ -3,6 +3,7 @@ import { positiveId } from '../../../request-validation.js';
 import { isRulePriority } from '../../../validation.js';
 import { phraseKey } from '../domain/index.js';
 
+/** @param {unknown} id @returns {string | null} */
 export function optionalId(id) {
   return id === undefined || id === '' ? null : positiveId(id);
 }

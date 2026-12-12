@@ -1,17 +1,12 @@
 import { phraseKey } from '../../../contracts/text.js';
 import { RuleIndex } from './rule-index.js';
+import { russianStem } from './russian-words.ts';
 import { isPositiveId, isRulePriority, MAX_RULE_PRIORITY } from '../../../validation.js';
 
 export { phraseKey };
 
 const fields = new Set(['kind', 'value', 'priority']);
 const storedFields = new Set([...fields, 'ruleId', 'collectionId', 'collectionName', 'comment']);
-
-function russianStem(key) {
-  if (!/^[а-яё]+$/u.test(key)) return null;
-  const stem = key.replace(/[аяоеьй]$/u, '');
-  return stem.length >= 4 ? stem : null;
-}
 
 function normalizeRule(input, label, allowedFields) {
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
@@ -68,7 +63,7 @@ function compileEntries(rawRules, combineDuplicates) {
 
 /**
  * Match literal substrings or the start of a Russian word sharing a stem of
- * at least four letters with a single-word rule. Preserve the original text
+ * sufficient length with a single-word rule. Preserve the original text
  * of the earliest match. Sender IDs are always exact strings.
  */
 export function compileRules(rawRules, { combineDuplicates = false } = {}) {

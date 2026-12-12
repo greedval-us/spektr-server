@@ -30,8 +30,13 @@ class SessionRegistry {
         await this.#closeQuietly(previous);
         continue;
       }
-      if (previous.name === name && previous.keyId === keyId) return previous.ready.promise;
-      throw new MonitorError('ALREADY_EXISTS', 'A different connection already uses this account name or session key.');
+      if (previous.name !== name || previous.keyId !== keyId) {
+        throw new MonitorError('ALREADY_EXISTS', 'A different connection already uses this account name or session key.');
+      }
+      // Share in-flight activation, but never mistake its cached identity for a live connection.
+      const identity = await previous.ready.promise;
+      if (!this.active(previous)) throw new MonitorError('UNAVAILABLE', 'The Telegram account is offline.');
+      return identity;
     }
     throw stoppingError();
   }

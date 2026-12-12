@@ -131,7 +131,9 @@ test('deletion guards a connected client and releases an offline transport befor
 });
 
 test('runtime connects share a client per name and key, including concurrent requests', async (t) => {
-  const connect = t.mock.method(TelegramClient.prototype, 'connect', async () => {});
+  const connect = t.mock.method(TelegramClient.prototype, 'connect', async function () {
+    Object.defineProperty(this, 'connected', { value: true });
+  });
   t.mock.method(TelegramClient.prototype, 'getMe', async () => new Api.User({ id: 62n }));
   const monitor = createTelegramMonitor(monitorOptions);
   const a = { name: 'reader', session: fakeSession(1) };

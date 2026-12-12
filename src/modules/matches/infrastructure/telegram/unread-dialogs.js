@@ -1,6 +1,6 @@
 import { Api, utils } from 'teleproto';
 import { unreadSchedule } from '../../../../config/telegram.js';
-import { dialogMembership } from '../../../targets/infrastructure/telegram/targets.js';
+import { dialogMembership } from '../../../../telegram/dialog-membership.js';
 
 function hasUnread(row) {
   return row.unreadCount > 0 && Number.isInteger(row.readInboxMaxId) &&

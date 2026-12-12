@@ -9,6 +9,12 @@ export function createPool(connectionString) {
   return pool;
 }
 
+/**
+ * @template T
+ * @param {import('pg').Pool} pool
+ * @param {(client: import('pg').PoolClient) => Promise<T>} action
+ * @returns {Promise<T>}
+ */
 export async function transaction(pool, action) {
   const client = await pool.connect();
   // pg-pool only handles errors on idle clients. A checked-out connection can

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Api, Logger, TelegramClient, utils } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
-import { createCapturePolicy } from '../src/modules/capture/domain/policy.js';
+import { createCapturePolicy } from '../src/modules/capture/domain/policy.ts';
 import { createMessageCollector } from '../src/modules/matches/application/collector.js';
 import { createDiscussionUpdates } from '../src/modules/matches/infrastructure/telegram/discussion-updates.js';
 import { createMessageHandler } from '../src/modules/matches/infrastructure/telegram/incoming-messages.js';

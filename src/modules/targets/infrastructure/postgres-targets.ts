@@ -1,19 +1,18 @@
 import type { Pool, PoolClient } from 'pg';
 import { targetStatus } from '../../../contracts/targets.js';
 import { readTargetPage, requestMembershipRecheck, retryFailedTarget, withImportedTarget, withTargetLocks,
-  claim, hasOtherApproval } from './postgres/target-store.js';
+  claim, hasOtherApproval } from './postgres/target-store.ts';
 import { claimedJoinStore, saveJoinResult } from './postgres/join-results.js';
 import { recordJoinError } from './postgres/join-failures.js';
-import { coverTarget, reopenDepartedTarget, releaseDepartedAlias } from './postgres/target-coverage.js';
+import { coverTarget, reopenDepartedTarget, releaseDepartedAlias } from './postgres/target-coverage.ts';
 import { deferAmbiguousJoin, offlineCoverageUnknown, mayInspect, noteInspectionLimit } from './postgres/coverage-checks.js';
 import { cancelRemovedAlias, requestTargetRemoval } from './postgres/target-removals.js';
-import { insertPendingBatch } from './postgres/target-batch.js';
+import { insertPendingBatch } from './postgres/target-batch.ts';
 import type { BatchEntry, JoinWork, ParsedReference, TargetRow } from '../domain/target.ts';
-import type { ImportedTarget, JoinRepository, LockedTarget, Page, Removal, Scope, TargetCommands,
-  TargetQueries } from '../ports/repository.ts';
+import type { ImportedTarget, JoinRepository, LockedTarget, Page, PendingBatch, Removal, RemovalResult,
+  Scope, TargetCommands, TargetPage, TargetQueries } from '../ports/repository.ts';
 
 type Connection = Pick<PoolClient, 'query'>;
-type LockOperations = Pick<LockedTarget, 'lockInspection' | 'lockAccount'>;
 
 function evidence(db: Connection): Pick<LockedTarget, 'cover' | 'cancelRemovedAlias'> {
   return {
@@ -31,23 +30,23 @@ export class PostgresTargets implements TargetCommands, TargetQueries, JoinRepos
     this.#interval = interval;
   }
 
-  page(request: Page, scope?: Scope) {
+  page(request: Page, scope?: Scope): Promise<TargetPage> {
     return readTargetPage(this.#pool, request, scope);
   }
 
-  retry(id: string) {
+  retry(id: string): Promise<TargetRow> {
     return retryFailedTarget(this.#pool, id);
   }
 
-  remove(selection: Removal) {
+  remove(selection: Removal): Promise<RemovalResult> {
     return requestTargetRemoval(this.#pool, selection);
   }
 
-  insertPending = (entries: BatchEntry[], cancelled: () => boolean) =>
+  insertPending = (entries: BatchEntry[], cancelled: () => boolean): Promise<PendingBatch> =>
     insertPendingBatch(this.#pool, entries, cancelled);
 
   import<T>(reference: ParsedReference, run: (store: ImportedTarget, row: TargetRow) => Promise<T>): Promise<T> {
-    return withImportedTarget(this.#pool, reference, (db: Connection, row: TargetRow) => run({
+    return withImportedTarget(this.#pool, reference, (db, row) => run({
       ...evidence(db),
       requestRecheck: id => requestMembershipRecheck(db, id),
       reopen: current => reopenDepartedTarget(db, current),
@@ -56,7 +55,7 @@ export class PostgresTargets implements TargetCommands, TargetQueries, JoinRepos
 
   withLocks<T>(work: JoinWork, run: (store: LockedTarget) => Promise<T>): Promise<T> {
     const { id, accountName, previousAccount, readOnly = false } = work;
-    return withTargetLocks(this.#pool, accountName, id, (db: Connection & { signal: AbortSignal }, locks: LockOperations) =>
+    return withTargetLocks(this.#pool, accountName, id, (db, locks) =>
       run({
         ...evidence(db),
         ...locks,

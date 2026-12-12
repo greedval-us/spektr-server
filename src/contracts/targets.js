@@ -16,11 +16,11 @@ export const targetStatus = Object.freeze({
 
 const s = targetStatus;
 const joining = new Set([s.pending, s.assigned, s.joining]);
-const removal = new Set([s.removing, s.removeFailed, s.removed]);
 
 export const canAttemptJoin = status => joining.has(status);
 export const isScheduled = status => canAttemptJoin(status) || status === s.awaitingApproval;
 export const isCovered = status => status === s.joined || status === s.alreadyMember;
-export const isRemovalResult = status => removal.has(status);
+/** @param {string} status */
+export const isRemovalResult = status => status === s.removing || status === s.removeFailed || status === s.removed;
 export const canRetryJoin = status => status === s.failed;
 export const canRequestRemoval = status => status !== s.removing && status !== s.removed;

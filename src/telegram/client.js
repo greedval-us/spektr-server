@@ -8,7 +8,7 @@ import { ScheduledTelegramClient } from './scheduled-client.js';
 import { identifySession, personalUserId } from '../modules/sessions/infrastructure/telegram/session-identity.js';
 import { createSessionKeys, parseSession } from '../modules/sessions/infrastructure/telegram/session-keys.js';
 import { createSessionRegistry } from '../modules/sessions/infrastructure/session-registry.ts';
-import { createTargetAccount } from '../modules/targets/infrastructure/telegram/target-account.js';
+import { createAccountAdapter } from './account.js';
 
 export { normalizeMessage } from '../modules/matches/infrastructure/telegram/incoming-messages.js';
 
@@ -77,7 +77,7 @@ export function createTelegramMonitor(options) {
       }
     }
     requireActive();
-    return createTargetAccount(entry, { signal, requireActive, active, onMembershipChange });
+    return createAccountAdapter(entry, { signal, requireActive, active, onMembershipChange });
   }
 
   return { connect, connectedSessions, releaseInactive, withRemovalLock, targetAccount, stop };

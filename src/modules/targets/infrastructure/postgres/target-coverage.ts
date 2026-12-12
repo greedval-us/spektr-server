@@ -1,13 +1,20 @@
+import type { PoolClient } from 'pg';
+import type { Session, TargetRow, TargetStatus } from '../../domain/target.ts';
 import { targetStatus, canAttemptJoin, isCovered } from '../../../../contracts/targets.js';
 
-const unfinished = status => canAttemptJoin(status) || status === targetStatus.needsInvite;
+type Connection = Pick<PoolClient, 'query'>;
+type Options = { chatId?: string; owner?: Session | null; sessionNames?: string[] | null };
+type Lookup = { chatId: string; username: null } | { chatId: null; username: string };
+type Member = { account: string; user_id: string; chat_id: string; observed_at: string; registered: boolean };
+
+const unfinished = (status: TargetStatus) => canAttemptJoin(status) || status === targetStatus.needsInvite;
 const pendingFields = `status = CASE WHEN target_kind = 'chat_id' THEN 'needs_invite' ELSE 'pending' END,
   account = NULL, chat_id = CASE WHEN target_kind = 'chat_id' THEN chat_id END,
   membership_observed_at = NULL, next_join_at = now(), join_failures = 0`;
 
 // Only a complete scan started after an observation can establish departure.
-function updateDeparted(client, fields, scope, values, returnUpdated = false) {
-  return client.query(`
+function updateDeparted(client: Connection, fields: string, scope: string, values: unknown[], returnUpdated = false) {
+  return client.query<TargetRow>(`
     UPDATE telegram_join_targets t SET ${fields}, recheck_membership = false
     FROM telegram_accounts a JOIN telegram_membership_snapshots s ON s.account = a.account
     WHERE ${scope} AND t.account = a.account AND t.status IN ('joined', 'already_member')
@@ -18,16 +25,16 @@ function updateDeparted(client, fields, scope, values, returnUpdated = false) {
     ${returnUpdated ? 'RETURNING t.*' : ''}`, values);
 }
 
-export async function reopenDepartedTarget(client, row) {
+export async function reopenDepartedTarget(client: Connection, row: TargetRow): Promise<TargetRow> {
   if (row.status === targetStatus.left) {
     if (!row.account) {
       // Detached aliases retain their peer ID when another reference owns the queue entry.
-      const canonical = await client.query(`SELECT * FROM telegram_join_targets WHERE chat_id = $1 AND id <> $2
+      const canonical = await client.query<TargetRow>(`SELECT * FROM telegram_join_targets WHERE chat_id = $1 AND id <> $2
         AND target_kind <> 'chat_id' AND status NOT IN ('left','failed')
         ORDER BY (status IN ('joined','already_member')) DESC, id LIMIT 1`, [row.chat_id, row.id]);
-      if (canonical.rowCount) return reopenDepartedTarget(client, canonical.rows[0]);
+      if (canonical.rows[0]) return reopenDepartedTarget(client, canonical.rows[0]);
     }
-    const updated = await client.query(`UPDATE telegram_join_targets SET ${pendingFields}, recheck_membership = false
+    const updated = await client.query<TargetRow>(`UPDATE telegram_join_targets SET ${pendingFields}, recheck_membership = false
       WHERE id = $1 AND status = 'left' RETURNING *`, [row.id]);
     return updated.rows[0] ?? row;
   }
@@ -38,17 +45,17 @@ export async function reopenDepartedTarget(client, row) {
 }
 
 // Preserve the old reference and peer for history without scheduling its link as another job.
-export async function releaseDepartedAlias(client, chatId, currentId) {
+export async function releaseDepartedAlias(client: Connection, chatId: string, currentId: string) {
   const updated = await updateDeparted(client, "status = 'left'", "t.chat_id = $1 AND t.id <> $2 AND t.status = 'joined'",
     [chatId, currentId]);
-  return updated.rowCount > 0;
+  return (updated.rowCount ?? 0) > 0;
 }
 
-export function recheckImportedTargets(client, accountName) {
+export function recheckImportedTargets(client: Connection, accountName: string) {
   return reconcileReadyReimports(client, [accountName]);
 }
 
-export async function reconcileReadyReimports(client, sessionNames) {
+export async function reconcileReadyReimports(client: Connection, sessionNames: string[]) {
   if (!sessionNames.length) return 0;
   const reopened = await updateDeparted(client, pendingFields, 't.account = ANY($1::text[]) AND t.recheck_membership', [sessionNames]);
   // Confirmed members keep their original status and assignment. Never clear a
@@ -61,20 +68,19 @@ export async function reconcileReadyReimports(client, sessionNames) {
       AND t.status IN ('joined', 'already_member')
       AND s.scan_started_at > coalesce(t.membership_observed_at, t.created_at)
       AND EXISTS (SELECT 1 FROM telegram_memberships m WHERE m.account = s.account AND m.chat_id = t.chat_id)`, [sessionNames]);
-  return reopened.rowCount;
+  return reopened.rowCount ?? 0;
 }
 
-// Both the import path and the worker may see a target before the other one
-// claims it. Only update the exact state inspected by this caller.
-/** @param {{chatId?: string, owner?: {accountName:string, userId:string} | null, sessionNames?: string[] | null}} [options] */
-export async function coverTarget(client, row, options = {}) {
-  const { chatId = '', owner = null, sessionNames = null } = options;
+function coverageLookup(row: TargetRow, chatId = ''): Lookup | null {
   if (!unfinished(row.status) || (chatId && row.chat_id && chatId !== row.chat_id)) return null;
-  const knownChat = chatId || row.chat_id || null;
-  const username = !knownChat && row.target_kind === 'username' ? row.target_value : null;
-  if (!knownChat && !username) return null;
+  const knownChat = chatId || row.chat_id;
+  if (knownChat) return { chatId: knownChat, username: null };
+  if (row.target_kind !== 'username' || !row.target_value) return null;
+  return { chatId: null, username: row.target_value };
+}
 
-  const matches = await client.query(`
+async function readEvidence(client: Connection, { chatId, username }: Lookup, { owner, sessionNames = null }: Options) {
+  const matches = await client.query<Member>(`
     WITH evidence AS (
       SELECT $3::text AS account, $4::bigint AS user_id, $1::bigint AS chat_id, clock_timestamp() AS observed_at, 0 AS priority
       WHERE $3 IS NOT NULL AND $4 IS NOT NULL AND $1 IS NOT NULL
@@ -95,20 +101,31 @@ export async function coverTarget(client, row, options = {}) {
     WHERE ($6::text[] IS NULL OR e.account = ANY($6)) AND (a.account IS NULL OR a.telegram_user_id = e.user_id)
       AND NOT EXISTS (SELECT 1 FROM telegram_accounts other WHERE other.telegram_user_id = e.user_id AND other.account <> e.account)
     ORDER BY e.priority, e.account COLLATE "C", e.chat_id LIMIT $5`,
-  [knownChat, username, owner?.accountName ?? null, owner?.userId ?? null, knownChat ? 1 : null, sessionNames]);
-  const member = matches.rows[0];
+  [chatId, username, owner?.accountName ?? null, owner?.userId ?? null, chatId ? 1 : null, sessionNames]);
+  return matches.rows;
+}
+
+function selectMember(matches: Member[]) {
+  const member = matches[0];
+  if (!member) return null;
   // A username may have moved between chats since an offline snapshot. Resolve
   // it to a Telegram peer before selecting an owner when snapshots disagree.
-  if (!member || (!knownChat && matches.rows.some(match => match.chat_id !== member.chat_id))) return null;
+  return matches.some(match => match.chat_id !== member.chat_id) ? null : member;
+}
 
-  if (!member.registered) {
-    await client.query(`
-      INSERT INTO telegram_accounts (account, telegram_user_id, accepts_joins)
-      SELECT $1::text, $2::bigint, true WHERE $3::boolean OR EXISTS (
-        SELECT 1 FROM telegram_membership_snapshots s WHERE s.account = $1 AND s.telegram_user_id = $2 FOR KEY SHARE)
-      ON CONFLICT DO NOTHING`, [member.account, member.user_id, owner?.accountName === member.account && owner?.userId === member.user_id]);
-  }
-  const updated = await client.query(`
+async function registerMember(client: Connection, member: Member, owner?: Session | null) {
+  const verified = owner?.accountName === member.account && owner.userId === member.user_id;
+  await client.query(`
+    INSERT INTO telegram_accounts (account, telegram_user_id, accepts_joins)
+    SELECT $1::text, $2::bigint, true WHERE $3::boolean OR EXISTS (
+      SELECT 1 FROM telegram_membership_snapshots s WHERE s.account = $1 AND s.telegram_user_id = $2 FOR KEY SHARE)
+    ON CONFLICT DO NOTHING`, [member.account, member.user_id, verified]);
+}
+
+// Both the import path and the worker may see a target before the other one
+// claims it. Only update the exact state inspected by this caller.
+async function saveCoverage(client: Connection, row: TargetRow, member: Member) {
+  const updated = await client.query<TargetRow>(`
     UPDATE telegram_join_targets t SET account = a.account, chat_id = $3, status = 'already_member', join_failures = 0,
       recheck_membership = false,
       membership_observed_at = $8
@@ -117,4 +134,13 @@ export async function coverTarget(client, row, options = {}) {
       AND t.chat_id IS NOT DISTINCT FROM $7::bigint RETURNING t.*`,
   [member.account, member.user_id, member.chat_id, row.id, row.status, row.account, row.chat_id, member.observed_at]);
   return updated.rows[0] ?? null;
+}
+
+export async function coverTarget(client: Connection, row: TargetRow, options: Options = {}) {
+  const lookup = coverageLookup(row, options.chatId);
+  if (!lookup) return null;
+  const member = selectMember(await readEvidence(client, lookup, options));
+  if (!member) return null;
+  if (!member.registered) await registerMember(client, member, options.owner);
+  return saveCoverage(client, row, member);
 }

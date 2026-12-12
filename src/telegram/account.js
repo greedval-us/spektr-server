@@ -1,10 +1,11 @@
-import { targetRpc } from '../../../../config/telegram.js';
-import { createDialogCleanup } from '../../../sessions/infrastructure/telegram/cleanup.js';
-import { leaveGroup } from './leave-group.js';
-import { readMembershipDetails } from '../../../sessions/infrastructure/telegram/membership-details.js';
-import { createTargetMembership, readDialogMemberships } from './targets.js';
+import { targetRpc } from '../config/telegram.js';
+import { createDialogCleanup } from '../modules/sessions/infrastructure/telegram/cleanup.js';
+import { readMembershipDetails } from '../modules/sessions/infrastructure/telegram/membership-details.js';
+import { leaveGroup } from '../modules/targets/infrastructure/telegram/leave-group.js';
+import { createTargetMembership } from '../modules/targets/infrastructure/telegram/targets.js';
+import { readDialogMemberships } from './dialog-membership.js';
 
-export function createTargetAccount(entry, { signal, requireActive, active, onMembershipChange }) {
+export function createAccountAdapter(entry, { signal, requireActive, active, onMembershipChange }) {
   const { client, name, userId } = entry;
   function invoke(request) {
     requireActive();

@@ -1,6 +1,6 @@
 import { telegramRpc } from '../../../../config/telegram.js';
 import { Api, utils } from 'teleproto';
-import { safeError } from '../../../targets/infrastructure/telegram/targets.js';
+import { safeError } from '../../../../telegram/group-errors.js';
 
 export function createDialogCleanup(client, requireActive) {
   async function list(check = () => {}) {

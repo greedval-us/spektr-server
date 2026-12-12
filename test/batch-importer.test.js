@@ -20,9 +20,69 @@ test('a batch reorders results by canonical reference and never replays an unkno
   await assert.rejects(broken.run(input), /connection lost/);
 });
 
-test('pending batches commit together, and membership and removal conflicts preserve ordered partial success', {
+test('reconciliation preserves duplicate spellings and never writes past the first interruption', async () => {
+  const calls = [];
+  const importer = new TargetBatchImporter({
+    async insertPending(entries) {
+      calls.push(entries.map(entry => entry.value));
+      const reconcile = entries.filter(entry => ['club', 'stop'].includes(entry.value));
+      if (reconcile.length) return { reconcile };
+      return entries.map((entry, i) => ({ ...entry, id: String(i + 1) }));
+    },
+    refresh(force) { calls.push(['refresh', force]); },
+    async add({ reference, refreshMemberships }) {
+      calls.push([reference, refreshMemberships]);
+      if (reference === '@stop') throw Object.assign(new Error(), { code: 'FAILED_PRECONDITION' });
+      return { id: '7' };
+    },
+  });
+  const references = ['@one', 'bad!', '@two', '@club', 't.me/CLUB', '@stop', '@last', '@extra'];
+  assert.deepEqual(await importer.run({ references, refreshMemberships: true }),
+    { targetIds: ['1', '', '2', '7', '7'], errorCode: 'FAILED_PRECONDITION' });
+  assert.deepEqual(calls, [
+    ['one', 'two', 'club', 'stop', 'last', 'extra'], ['one', 'two'], ['refresh', true],
+    ['@club', false], ['t.me/CLUB', false], ['@stop', false],
+  ]);
+});
+
+test('single unaffected neighbours of a conflict still use the pending insert', async () => {
+  const calls = [];
+  const importer = new TargetBatchImporter({
+    async insertPending(entries) {
+      calls.push(entries.map(entry => entry.value));
+      if (entries.length === 3) return { reconcile: [entries[1]] };
+      return entries.map(entry => ({ ...entry, id: entry.value }));
+    },
+    async add({ reference }) { calls.push(reference); return { id: 'known' }; },
+  });
+  assert.deepEqual(await importer.run({ references: ['@one', '@club', '@two'] }),
+    { targetIds: ['one', 'known', 'two'], errorCode: '' });
+  assert.deepEqual(calls, [['one', 'club', 'two'], ['one'], '@club', ['two']]);
+});
+
+test('a failed batch after a committed prefix is never replayed, and cancellation stops the next segment', async () => {
+  const references = ['@club', '@two', '@three'];
+  const calls = [];
+  const importer = new TargetBatchImporter({
+    async insertPending(entries) {
+      calls.push(entries.length);
+      if (entries.length === references.length) return { reconcile: [entries[0]] };
+      throw new Error('commit outcome unknown');
+    },
+    async add({ reference }) { calls.push(reference); return { id: '7' }; },
+  });
+  assert.deepEqual(await importer.run({ references }), { targetIds: ['7'], errorCode: 'INTERNAL' });
+  assert.deepEqual(calls, [3, '@club', 2]);
+  calls.length = 0;
+  await assert.rejects(importer.run({ references }, () => calls.includes('@club')), { code: 'CANCELLED' });
+  assert.deepEqual(calls, [3, '@club']);
+});
+
+const database = {
   skip: !process.env.TEST_DATABASE_URL,
-}, async t => {
+};
+
+async function databaseFor(t) {
   const schema = 'batch_' + randomUUID().replaceAll('-', '');
   const admin = createPool(process.env.TEST_DATABASE_URL);
   const url = new URL(process.env.TEST_DATABASE_URL);
@@ -35,6 +95,37 @@ test('pending batches commit together, and membership and removal conflicts pres
   });
   await admin.query('CREATE SCHEMA ' + schema);
   await migrate(pool);
+  return pool;
+}
+
+test('one failed target in 100 keeps the unaffected ranges batched', database, async t => {
+  const pool = await databaseFor(t);
+  let scans = 0, acquisitions = 0;
+  const queries = new Map();
+  pool.on('acquire', client => {
+    acquisitions++;
+    if (!queries.has(client)) queries.set(client, t.mock.method(client, 'query'));
+  });
+  const service = createTargetService({ pool, listSavedSessions: async () => { scans++; return ['reader']; } });
+  for (const index of [0, 1, 53, 98, 99]) {
+    const references = Array.from({ length: 100 }, (_, i) => '@mixed_' + index + '_' + i);
+    const { rows: [failed] } = await pool.query(`INSERT INTO telegram_join_targets (target_kind, target_value, status)
+      VALUES ('username', $1, 'failed') RETURNING id`, [references[index].slice(1)]);
+    acquisitions = scans = 0;
+    for (const query of queries.values()) query.mock.resetCalls();
+    const result = await service.addBatch({ references });
+    const commands = Array.from(queries.values()).reduce((sum, query) => sum + query.mock.callCount(), 0);
+    assert.equal(result.errorCode, '');
+    assert.equal(new Set(result.targetIds).size, 100);
+    assert.equal(result.targetIds[index], failed.id);
+    assert.ok(acquisitions <= 4, 'acquisitions: ' + acquisitions);
+    assert.ok(commands <= 16, 'commands: ' + commands);
+    assert.equal(scans, 0);
+  }
+});
+
+test('pending batches commit together, and membership and removal conflicts preserve ordered partial success', database, async t => {
+  const pool = await databaseFor(t);
   let acquisitions = 0, scans = 0;
   pool.on('acquire', () => acquisitions++);
   const service = createTargetService({ pool, listSavedSessions: async () => { scans++; return ['reader']; } });

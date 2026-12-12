@@ -14,6 +14,33 @@ function fixture() {
   return { registry, events, create, activate };
 }
 
+test('a previous activation does not report success while the transport is offline', async t => {
+  const { registry, events, create, activate } = fixture();
+  t.after(() => registry.stop(async () => {}));
+  const client = create();
+  const identity = await registry.open('reader', 'key', () => client, activate);
+  const reopen = () => registry.open('reader', 'key', assert.fail, assert.fail);
+  for (const state of [false, undefined]) {
+    client.connected = state;
+    await assert.rejects(reopen(), { code: 'UNAVAILABLE' });
+    assert.deepEqual(registry.connectedSessions(), []);
+  }
+  // Teleproto can restore the same transport without replacing its key lock.
+  client.connected = true;
+  assert.deepEqual(await reopen(), identity);
+  assert.deepEqual(registry.connectedSessions(), [identity]);
+  assert.deepEqual(events, []);
+});
+
+test('reopening checks that the original entry is still active after awaiting its identity', async () => {
+  const { registry, create, activate } = fixture();
+  await registry.open('reader', 'key', create, activate);
+  const reopening = registry.open('reader', 'key', assert.fail, assert.fail);
+  const closing = registry.close(registry.get('reader'));
+  await assert.rejects(reopening, { code: 'UNAVAILABLE' });
+  await closing;
+});
+
 test('a synchronous reader failure cannot prevent transport destruction and key release', async () => {
   const { registry, events, create, activate } = fixture();
   await registry.open('reader', 'key', create, activate);

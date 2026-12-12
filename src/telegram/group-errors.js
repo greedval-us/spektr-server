@@ -1,5 +1,5 @@
 import { FloodTestPhoneWaitError, FloodWaitError } from 'teleproto/errors';
-import { validFloodWaitSeconds } from '../../../../telegram/flood-wait.js';
+import { validFloodWaitSeconds } from './flood-wait.js';
 
 // Only these errors cross the Telegram boundary. Never retain SDK messages,
 // request objects or invite hashes in a queue error.

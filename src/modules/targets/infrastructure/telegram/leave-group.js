@@ -1,5 +1,5 @@
 import { Api, utils } from 'teleproto';
-import { safeError } from './targets.js';
+import { safeError } from '../../../../telegram/group-errors.js';
 
 // The dialog's marked peer ID is stable even if a username is reassigned.
 // Never delete history, revoke messages, or operate on a private conversation.

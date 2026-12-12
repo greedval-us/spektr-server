@@ -1,3 +1,6 @@
+import type { Pool, PoolClient } from 'pg';
+import type { JoinWork, ParsedReference, TargetRow } from '../../domain/target.ts';
+import type { LockedTarget, Page, Scope } from '../../ports/repository.ts';
 import { targetStatus, canRetryJoin } from '../../../../contracts/targets.js';
 import { lockKeys } from '../../../../db/lock-keys.js';
 import { telegramPages } from '../../../../config/telegram.js';
@@ -8,22 +11,29 @@ import { transaction } from '../../../../db/pool.js';
 import { transactionOnClient } from '../../../../db/transaction-on-client.ts';
 import { withSessionLocks } from '../../../sessions/infrastructure/postgres/session-locks.js';
 
+type Connection = Pick<PoolClient, 'query'>;
+type LockedConnection = Connection & { signal: AbortSignal; discard(): void };
+type Locks = Pick<LockedTarget, 'lockInspection' | 'lockAccount'>;
+type Claim = { previousAccount: JoinWork['previousAccount']; readOnly: boolean; inspecting: boolean };
+type Account = { telegram_user_id: string; accepts_joins: boolean; blocked: boolean | null; restricted: boolean };
+
 // Both the identity check and assignment share the account row lock with cleanup.
-export async function claim(client, id, accountName, userId, { previousAccount, readOnly, inspecting = false }) {
+export async function claim(client: LockedConnection, id: string, accountName: string, userId: string,
+  { previousAccount, readOnly, inspecting }: Claim) {
   return transactionOnClient(client, async () => {
     await client.query(`
       INSERT INTO telegram_accounts (account, telegram_user_id, accepts_joins) VALUES ($1, $2, true)
       ON CONFLICT DO NOTHING`, [accountName, userId]);
-    const account = await client.query(`
+    const { rows: [account] } = await client.query<Account>(`
       SELECT telegram_user_id, accepts_joins, join_blocked_until > now() AS blocked,
         EXISTS (SELECT 1 FROM telegram_account_restrictions r WHERE r.telegram_user_id = a.telegram_user_id) AS restricted
       FROM telegram_accounts a WHERE account = $1 FOR UPDATE`, [accountName]);
-    if (account.rows[0]?.telegram_user_id !== userId) throw failure('FAILED_PRECONDITION');
-    if (!readOnly && (!account.rows[0].accepts_joins || account.rows[0].restricted)) throw failure('FAILED_PRECONDITION');
-    if (account.rows[0].blocked) throw failure('RESOURCE_EXHAUSTED');
+    if (account?.telegram_user_id !== userId) throw failure('FAILED_PRECONDITION');
+    if (!readOnly && (!account.accepts_joins || account.restricted)) throw failure('FAILED_PRECONDITION');
+    if (account.blocked) throw failure('RESOURCE_EXHAUSTED');
     const allowed = await client.query(`SELECT 1 FROM telegram_accounts a WHERE a.account = $1 AND ${clearance}`, [accountName]);
     if (!allowed.rowCount) throw failure('FAILED_PRECONDITION');
-    const selected = await client.query('SELECT * FROM telegram_join_targets WHERE id = $1 FOR UPDATE', [id]);
+    const selected = await client.query<TargetRow>('SELECT * FROM telegram_join_targets WHERE id = $1 FOR UPDATE', [id]);
     const row = selected.rows[0];
     if (!row) throw failure('NOT_FOUND');
     const canMove = row.status === targetStatus.assigned && row.account === previousAccount;
@@ -39,43 +49,47 @@ export async function claim(client, id, accountName, userId, { previousAccount, 
   });
 }
 
-/** @param {{beforeId?: string, limit?: number}} request */
-export async function readTargetPage(pool, request, { accountName, category } = {}) {
+export async function readTargetPage(pool: Pool, request: Page, scope?: Scope) {
+  const { accountName, category } = scope ?? {};
   const { beforeId, limit } = request;
   const cursor = beforeId === undefined || beforeId === '' ? null : positiveId(beforeId);
   const size = limit === undefined || limit === 0 ? telegramPages.defaultSize : limit;
   if (!Number.isInteger(size) || size < 1 || size > telegramPages.maxSize) throw failure('INVALID_ARGUMENT');
   let filter = '';
+  // Keep literal predicates for the partial indexes. The database tests
+  // check these lists against the isCovered and isScheduled contracts.
   if (category === 'joined') filter = "AND account = $3 AND status IN ('joined', 'already_member')";
   if (category === 'waiting') filter = "AND account = $3 AND status IN ('pending', 'assigned', 'joining', 'awaiting_approval')";
   const columns = 'id,target_kind,target_value,chat_id,title,status,account,failure_reason';
   const removals = filter ? '' : `UNION ALL SELECT ${columns}, 0, NULL::timestamptz FROM telegram_target_removals
     WHERE status <> 'removed' AND ($1::bigint IS NULL OR id < $1)`;
-  const result = await pool.query(`
+  const result = await pool.query<TargetRow>(`
     SELECT ${columns}, join_failures,next_join_at FROM telegram_join_targets WHERE ($1::bigint IS NULL OR id < $1)
       AND (status <> 'left' OR account IS NOT NULL) ${filter} ${removals}
     ORDER BY id DESC LIMIT $2`, filter ? [cursor, size + 1, accountName] : [cursor, size + 1]);
   const rows = result.rows.slice(0, size);
-  return { rows, nextBeforeId: result.rowCount > size ? rows.at(-1).id : '' };
+  return { rows, nextBeforeId: result.rows.length > size ? rows.at(-1)?.id ?? '' : '' };
 }
 
-export async function hasOtherApproval(client, chatId, id) {
+export async function hasOtherApproval(client: Connection, chatId: string, id: string) {
   const result = await client.query(`SELECT 1 FROM telegram_join_targets
     WHERE chat_id=$1 AND id<>$2 AND status='awaiting_approval' LIMIT 1`, [chatId, id]);
-  return result.rowCount > 0;
+  return result.rows.length > 0;
 }
 
-export function requestMembershipRecheck(client, id) {
-  return client.query('UPDATE telegram_join_targets SET recheck_membership = true WHERE id = $1', [id]);
+export async function requestMembershipRecheck(client: Connection, id: string) {
+  await client.query('UPDATE telegram_join_targets SET recheck_membership = true WHERE id = $1', [id]);
 }
 
-export async function withImportedTarget(pool, { kind, value }, update) {
+export async function withImportedTarget<T>(pool: Pool, { kind, value }: ParsedReference,
+  update: (client: Connection, row: TargetRow) => Promise<T>) {
   return transaction(pool, async client => {
-    const result = await client.query(`
+    const result = await client.query<TargetRow>(`
       INSERT INTO telegram_join_targets (target_kind, target_value) VALUES ($1, $2)
       ON CONFLICT (target_kind, target_value) DO UPDATE SET target_value = EXCLUDED.target_value
       RETURNING *`, [kind, value]);
     const row = result.rows[0];
+    if (!row) throw failure('INTERNAL');
     const leaving = await client.query(`SELECT 1 FROM telegram_target_removals WHERE status <> 'removed'
       AND ((target_kind = $1 AND target_value = $2) OR chat_id = $3) LIMIT 1`, [kind, value, row.chat_id]);
     if (leaving.rowCount) throw failure('FAILED_PRECONDITION');
@@ -83,24 +97,26 @@ export async function withImportedTarget(pool, { kind, value }, update) {
   });
 }
 
-export function retryFailedTarget(pool, id) {
+export function retryFailedTarget(pool: Pool, id: string) {
   return transaction(pool, async client => {
-    const { rows: [row] } = await client.query('SELECT * FROM telegram_join_targets WHERE id = $1 FOR UPDATE', [id]);
+    const { rows: [row] } = await client.query<TargetRow>('SELECT * FROM telegram_join_targets WHERE id = $1 FOR UPDATE', [id]);
     if (!row) throw failure('NOT_FOUND');
     if (!canRetryJoin(row.status)) throw failure('FAILED_PRECONDITION');
     // A previous denial or ambiguous submission stays with its account. The worker
     // checks both membership and Telegram's account limits before trying again.
-    const updated = await client.query(`UPDATE telegram_join_targets
+    const updated = await client.query<TargetRow>(`UPDATE telegram_join_targets
       SET status = CASE WHEN account IS NULL THEN 'pending' WHEN approval_check_failed THEN 'awaiting_approval' ELSE 'joining' END,
         approval_check_failed = false, failure_reason = NULL, join_failures = 0, next_join_at = now()
       WHERE id = $1 RETURNING *`, [id]);
+    if (!updated.rows[0]) throw failure('INTERNAL');
     return updated.rows[0];
   });
 }
 
-export function withTargetLocks(pool, accountName, id, run) {
-  return withSessionLocks(pool, async (client, lock) => {
-    const lockAccount = name => lock(lockKeys.account(name));
+export function withTargetLocks<T>(pool: Pool, accountName: string, id: string,
+  run: (client: LockedConnection, locks: Locks) => Promise<T>): Promise<T> {
+  return withSessionLocks(pool, async (client: LockedConnection, lock: (key: string, shared?: boolean) => Promise<void>) => {
+    const lockAccount = (name: string) => lock(lockKeys.account(name));
     await lockAccount(accountName);
     await lock(lockKeys.target(id));
     return run(client, {

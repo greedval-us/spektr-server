@@ -1,8 +1,8 @@
 import { Api, utils } from 'teleproto';
 import { unreadSchedule } from '../../../../config/telegram.js';
 import { createRootLoader } from './discussion-page.js';
-import { safeError } from '../../../targets/infrastructure/telegram/group-errors.js';
-import { dialogMembership } from '../../../targets/infrastructure/telegram/targets.js';
+import { safeError } from '../../../../telegram/group-errors.js';
+import { dialogMembership } from '../../../../telegram/dialog-membership.js';
 import { unreadTopicPage } from './unread-dialogs.js';
 import { acknowledgeHistory } from './unread-receipts.js';
 

@@ -5,6 +5,12 @@ import { rpcError } from './rpc.js';
 
 // Repeated fields are encoded independently, including the length of each
 // observation. Count complete entries only, reserving the exact cursor size.
+/**
+ * @import { MatchFeedPage } from '../../.cache/grpc/spektr/v1/MatchFeedPage.js'
+ * @param {MatchFeedPage} page
+ * @param {(value: MatchFeedPage) => Buffer} serialize
+ * @returns {MatchFeedPage}
+ */
 export function boundedPage(page, serialize, budget = grpcLimits.maxFeedPageBytes) {
   const { items = [], collections, collectionsVersion } = page;
   let bytes = serialize({ collections, collectionsVersion }).length;

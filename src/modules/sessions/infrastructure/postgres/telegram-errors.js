@@ -2,7 +2,7 @@ import { logEvent } from '../../../../shared/logger.ts';
 import { Api } from 'teleproto';
 import { rpcErrorsDict, rpcErrorsRe } from 'teleproto/errors';
 import { isValidAccountName } from '../../../../config/index.js';
-import { floodWait, GroupOperationError } from '../../../targets/infrastructure/telegram/group-errors.js';
+import { floodWait, GroupOperationError } from '../../../../telegram/group-errors.js';
 
 const summaries = Object.freeze({
   login: 'Ошибка входа в Telegram.',

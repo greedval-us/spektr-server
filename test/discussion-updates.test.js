@@ -4,7 +4,7 @@ import { Api, utils } from 'teleproto';
 import { createDiscussionUpdates } from '../src/modules/matches/infrastructure/telegram/discussion-updates.js';
 import { createMessageHandler } from '../src/modules/matches/infrastructure/telegram/incoming-messages.js';
 import { createDiscussionResolver } from '../src/modules/matches/infrastructure/telegram/discussion-origin.js';
-import { createCapturePolicy } from '../src/modules/capture/domain/policy.js';
+import { createCapturePolicy } from '../src/modules/capture/domain/policy.ts';
 import { createMessageCollector } from '../src/modules/matches/application/collector.js';
 
 test('a forwarded user reply respects the same channel pause in live and history delivery', async () => {
