@@ -22,6 +22,21 @@ test('the Russian stem threshold applies after removing the ending and preserves
   assert.deepEqual(match('школа')({ text: 'подшколы школы2 школы_1' }), []);
 });
 
+test('minimum priority applies to every phrase and sender hit even without a capture predicate', () => {
+  const match = compileRules([
+    { kind: 'phrase', value: 'мост', priority: 2, ruleId: '1', collectionId: '8' },
+    { kind: 'phrase', value: 'ветка', priority: 4, ruleId: '2', collectionId: '8' },
+    { kind: 'sender', value: '42', priority: 3, ruleId: '42', collectionId: '8' },
+    { kind: 'sender', value: '42', priority: 5, ruleId: '42', collectionId: '9' },
+  ], { combineDuplicates: true });
+  const message = { text: 'мост и ветки', senderId: '42' };
+  const values = (collection, minimum) => match(message, undefined, collection, minimum).map(rule => rule.value);
+  assert.deepEqual(values('8', 4), ['ветка']);
+  assert.deepEqual(values('8', 5), []);
+  assert.deepEqual(values(undefined, 4), ['ветка', '42']);
+  assert.deepEqual(values('9', 5), ['42']);
+});
+
 test('unrelated rules are not visited by the capture predicate', () => {
   const raw = Array.from({ length: 5000 }, (_, i) => ({ kind: 'sender', value: String(i + 1), priority: 1 }));
   const match = compileRules([...raw, { kind: 'phrase', value: 'demo', priority: 2 }]);

@@ -5,6 +5,9 @@
 /** @import { ImportRulesRequest } from '../../../../../.cache/grpc/spektr/v1/ImportRulesRequest.js' */
 /** @import { SaveRuleRequest } from '../../../../../.cache/grpc/spektr/v1/SaveRuleRequest.js' */
 /** @typedef {{added: number, additions?: Rule[] | null, changes?: RuleAdditions}} Batch */
+/** @typedef {ReturnType<typeof prepareRule> & {ordinal: number}} BatchItem */
+/** @typedef {{added: number, duplicates: number, failedRow: number, errorCode: '' | 'INVALID_ARGUMENT' | 'NOT_FOUND'}} ImportResult */
+/** @typedef {(rule: SaveRuleRequest) => Promise<unknown>} SaveRule */
 import { ruleCatalogLimits } from '../../../../config/telegram.js';
 import { failure } from '../../../../errors.js';
 import { transaction } from '../../../../db/pool.js';
@@ -39,6 +42,10 @@ const importWithChanges = insertBatch + `,
   FROM inserted r LEFT JOIN rule_collections c ON c.id = r.collection_id`;
 const importCount = insertBatch + ' FROM inserted';
 
+// Only retry definite rollbacks (foreign key, check, statement limit, deadlock).
+// A connection failure may instead mean the commit succeeded but its reply was lost.
+const rolledBack = new Set(['23503', '23514', '54000', '40P01']);
+
 /** @param {unknown} error @returns {error is {code:string, constraint?:unknown}} */
 export function hasErrorCode(error) {
   return error !== null && typeof error === 'object' && 'code' in error && typeof error.code === 'string';
@@ -64,14 +71,12 @@ async function trackedBatch(pool, params) {
   });
 }
 
-/**
- * @param {Pool} pool @param {ImportRulesRequest} request
- * @param {(rule: SaveRuleRequest) => Promise<unknown>} saveRule
- * @param {(changes?: RuleAdditions) => Promise<void>} [onChange]
- */
-export async function importRules(pool, { rules = [] } = {}, saveRule, onChange) {
+/** @param {SaveRuleRequest[]} rules */
+function preparePrefix(rules) {
   if (!Array.isArray(rules) || rules.length > ruleCatalogLimits.maxBatchEntries) throw failure('INVALID_ARGUMENT');
+  /** @type {ImportResult} */
   const result = { added: 0, duplicates: 0, failedRow: 0, errorCode: '' };
+  /** @type {BatchItem[]} */
   const items = [];
   for (const [index, rule] of rules.entries()) {
     try {
@@ -84,35 +89,59 @@ export async function importRules(pool, { rules = [] } = {}, saveRule, onChange)
       break;
     }
   }
+  return { items, result };
+}
+
+/** @param {Pool} pool @param {BatchItem[]} items @param {boolean} trackChanges @returns {Promise<Batch>} */
+async function insertPrefix(pool, items, trackChanges) {
+  const params = [JSON.stringify(items)];
+  if (trackChanges) return trackedBatch(pool, params);
+  /** @type {{rows: Batch[]}} */
+  const { rows: [batch] } = await pool.query(importCount, params);
+  if (!batch) throw failure('INTERNAL');
+  return batch;
+}
+
+/** @param {SaveRuleRequest[]} rules @param {BatchItem[]} items @param {SaveRule} saveRule @param {ImportResult} result */
+async function saveIndividually(rules, items, saveRule, result) {
+  for (const { ordinal } of items) {
+    try {
+      const rule = rules[ordinal];
+      if (!rule) throw failure('INVALID_ARGUMENT');
+      await saveRule(rule);
+      result.added++;
+    } catch (error) {
+      if (!hasErrorCode(error)) throw error;
+      if (error.code === 'ALREADY_EXISTS') {
+        result.duplicates++;
+        continue;
+      }
+      if (error.code !== 'INVALID_ARGUMENT' && error.code !== 'NOT_FOUND') throw error;
+      result.failedRow = ordinal + 1;
+      result.errorCode = error.code;
+      return;
+    }
+  }
+}
+
+/**
+ * @param {Pool} pool @param {ImportRulesRequest} request @param {SaveRule} saveRule
+ * @param {(changes?: RuleAdditions) => Promise<void>} [onChange]
+ * @returns {Promise<ImportResult>}
+ */
+export async function importRules(pool, { rules = [] } = {}, saveRule, onChange) {
+  const { items, result } = preparePrefix(rules);
   if (!items.length) return result;
   /** @type {RuleAdditions | undefined} */
   let changes;
   try {
-    const params = [JSON.stringify(items)];
-    /** @type {Batch | undefined} */
-    const batch = onChange ? await trackedBatch(pool, params) : (await pool.query(importCount, params)).rows[0];
-    if (!batch) throw failure('INTERNAL');
+    const batch = await insertPrefix(pool, items, Boolean(onChange));
     result.added = batch.added;
     result.duplicates = items.length - batch.added;
     changes = batch.changes;
   } catch (error) {
-    // A deadlock between overlapping imports also rolls back the statement. Recover
-    // the valid prefix and precise row number only for such definite failures.
-    if (!hasErrorCode(error) || !['23503', '23514', '54000', '40P01'].includes(error.code)) throw error;
-    for (const { ordinal } of items) {
-      try {
-        const rule = rules[ordinal];
-        if (!rule) throw failure('INVALID_ARGUMENT');
-        await saveRule(rule);
-        result.added++;
-      } catch (cause) {
-        if (!hasErrorCode(cause)) throw cause;
-        if (cause.code === 'ALREADY_EXISTS') result.duplicates++;
-        else if (cause.code === 'INVALID_ARGUMENT' || cause.code === 'NOT_FOUND') {
-          return { ...result, failedRow: ordinal + 1, errorCode: cause.code };
-        } else throw cause;
-      }
-    }
+    if (!hasErrorCode(error) || !rolledBack.has(error.code)) throw error;
+    await saveIndividually(rules, items, saveRule, result);
   } finally {
     // The fallback can commit a prefix before reporting a bad row or losing the connection.
     if (result.added) await onChange?.(changes);

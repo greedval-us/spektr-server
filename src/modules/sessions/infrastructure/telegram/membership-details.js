@@ -8,7 +8,7 @@ import { safeError } from '../../../../telegram/group-errors.js';
 /** @param {TelegramConnection} client @param {Invoke} invoke @param {string} chatId */
 export async function readMembershipDetails(client, invoke, chatId) {
   try {
-    /** @type {Api.TypePeer} */
+    /** @type {unknown} */
     const peer = utils.getPeer(BigInt(chatId));
     if (!(peer instanceof Api.PeerChat || peer instanceof Api.PeerChannel)) throw new Error('Unexpected Telegram peer.');
     const channel = peer instanceof Api.PeerChannel;

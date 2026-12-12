@@ -5,7 +5,7 @@ import { failure } from '../../../../errors.js';
 import { targetStatus } from '../../../../contracts/targets.js';
 import { joinRetry, telegramConfig } from '../../../../config/telegram.js';
 import { recordJoinError } from './join-failures.js';
-import { reserveJoinAttempt } from './join-queue.js';
+import { reserveJoinAttempt } from './join-queue.ts';
 import { reconcileRemovedJoin } from './target-removals.js';
 
 export async function saveJoinResult(client: LockedConnection, id: string, status: TargetStatus,

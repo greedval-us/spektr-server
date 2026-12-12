@@ -492,6 +492,10 @@ test('queue management authenticates clients and forwards the membership refresh
   const page = { accountName: 'reader', category: 'joined', beforeId: '66', limit: 25 };
   const client = await serve(t, {
     listSessions() { return { sessions: [session] }; },
+    cleanup: { preview({ accountName, expectedUserId }) {
+      assert.equal(expectedUserId, session.userId);
+      return { accountName, userId: expectedUserId, previewId: 'preview' };
+    } },
     listSessionMemberships({ accountName }) {
       assert.equal(accountName, 'reader');
       return { memberships: [{ chatId: '-72', title: 'Group before Spektr', kind: 'group' }], syncState: 'ready' };
@@ -526,6 +530,20 @@ test('queue management authenticates clients and forwards the membership refresh
     await assert.rejects(rpc(method, request, new grpc.Metadata()), { code: grpc.status.UNAUTHENTICATED });
   }
   assert.deepEqual(await rpc('listSessions', {}), { sessions: [session] });
+  const snapshot = await rpc('listSessions', { knownVersion: '' });
+  assert.deepEqual(snapshot.sessions, [session]);
+  assert.ok(snapshot.version);
+  const unchanged = await rpc('listSessions', { knownVersion: snapshot.version });
+  assert.equal(unchanged.version, snapshot.version);
+  assert.deepEqual(unchanged.sessions ?? [], []);
+  session.joinedCount = 0;
+  const changed = await rpc('listSessions', { knownVersion: snapshot.version });
+  assert.notEqual(changed.version, snapshot.version);
+  assert.equal(changed.sessions[0].joinedCount, 0);
+  delete session.joinedCount;
+  await assert.rejects(rpc('previewSessionCleanup', { accountName: 'reader' }), { code: grpc.status.FAILED_PRECONDITION });
+  const plan = await rpc('previewSessionCleanupChecked', { accountName: 'reader', expectedUserId: session.userId });
+  assert.equal(plan.userId, session.userId);
   assert.deepEqual(await rpc('addTarget', { reference: target.reference, refreshMemberships: true }), target);
   assert.deepEqual((await rpc('listTargets', {})).targets, [target]);
   assert.equal((await rpc('listSessionTargets', page)).nextBeforeId, '');

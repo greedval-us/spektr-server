@@ -4,12 +4,12 @@ import { cleanupStatuses, isCleanupActive } from '../../../contracts/transport.j
 import { sessionCleanup } from '../../../config/telegram.js';
 import { executeCleanup } from './cleanup-execution.ts';
 import { failure } from '../../../errors.js';
-import { requireAccountName } from '../../../request-validation.js';
+import { positiveId, requireAccountName } from '../../../request-validation.js';
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 
 type Preview = {
-  accountName: string; previewId: string; total: number; privateChats: number; channels: number; groups: number; owned: number;
+  accountName: string; userId: string; previewId: string; total: number; privateChats: number; channels: number; groups: number; owned: number;
 };
 type RunningJob = { started: Promise<CleanupLease>; work: Promise<void>; previewId: string };
 type Plan<D> = { previewId: string; userId: string; dialogs: D[]; expires: number };
@@ -22,35 +22,50 @@ export function createCleanupService<D extends CleanupDialog, P extends { status
   const jobs = new Map<string, RunningJob>();
   let stopping = false;
 
-  async function status({ accountName, jobId = '' }: { accountName: string; jobId?: string }) {
+  async function status({ accountName, jobId = '', expectedUserId }: {
+    accountName: string; jobId?: string; expectedUserId?: string;
+  }) {
     requireAccountName(accountName);
     if (jobId && !uuid.test(jobId)) throw failure('INVALID_ARGUMENT');
-    const result = await store.status(accountName, jobId);
+    const checkAccount = () => {
+      if (expectedUserId !== undefined && monitor.targetAccount(accountName).userId !== expectedUserId) throw failure('ABORTED');
+    };
+    if (expectedUserId !== undefined) positiveId(expectedUserId);
+    checkAccount();
+    let result = await store.status(accountName, jobId);
+    checkAccount();
     if (isCleanupActive(result.status) && !jobs.has(accountName)) {
       await store.recover(accountName);
-      return store.status(accountName, jobId);
+      result = await store.status(accountName, jobId);
+      checkAccount();
     }
     return result;
   }
 
-  async function preview({ accountName }: { accountName: string }) {
+  async function preview({ accountName, expectedUserId }: { accountName: string; expectedUserId: string }) {
     requireAccountName(accountName);
+    positiveId(expectedUserId);
     if (stopping || jobs.has(accountName)) throw failure('FAILED_PRECONDITION');
-    const pending = reading.get(accountName);
-    if (pending) return pending;
     const account = monitor.targetAccount(accountName);
+    if (account.userId !== expectedUserId) throw failure('ABORTED');
+    const pending = reading.get(accountName);
+    if (pending) {
+      const plan = await pending;
+      if (plan.userId !== expectedUserId) throw failure('ABORTED');
+      return plan;
+    }
     const work = (async () => {
-      const previous = await status({ accountName });
+      const previous = await status({ accountName, expectedUserId });
       if (isCleanupActive(previous.status)) throw failure('ALREADY_EXISTS');
       if ((previous.retryAfterSeconds ?? 0) > 0) throw failure('RESOURCE_EXHAUSTED');
       const dialogs = await account.cleanup.list();
-      if (stopping || jobs.has(accountName) || monitor.targetAccount(accountName).userId !== account.userId) throw failure('ABORTED');
+      if (stopping || jobs.has(accountName) || monitor.targetAccount(accountName).userId !== expectedUserId) throw failure('ABORTED');
       const previewId = randomUUID();
       for (const [name, plan] of previews) if (plan.expires <= now()) previews.delete(name);
-      previews.set(accountName, { previewId, userId: account.userId, dialogs, expires: now() + sessionCleanup.previewTtlMs });
+      previews.set(accountName, { previewId, userId: expectedUserId, dialogs, expires: now() + sessionCleanup.previewTtlMs });
       const privateChats = dialogs.filter(d => d.kind === 'private').length;
       const channels = dialogs.filter(d => d.kind === 'channel').length;
-      return { accountName, previewId, total: dialogs.length, privateChats, channels,
+      return { accountName, userId: expectedUserId, previewId, total: dialogs.length, privateChats, channels,
         groups: dialogs.length - channels - privateChats, owned: dialogs.filter(d => d.owned).length };
     })();
     reading.set(accountName, work);

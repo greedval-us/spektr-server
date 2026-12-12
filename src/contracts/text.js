@@ -20,3 +20,29 @@ export function originalOffsets(text) {
   }
   return { starts, ends };
 }
+
+const minimumStemLength = 4;
+const boundary = String.raw`[\p{L}\p{N}\p{M}_]`;
+const words = new RegExp(`(?<!${boundary})[а-яё]{${minimumStemLength},}(?!${boundary})`, 'gu');
+
+/** @param {string} key */
+export function russianStem(key) {
+  if (!/^[а-яё]+$/u.test(key)) return null;
+  const stem = key.replace(/[аяоеьй]$/u, '');
+  return stem.length >= minimumStemLength ? stem : null;
+}
+
+/** @param {string} body */
+export function russianWords(body) {
+  return body.matchAll(words);
+}
+
+/** @param {unknown} value @returns {value is string} */
+export function isCatalogText(value) {
+  return typeof value === 'string' && value.isWellFormed() && !value.includes('\0');
+}
+
+/** @param {string} value */
+export function canonicalName(value) {
+  return value.trim().normalize('NFC');
+}

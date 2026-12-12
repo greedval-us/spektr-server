@@ -9,11 +9,13 @@ export function createCleanupStore(pool) {
   async function recover(accountName = null) {
     // Another server can own a live job. Use the same per-account lock as the join worker.
     await transaction(pool, async client => {
+      /** @type {import('pg').QueryResult<{ id: string, account: string }>} */
       const { rows } = await client.query(`SELECT id, account FROM telegram_cleanup_runs WHERE status IN ('queued','running')
         AND confirmation_id IS NOT NULL AND ($1::text IS NULL OR account = $1)`, [accountName]);
       for (const row of rows) {
+        /** @type {import('pg').QueryResult<{ acquired: boolean }>} */
         const lock = await client.query(`SELECT pg_try_advisory_xact_lock(${lockSql.account}) AS acquired`, [row.account]);
-        if (lock.rows[0].acquired) await client.query(`
+        if (lock.rows[0]?.acquired) await client.query(`
           UPDATE telegram_cleanup_runs SET status = 'partial', finished_at = now(), reason = $2
           WHERE id = $1 AND status IN ('queued','running')`, [row.id, interrupted]);
       }

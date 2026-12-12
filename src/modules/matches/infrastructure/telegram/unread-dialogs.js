@@ -3,7 +3,11 @@
 /** @import { Invoke } from '../../../../telegram/types.ts' */
 import { Api, helpers, utils } from 'teleproto';
 import { unreadSchedule } from '../../../../config/telegram.js';
-import { dialogMembership } from '../../../../telegram/dialog-membership.js';
+import { dialogMembership, isGroup } from '../../../../telegram/dialog-membership.js';
+
+/** @typedef {Api.messages.Dialogs | Api.messages.DialogsSlice} DialogPage */
+/** @typedef {Map<string, Api.TypeChat | Api.User>} DialogEntities */
+/** @typedef {{ offsetPeer: Api.TypeInputPeer, offsetId: number, offsetDate: number }} DialogCursor */
 
 /** @param {Api.Dialog | Api.ForumTopic} row */
 function hasUnread(row) {
@@ -16,34 +20,83 @@ function messageDate(message) {
   return message && 'date' in message ? message.date ?? 0 : 0;
 }
 
+/** @param {DialogPage} page */
+function dialogEntities(page) {
+  /** @type {DialogEntities} */
+  const entities = new Map();
+  for (const chat of page.chats) entities.set(utils.getPeerId(chat), chat);
+  for (const user of page.users) {
+    if (user instanceof Api.User) entities.set(utils.getPeerId(user), user);
+  }
+  return entities;
+}
+
+// Deleted users and minimal entities may not provide a usable pagination peer.
+/** @param {DialogPage} page @param {DialogEntities} entities */
+function nextOffset(page, entities) {
+  for (let i = page.dialogs.length - 1; i >= 0; i--) {
+    const dialog = page.dialogs[i];
+    if (!(dialog instanceof Api.Dialog) || dialog.pinned) continue;
+    const peerId = utils.getPeerId(dialog.peer);
+    const entity = entities.get(peerId);
+    if (!entity) continue;
+    let offsetPeer;
+    try {
+      offsetPeer = utils.getInputPeer(entity);
+    } catch {
+      continue;
+    }
+    const offsetId = dialog.topMessage;
+    const message = page.messages.find(m => m.id === offsetId && m.peerId && utils.getPeerId(m.peerId) === peerId);
+    return { key: peerId + ':' + offsetId, cursor: { offsetPeer, offsetId, offsetDate: messageDate(message) } };
+  }
+}
+
+/** @param {Invoke} invoke */
+async function* dialogPages(invoke) {
+  /** @type {DialogCursor} */
+  let cursor = { offsetPeer: new Api.InputPeerEmpty(), offsetId: 0, offsetDate: 0 };
+  /** @type {Set<string>} */
+  const seen = new Set();
+  let excludePinned = false;
+  while (true) {
+    // Omitting folderId includes the main list and the archive.
+    const result = await invoke(new Api.messages.GetDialogs({
+      ...cursor, excludePinned, limit: unreadSchedule.pageSize, hash: helpers.returnBigInt(0),
+    }));
+    if (!('dialogs' in result) || !result.dialogs.length) return;
+    const entities = dialogEntities(result);
+    yield { dialogs: result.dialogs, entities };
+    if (!(result instanceof Api.messages.DialogsSlice)) return;
+    const next = nextOffset(result, entities);
+    if (next) {
+      if (seen.has(next.key)) return;
+      seen.add(next.key);
+      cursor = next.cursor;
+    } else if (excludePinned) return;
+    // A pinned-only first page needs a second request from the beginning.
+    excludePinned = true;
+  }
+}
+
+/** @param {unknown} entity @returns {entity is Api.Chat | Api.Channel} */
+function isReadableGroup(entity) {
+  return isGroup(entity) && dialogMembership(entity) !== null &&
+    !('min' in entity && entity.min) && !('bannedRights' in entity && entity.bannedRights?.viewMessages);
+}
+
 /** @param {Invoke} invoke @param {boolean} includeDiscussions @param {(id:string) => boolean} [canReadChat] */
 export async function unreadDialogs(invoke, includeDiscussions, canReadChat = () => true) {
   /** @type {Map<string, Forum | Unread>} */
   const pending = new Map();
   /** @type {Map<string, DiscussionDialog>} */
   const discussions = new Map();
-  /** @type {Api.TypeInputPeer} */
-  let offsetPeer = new Api.InputPeerEmpty();
-  let offsetPeerId;
-  let offsetId = 0;
-  let offsetDate = 0;
-  let excludePinned = false;
-  while (true) {
-    // Omitting folderId includes the main list and the archive.
-    const result = await invoke(new Api.messages.GetDialogs({
-      offsetPeer, offsetId, offsetDate, excludePinned, limit: unreadSchedule.pageSize, hash: helpers.returnBigInt(0),
-    }));
-    if (!('dialogs' in result)) break;
-    const entities = new Map([...result.chats, ...result.users]
-      .filter(e => !(e instanceof Api.UserEmpty))
-      .map(e => [utils.getPeerId(e), e]));
-    for (const dialog of result.dialogs) {
+  for await (const { dialogs, entities } of dialogPages(invoke)) {
+    for (const dialog of dialogs) {
       if (!(dialog instanceof Api.Dialog)) continue;
       const id = utils.getPeerId(dialog.peer);
       const entity = entities.get(id);
-      if (!(entity instanceof Api.Channel || entity instanceof Api.Chat) || pending.has(id) || !dialogMembership(entity) ||
-          ('min' in entity && entity.min) || ('bannedRights' in entity && entity.bannedRights?.viewMessages)) continue;
-      if (!canReadChat(id)) continue;
+      if (pending.has(id) || !isReadableGroup(entity) || !canReadChat(id)) continue;
       if (includeDiscussions && entity instanceof Api.Channel && entity.broadcast && entity.hasLink) {
         discussions.set(id, { entity, discussion: true });
       }
@@ -53,34 +106,6 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
         pending.set(id, { entity, cursor: dialog.readInboxMaxId, top: dialog.topMessage });
       }
     }
-    if (!(result instanceof Api.messages.DialogsSlice) || !result.dialogs.length) break;
-    // Deleted users and minimal entities do not provide a usable pagination peer.
-    // Resume from the last addressable dialog, even if Telegram repeats its trailing neighbors.
-    /** @type {Api.TypeInputPeer | undefined} */
-    let nextPeer;
-    const last = result.dialogs.findLast(dialog => {
-      if (!(dialog instanceof Api.Dialog) || dialog.pinned) return false;
-      const entity = entities.get(utils.getPeerId(dialog.peer));
-      if (!entity) return false;
-      try {
-        nextPeer = utils.getInputPeer(entity);
-        return true;
-      } catch {
-        return false;
-      }
-    });
-    if (!(last instanceof Api.Dialog) || !nextPeer) {
-      if (excludePinned) break;
-      excludePinned = true;
-      continue;
-    }
-    const lastPeer = utils.getPeerId(last.peer);
-    if (offsetId === last.topMessage && offsetPeerId === lastPeer) break;
-    excludePinned = true;
-    offsetPeerId = lastPeer;
-    offsetId = last.topMessage;
-    offsetPeer = nextPeer;
-    offsetDate = messageDate(result.messages.find(m => m.id === offsetId && m.peerId && utils.getPeerId(m.peerId) === lastPeer));
   }
   return { pending: [...pending.values()], discussions };
 }

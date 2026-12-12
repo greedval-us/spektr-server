@@ -20,20 +20,36 @@ export function dialogMembership(entity) {
 }
 
 /** @param {import('teleproto').TelegramClient} client @param {() => void} requireActive */
-export async function readDialogMemberships(client, requireActive) {
-  /** @type {Map<string, Membership>} */
-  const memberships = new Map();
+async function* dialogMemberships(client, requireActive) {
   try {
     requireActive();
     // With no folder or limit, Teleproto pages through both regular and archived dialogs.
     for await (const { entity } of client.iterDialogs({ ignoreMigrated: true, includeCommunities: true })) {
       requireActive();
       const membership = dialogMembership(entity);
-      if (membership) memberships.set(membership.chatId, membership);
+      if (membership) yield membership;
     }
     requireActive();
-    return [...memberships.values()];
   } catch (error) {
     throw safeError(error);
   }
+}
+
+/** @param {import('teleproto').TelegramClient} client @param {() => void} requireActive */
+export async function readDialogMemberships(client, requireActive) {
+  /** @type {Map<string, Membership>} */
+  const memberships = new Map();
+  for await (const membership of dialogMemberships(client, requireActive)) {
+    memberships.set(membership.chatId, membership);
+  }
+  return [...memberships.values()];
+}
+
+// A positive check may stop early. Only a complete scan establishes absence.
+/** @param {import('teleproto').TelegramClient} client @param {() => void} requireActive @param {string} chatId */
+export async function hasDialogMembership(client, requireActive, chatId) {
+  for await (const membership of dialogMemberships(client, requireActive)) {
+    if (membership.chatId === chatId) return true;
+  }
+  return false;
 }

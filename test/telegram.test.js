@@ -341,7 +341,9 @@ test('converts wire media and album IDs to strings while omitting file credentia
         date: 1700000000, mimeType: 'video/mp4', size: 9007199254740997n, dcId: 2,
         attributes: [
           new Api.DocumentAttributeFilename({ fileName: 'report.mp4' }),
+          new Api.DocumentAttributeImageSize({ w: 64, h: 48 }),
           new Api.DocumentAttributeVideo({ w: 640, h: 480, duration: 2.5 }),
+          new Api.DocumentAttributeFilename({ fileName: 'ignored.mp4' }),
         ],
       }),
       video: true,
@@ -357,6 +359,34 @@ test('converts wire media and album IDs to strings while omitting file credentia
     video: true, voice: false, round: false, sticker: false, animated: false,
   });
   assert.deepEqual(JSON.parse(JSON.stringify(details)), details);
+});
+
+test('web previews, polls and reactions retain public metadata and exact IDs', () => {
+  const webpage = new Api.WebPage({
+    url: 'https://example.org', title: 'Title', siteName: 'Site', embedHtml: '<iframe></iframe>',
+  });
+  const preview = message({ media: new Api.MessageMediaWebPage({ webpage }) });
+  assert.deepEqual(normalizeMessage('primary', preview).details.media, {
+    type: 'webPage', url: 'https://example.org', title: 'Title', siteName: 'Site', description: null,
+  });
+  const poll = new Api.Poll({
+    id: 9007199254740993n, closed: true, question: new Api.TextWithEntities({ text: 'Vote?' }),
+    answers: ['Yes', 'No'].map(text => new Api.PollAnswer({ text: new Api.TextWithEntities({ text }) })),
+  });
+  const results = new Api.PollResults({ totalVoters: 3, solution: 'private' });
+  const reactions = new Api.MessageReactions({ results: [
+    new Api.ReactionCount({ reaction: new Api.ReactionEmoji({ emoticon: '👍' }), count: 2 }),
+    new Api.ReactionCount({ reaction: new Api.ReactionCustomEmoji({ documentId: 9007199254740995n }), count: 1 }),
+  ] });
+  const vote = message({ media: new Api.MessageMediaPoll({ poll, results }), reactions });
+  const { details } = normalizeMessage('primary', vote);
+  assert.deepEqual(details.media, {
+    type: 'poll', id: '9007199254740993', question: 'Vote?', answers: ['Yes', 'No'], totalVoters: 3, closed: true,
+  });
+  assert.deepEqual(details.reactions, [
+    { type: 'emoji', emoji: '👍', documentId: null, count: 2 },
+    { type: 'customEmoji', emoji: null, documentId: '9007199254740995', count: 1 },
+  ]);
 });
 
 test('retains contact attachment type without serializing its phone or vCard', () => {

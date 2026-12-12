@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import fs, { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -226,4 +227,39 @@ test('two server starts load the same private gRPC token', async t => {
   assert.match(tokens[0], /^[A-Za-z0-9_-]{43}$/);
   assert.equal(tokens[0], tokens[1]);
   assert.equal(await grpcToken(directory), tokens[0]);
+});
+
+test('a session scan respects the configured parallelism and visits every offline file', async t => {
+  const { directory } = await fixture(t);
+  const names = ['one', 'two', 'three', 'four', 'five'];
+  await Promise.all(names.map(name => writeFile(join(directory, name + '.session'), 'saved')));
+  const original = fs.lstat;
+  let active = 0, peak = 0;
+  const stat = t.mock.method(fs, 'lstat', async (...args) => {
+    peak = Math.max(peak, ++active);
+    try { return await original(...args); } finally { active--; }
+  });
+  syncBuiltinESMExports();
+  try {
+    const catalog = new SessionCatalog(directory, async rows => rows.map(accountName => ({ accountName, connected: false })), 2);
+    const result = await catalog.list([]);
+    assert.deepEqual(result.sessions.map(row => row.accountName).sort(), names.sort());
+    assert.equal(peak, 2);
+  } finally {
+    stat.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('offline scans prefer removal markers and cover every file across multiple batches', async t => {
+  const { directory } = await fixture(t);
+  const names = Array.from({ length: 41 }, (_, i) => 'offline' + i);
+  await Promise.all(names.map(name => writeFile(join(directory, name + '.session'), 'saved')));
+  await writeFile(join(directory, 'offline0.session.removing'), 'pending');
+  const catalog = new SessionCatalog(directory, async rows => rows.map(accountName => ({ accountName, connected: false })));
+  const pending = await sessionFiles(directory, 'offline0').snapshot(true);
+  const result = await catalog.list([]);
+  assert.deepEqual(result.sessions.map(row => row.accountName).sort(), names.sort());
+  assert.equal(result.sessions.find(row => row.accountName === 'offline0').revision, pending.revision);
+  assert.deepEqual(await catalog.list([]), result);
 });

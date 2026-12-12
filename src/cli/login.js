@@ -8,6 +8,7 @@ import { hasFileError } from '../config/file-errors.ts';
 import { createPool, migrate } from '../db/index.js';
 import { createTelegramErrorRecorder } from '../modules/sessions/infrastructure/postgres/telegram-errors.js';
 import { createGuardedLogin } from '../modules/sessions/infrastructure/telegram/login-guard.js';
+import { validFloodWaitSeconds } from '../telegram/flood-wait.js';
 
 async function login() {
   const name = validateAccountName(process.argv[2]);
@@ -76,7 +77,12 @@ async function login() {
   }
 }
 
-login().catch(error => {
-  console.error(error.retryAfterSeconds ? `Telegram ограничил число попыток. Повторите вход через ${error.retryAfterSeconds} с.` : error.message);
+login().catch(/** @param {unknown} error */ error => {
+  const seconds = error && typeof error === 'object' && 'retryAfterSeconds' in error ? error.retryAfterSeconds : undefined;
+  if (validFloodWaitSeconds(seconds) && seconds > 0) {
+    console.error(`Telegram ограничил число попыток. Повторите вход через ${seconds} с.`);
+  } else {
+    console.error(error instanceof Error ? error.message : 'Не удалось войти в Telegram.');
+  }
   process.exitCode = 1;
 });

@@ -5,6 +5,28 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { loadConfig } from '../src/config/index.js';
 
+test('session scan concurrency and shared chat retry accept only bounded positive integers', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'spektr-settings-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const env = { SESSION_DIR: directory, RULES_FILE: join(directory, 'rules.json') };
+  await writeFile(env.RULES_FILE, '[]');
+  for (const overrides of [{}, { SESSION_SCAN_CONCURRENCY: '', SHARED_CHAT_RETRY_MS: '' }]) {
+    const config = await loadConfig({ ...env, ...overrides });
+    assert.equal(config.sessionScanConcurrency, 16);
+    assert.equal(config.sharedChatRetryMs, 60_000);
+  }
+  for (const [scan, retry] of [[1, 1], [128, 2_147_483_647]]) {
+    const config = await loadConfig({ ...env, SESSION_SCAN_CONCURRENCY: String(scan), SHARED_CHAT_RETRY_MS: String(retry) });
+    assert.equal(config.sessionScanConcurrency, scan);
+    assert.equal(config.sharedChatRetryMs, retry);
+  }
+  await assert.rejects(loadConfig({ ...env, SESSION_SCAN_CONCURRENCY: '129' }), /SESSION_SCAN_CONCURRENCY.*128/);
+  for (const value of ['0', '-1', '2.5', '1e1', ' ', '2147483648']) {
+    await assert.rejects(loadConfig({ ...env, SESSION_SCAN_CONCURRENCY: value }), /SESSION_SCAN_CONCURRENCY/);
+    await assert.rejects(loadConfig({ ...env, SHARED_CHAT_RETRY_MS: value }), /SHARED_CHAT_RETRY_MS/);
+  }
+});
+
 test('a fresh checkout uses example rules until a local rules file is created', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'spektr-config-'));
   const original = process.cwd();

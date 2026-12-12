@@ -1,0 +1,94 @@
+import type { Pool, PoolClient } from 'pg';
+import type { SqlConnection } from '../../../../db/session-locks.ts';
+import type { Session, JoinWork } from '../../domain/target.ts';
+import { JoinCandidates, type DueTarget, type EligibleAccount } from '../../domain/join-candidates.ts';
+import { targetStatus } from '../../../../contracts/targets.js';
+import { clearance } from '../../../../db/join-clearance.js';
+import { lockSql } from '../../../../db/lock-keys.js';
+import { joinWorkerSchedule } from '../../../../config/telegram.js';
+import { transaction } from '../../../../db/pool.js';
+import { reconcileReadyReimports } from './target-coverage.ts';
+
+export { clearance };
+
+export async function reserveJoinAttempt(client: SqlConnection, userId: string, intervalSeconds: number) {
+  // Commit the next eligible time before the request can reach Telegram.
+  const result = await client.query(`
+    INSERT INTO telegram_join_pacing (telegram_user_id, next_attempt_at)
+    VALUES ($1, clock_timestamp() + $2 * interval '1 second')
+    ON CONFLICT (telegram_user_id) DO UPDATE SET next_attempt_at = clock_timestamp() + $2 * interval '1 second'
+    WHERE telegram_join_pacing.next_attempt_at <= clock_timestamp()`, [userId, intervalSeconds]);
+  return result.rowCount === 1;
+}
+
+async function lockAccounts(client: PoolClient, names: string[], ids: string[]) {
+  await client.query(`
+    INSERT INTO telegram_accounts (account, telegram_user_id, accepts_joins)
+    SELECT name, id, true FROM unnest($1::text[], $2::bigint[]) AS online(name, id)
+    ON CONFLICT DO NOTHING`, [names, ids]);
+  const { rows } = await client.query<EligibleAccount>(`
+    SELECT a.account AS "accountName", a.accepts_joins AS "acceptsJoins", a.join_capacity_reached AS "atCapacity",
+      coalesce(p.next_attempt_at > now(), false) AS paced,
+      EXISTS (SELECT 1 FROM telegram_account_restrictions r WHERE r.telegram_user_id = a.telegram_user_id) AS restricted
+    FROM telegram_accounts a
+    JOIN unnest($1::text[], $2::bigint[]) AS online(name, id)
+      ON a.account = online.name AND a.telegram_user_id = online.id
+    LEFT JOIN telegram_join_pacing p ON p.telegram_user_id = a.telegram_user_id
+    WHERE (a.join_blocked_until IS NULL OR a.join_blocked_until <= now()) AND ${clearance}
+    ORDER BY (SELECT count(*) FROM telegram_join_targets t WHERE t.account = a.account
+      AND t.status IN ('assigned', 'joining', 'awaiting_approval', 'joined')), a.account
+    FOR UPDATE OF a`, [names, ids]);
+  return new JoinCandidates(rows);
+}
+
+async function lockDueTarget(client: PoolClient, candidates: JoinCandidates, names: string[], ready: () => boolean) {
+  const { joinAccounts, approvalAccounts, canCheckNewTargets } = candidates;
+  if (!approvalAccounts.length) return;
+  const { rows: [due] } = await client.query<DueTarget>(`
+    SELECT t.id, t.account, t.status FROM telegram_join_targets t LEFT JOIN telegram_accounts a ON a.account = t.account
+    WHERE t.next_join_at <= now() AND ((t.status = 'awaiting_approval' AND t.account = ANY($3::text[]))
+      OR ($4 AND t.status IN ('pending', 'assigned', 'joining') AND (
+      t.status = 'pending' OR t.account = ANY($1::text[]) OR (
+        t.status = 'assigned' AND (NOT a.accepts_joins OR NOT (t.account = ANY($2::text[])))
+        AND NOT a.join_capacity_reached AND (a.join_blocked_until IS NULL OR a.join_blocked_until <= now())
+      )
+    ))) ORDER BY t.next_join_at, t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED`, [joinAccounts, names, approvalAccounts, canCheckNewTargets]);
+  if (!due || due.status === targetStatus.awaitingApproval || ready()) return due;
+  // Approval checks perform no join. Continue polling them while new work waits for a snapshot.
+  const { rows } = await client.query<DueTarget>(`
+    SELECT id, account, status FROM telegram_join_targets WHERE status = 'awaiting_approval'
+      AND next_join_at <= now() AND account = ANY($1::text[])
+    ORDER BY next_join_at, id LIMIT 1 FOR UPDATE SKIP LOCKED`, [approvalAccounts]);
+  return rows[0];
+}
+
+export async function reserveNextTarget(pool: Pool, connectedSessions: () => Session[],
+  isReadyForAssignment: (sessions: Session[]) => boolean): Promise<JoinWork | null> {
+  if (!connectedSessions().length) return null;
+  return transaction(pool, async client => {
+    // Serialize load calculations and assignments. Release before any Telegram I/O.
+    const election = await client.query<{ won: boolean }>(`
+      SELECT pg_try_advisory_xact_lock(${lockSql.distribution}) AS won`);
+    if (!election.rows[0]?.won) return null;
+    const sessions = connectedSessions();
+    if (!sessions.length) return null;
+    const names = sessions.map(session => session.accountName);
+    const ids = sessions.map(session => session.userId);
+    // An import can commit its recheck flag just after a scan published its results.
+    const deferred = await client.query<{ account: string }>(
+      'SELECT DISTINCT account FROM telegram_join_targets WHERE recheck_membership AND account IS NOT NULL');
+    if (deferred.rowCount && isReadyForAssignment(sessions)) {
+      await reconcileReadyReimports(client, deferred.rows.map(row => row.account));
+    }
+    const candidates = await lockAccounts(client, names, ids);
+    const due = await lockDueTarget(client, candidates, names, () => isReadyForAssignment(sessions));
+    const work = due && candidates.assign(due);
+    if (!work) return null;
+    // Lease the check only. The selected reader may discover that another
+    // account already owns the chat, or that membership is still unknown.
+    await client.query(`
+      UPDATE telegram_join_targets SET next_join_at = now() + $2 * interval '1 second' WHERE id = $1`,
+    [work.id, joinWorkerSchedule.reservationSeconds]);
+    return work;
+  });
+}

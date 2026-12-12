@@ -137,6 +137,50 @@ test('a failed post-commit refresh preserves the write result and the next poll 
   assert.equal(collector.hasRules(), true);
 });
 
+test('waiting deliveries use the last working snapshot when a shared activation fails', async t => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const gate = Promise.withResolvers();
+  const saved = [];
+  let loads = 0;
+  const collector = createMessageCollector({
+    loadRules: async () => ++loads === 1 ? [phrase] : gate.promise,
+    saveMessage: async (message, matches) => saved.push([message.id, matches[0].priority]),
+  });
+  await collector.refreshRules();
+  const first = collector.rulesChanged();
+  const second = collector.rulesChanged();
+  const waiting = collector.receive({ text: phrase.value, id: 1 });
+  await flush();
+  assert.deepEqual(saved, []);
+  gate.reject(new Error('snapshot unavailable'));
+  await Promise.all([first, second, waiting]);
+  await collector.receive({ text: phrase.value, id: 2 });
+  assert.deepEqual(saved, [[1, 1], [2, 1]]);
+  assert.equal(warn.mock.callCount(), 1);
+});
+
+test('a failed activation cannot release a delivery before the next committed update settles', async t => {
+  t.mock.method(console, 'warn', () => {});
+  const firstLoad = Promise.withResolvers();
+  const secondLoad = Promise.withResolvers();
+  const saved = [];
+  let loads = 0;
+  const collector = createMessageCollector({
+    loadRules: async () => ++loads === 1 ? firstLoad.promise : secondLoad.promise,
+    saveMessage: async (_, matches) => saved.push(matches[0].priority),
+  });
+  const first = collector.rulesChanged();
+  await flush();
+  const waiting = collector.receive({ text: phrase.value });
+  const second = collector.rulesChanged();
+  firstLoad.reject(new Error('first load failed'));
+  await first;
+  assert.deepEqual(saved, []);
+  secondLoad.resolve([{ ...phrase, priority: 7 }]);
+  await Promise.all([second, waiting]);
+  assert.deepEqual(saved, [7]);
+});
+
 test('a delivery waiting for one activation follows a second committed update too', async () => {
   const started = Promise.withResolvers();
   const gate = Promise.withResolvers();
@@ -159,6 +203,27 @@ test('a delivery waiting for one activation follows a second committed update to
   gate.resolve();
   await Promise.all([delivery, first, second]);
   assert.deepEqual(saved, [2]);
+});
+
+test('an earlier database error takes precedence over an invalid input row during fallback', async t => {
+  const changed = t.mock.fn();
+  const attempted = [];
+  const catalog = createRuleCatalog(transactionalPool(async (sql, params) => {
+    if (sql.includes('jsonb_to_recordset')) {
+      assert.deepEqual(JSON.parse(params[0]).map(item => item.ordinal), [0, 1, 2, 3]);
+      throw Object.assign(new Error(), { code: '23503' });
+    }
+    attempted.push(params[0]);
+    if (params[0] === 'duplicate') throw Object.assign(new Error(), { code: '23505' });
+    if (params[0] === 'missing') throw Object.assign(new Error(), { code: '23503' });
+    return { rowCount: 1 };
+  }), changed);
+  const rules = ['first', 'duplicate', 'missing', 'untouched', ''].map(value => ({ ...phrase, value }));
+  assert.deepEqual(await catalog.importRules({ rules }), {
+    added: 1, duplicates: 1, failedRow: 3, errorCode: 'NOT_FOUND',
+  });
+  assert.deepEqual(attempted, ['first', 'duplicate', 'missing']);
+  assert.equal(changed.mock.callCount(), 1);
 });
 
 test('import refreshes only once for a committed fallback prefix even if a later write fails', async t => {

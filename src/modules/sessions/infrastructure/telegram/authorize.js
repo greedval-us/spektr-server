@@ -9,8 +9,11 @@ import { loginFailure as failure, isLoginFailure, fromTelegram } from './login-e
 
 /** @param {AbortSignal} signal */
 function aborted(signal) {
-  return failure(signal.reason?.name === 'TimeoutError' || signal.reason?.code === 'DEADLINE_EXCEEDED'
-    ? 'DEADLINE_EXCEEDED' : 'CANCELLED');
+  /** @type {unknown} */
+  const reason = signal.reason;
+  const expired = reason !== null && typeof reason === 'object' &&
+    (('name' in reason && reason.name === 'TimeoutError') || ('code' in reason && reason.code === 'DEADLINE_EXCEEDED'));
+  return failure(expired ? 'DEADLINE_EXCEEDED' : 'CANCELLED');
 }
 
 /**

@@ -11,9 +11,12 @@ export interface TelegramAccount {
 }
 
 export interface DepartureAccount extends Pick<TelegramAccount, 'userId' | 'inspect'> {
-  listMemberships(): Promise<ReadonlyArray<{ chatId: string }>>;
   leaveGroup(chatId: string, before?: () => Promise<boolean | void>):
     Promise<'blocked' | 'owner' | 'left' | 'absent' | 'retained'>;
+}
+
+export interface SharedChatAccount extends Pick<DepartureAccount, 'userId' | 'leaveGroup'> {
+  hasMembership(chatId: string): Promise<boolean>;
 }
 
 export interface MembershipDirectory {

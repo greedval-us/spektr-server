@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type grpc from '@grpc/grpc-js';
 import type { TelegramSessionsDefinition, TelegramSessionsHandlers } from '../../.cache/grpc/spektr/v1/TelegramSessions.js';
 import type { createServices } from '../runtime/services.js';
@@ -61,9 +62,16 @@ export function sessionHandlers(
     deleteSession: secured(() => { throw failure('FAILED_PRECONDITION'); }),
     deleteSessionChecked: secured(({ accountName = '', expectedRevision = '' }) =>
       handlers.remove({ accountName, expectedRevision })),
-    listSessions: secured(() => handlers.listSessions()),
+    listSessions: secured(async ({ knownVersion }) => {
+      const page = await handlers.listSessions();
+      if (knownVersion === undefined) return page;
+      const version = createHash('sha256').update(JSON.stringify(page.sessions)).digest('base64url');
+      return version === knownVersion ? { sessions: [], version } : { ...page, version };
+    }),
     listSessionErrors: secured(request => handlers.listSessionErrors(request)),
-    previewSessionCleanup: secured(({ accountName = '' }) => handlers.cleanup.preview({ accountName })),
+    previewSessionCleanup: secured(() => { throw failure('FAILED_PRECONDITION'); }),
+    previewSessionCleanupChecked: secured(({ accountName = '', expectedUserId = '' }) =>
+      handlers.cleanup.preview({ accountName, expectedUserId })),
     cleanSession: secured(async ({ accountName = '', previewId = '' }) =>
       cleanupReply(await handlers.cleanup.start({ accountName, previewId }))),
     getSessionCleanup: secured(async ({ accountName = '', ...request }) =>

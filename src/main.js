@@ -68,7 +68,7 @@ async function main() {
   }
 }
 
-main().catch(error => {
-  console.error(error.message);
+main().catch(/** @param {unknown} error */ error => {
+  console.error(error instanceof Error ? error.message : 'Не удалось запустить Spektr.');
   process.exitCode = 1;
 });

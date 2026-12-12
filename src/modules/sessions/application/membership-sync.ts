@@ -10,6 +10,13 @@ type SyncOptions = ScanDependencies & {
   onSynchronized?(): void;
 };
 
+type SyncState =
+  | { phase: 'idle'; completedAt?: number }
+  | { phase: 'scheduled'; cancel(): void }
+  | { phase: 'running'; work: Promise<boolean> }
+  | { phase: 'error'; retryAt: number }
+  | { phase: 'stopped'; drained: Promise<void> | undefined };
+
 export class MembershipSync {
   readonly userId: string;
   readonly #scan: ReturnType<typeof createMembershipScan>;
@@ -18,99 +25,106 @@ export class MembershipSync {
   readonly #current: SyncOptions['isOnline'];
   readonly #onSynchronized: SyncOptions['onSynchronized'];
   #predecessor: Promise<void> | undefined;
-  #work: Promise<void> | undefined;
-  #cancelTimer: (() => void) | undefined;
-  #stopped = false;
+  #state: SyncState = { phase: 'idle' };
   #changed = false;
   #nextChangeAt = 0;
-  #retryAt = 0;
-  #completedAt: number | null = null;
 
   constructor(options: SyncOptions) {
     this.userId = options.userId;
     this.#scan = createMembershipScan(options);
     this.#schedule = options.schedule;
     this.#now = options.now;
-    this.#current = () => !this.#stopped && options.isOnline();
+    this.#current = () => this.#state.phase !== 'stopped' && options.isOnline();
     this.#onSynchronized = options.onSynchronized;
     this.#predecessor = options.predecessor;
   }
 
-  get status() { return this.#work || this.#cancelTimer ? 'syncing' : this.#retryAt ? 'error' : 'ready'; }
+  get status() {
+    const { phase } = this.#state;
+    if (phase === 'running' || phase === 'scheduled') return 'syncing';
+    return phase === 'error' ? 'error' : 'ready';
+  }
+
+  #available(now: number) {
+    const state = this.#state;
+    return state.phase === 'idle' || (state.phase === 'error' && now >= state.retryAt);
+  }
 
   notify() {
-    if (this.#stopped) return;
+    if (this.#state.phase === 'stopped') return;
     this.#changed = true;
     const now = this.#now();
-    if (!this.#work && now >= this.#retryAt) this.#after(membershipTiming.changeDelay(now, this.#nextChangeAt));
+    if (this.#available(now)) this.#after(membershipTiming.changeDelay(now, this.#nextChangeAt));
   }
 
   ensureFresh(force = false): boolean {
-    if (!force && this.status === 'ready' && !this.#changed && this.#completedAt !== null &&
-        membershipTiming.isFresh(this.#now(), this.#completedAt)) return true;
-    this.#synchronize();
+    const state = this.#state;
+    if (!force && state.phase === 'idle' && !this.#changed && state.completedAt !== undefined &&
+        membershipTiming.isFresh(this.#now(), state.completedAt)) return true;
+    void this.#synchronize();
     return false;
   }
 
   async refreshAfterCleanup(): Promise<boolean> {
-    await this.#work;
+    if (this.#state.phase === 'running') await this.#state.work;
     if (!this.#current()) return false;
-    if (this.#changed) this.#clearTimer();
-    this.#completedAt = null;
-    this.#synchronize();
-    await this.#work;
-    return this.#current() && this.#completedAt !== null;
+    if (this.#changed && this.#state.phase === 'scheduled') {
+      this.#state.cancel();
+      this.#state = { phase: 'idle' };
+    }
+    return await this.#synchronize() && this.#current();
   }
 
   stop() {
-    this.#stopped = true;
-    this.#clearTimer();
-    return this.#work ?? this.#predecessor;
-  }
-
-  #clearTimer() {
-    this.#cancelTimer?.();
-    this.#cancelTimer = undefined;
+    const state = this.#state;
+    if (state.phase === 'stopped') return state.drained;
+    const drained = state.phase === 'running' ? state.work.then(() => {}) : this.#predecessor;
+    this.#state = { phase: 'stopped', drained };
+    if (state.phase === 'scheduled') state.cancel();
+    return drained;
   }
 
   #after(delayMs: number) {
-    if (this.#cancelTimer || this.#stopped) return;
-    this.#cancelTimer = this.#schedule(delayMs, () => {
-      this.#cancelTimer = undefined;
-      if (this.#current()) this.#synchronize();
+    const cancel = this.#schedule(delayMs, () => {
+      if (this.#state.phase !== 'scheduled' || this.#state.cancel !== cancel) return;
+      this.#state = { phase: 'idle' };
+      if (this.#current()) void this.#synchronize();
     });
+    this.#state = { phase: 'scheduled', cancel };
   }
 
   #synchronize() {
-    if (this.#stopped || this.#work || this.#cancelTimer || this.#now() < this.#retryAt) return;
-    if (this.#changed) this.#nextChangeAt = membershipTiming.nextChange(this.#now());
+    const now = this.#now();
+    if (!this.#available(now)) return false;
+    if (this.#changed) this.#nextChangeAt = membershipTiming.nextChange(now);
     this.#changed = false;
-    this.#work = this.#run();
+    const work = this.#run();
+    this.#state = { phase: 'running', work };
+    return work;
   }
 
   async #run() {
-    let updated = false;
     try {
       // The previous identity can still be writing under this account name.
       await this.#predecessor;
       this.#predecessor = undefined;
       const result = await this.#scan(this.#current);
-      if (result === 'published') {
-        this.#completedAt = this.#now();
-        this.#retryAt = 0;
-        updated = true;
-      } else if (result === 'discarded') {
-        this.#completedAt = null;
+      if (this.#state.phase === 'stopped') return false;
+      if (result === 'discarded') {
         this.#after(membershipTiming.retryDelay());
+        return false;
       }
+      this.#state = result === 'published' ? { phase: 'idle', completedAt: this.#now() } : { phase: 'idle' };
+      if (result !== 'published' || !this.#current()) return false;
     } catch (error) {
-      this.#retryAt = this.#now() + membershipTiming.retryDelay(error);
-    } finally {
-      this.#work = undefined;
+      if (this.#state.phase !== 'stopped') {
+        this.#state = { phase: 'error', retryAt: this.#now() + membershipTiming.retryDelay(error) };
+      }
+      return false;
     }
-    if (!this.#current()) return;
     // An update during pagination can concern an already scanned page.
     if (this.#changed) this.notify();
-    if (updated) this.#onSynchronized?.();
+    this.#onSynchronized?.();
+    return true;
   }
 }

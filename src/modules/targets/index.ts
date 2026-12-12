@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import { reserveNextTarget } from './infrastructure/postgres/join-queue.js';
+import { reserveNextTarget } from './infrastructure/postgres/join-queue.ts';
 import { processTargetRemoval, reconcileSharedChat } from './infrastructure/queue-maintenance.ts';
 import { createTargetCommands } from './application/commands.ts';
 import { createTargetQueries } from './application/queries.ts';
@@ -18,11 +18,12 @@ interface TargetDependencies {
   listSavedSessions?: () => Promise<string[]>;
   refreshSessionMemberships?: (session: Session) => void;
   joinAttemptIntervalSeconds?: number;
+  sharedChatRetryMs?: number | undefined;
   onMembershipsChanged?: () => Promise<void>;
 }
 
 export function createTargetService({ pool, monitor, isReadyForAssignment = () => true, listSavedSessions,
-  refreshSessionMemberships, joinAttemptIntervalSeconds, onMembershipsChanged }: TargetDependencies) {
+  refreshSessionMemberships, joinAttemptIntervalSeconds, sharedChatRetryMs, onMembershipsChanged }: TargetDependencies) {
   const directory: MembershipDirectory = {
     online: fallback => monitor?.connectedSessions?.() ?? (fallback ? [fallback] : []),
     ready: isReadyForAssignment,
@@ -45,7 +46,7 @@ export function createTargetService({ pool, monitor, isReadyForAssignment = () =
     ...(refreshSessionMemberships && { refreshSessionMemberships }),
     ...(onMembershipsChanged && { onMembershipsChanged }),
     processRemoval: () => processTargetRemoval(pool, monitor),
-    reconcileShared: online => reconcileSharedChat(pool, monitor, online),
+    reconcileShared: online => reconcileSharedChat(pool, monitor, online, sharedChatRetryMs),
     reserve: () => reserveNextTarget(pool, directory.online, directory.ready),
     join,
   });

@@ -4,16 +4,19 @@ import { isValidAccountName } from '../contracts/telegram.js';
 import { compileRules } from '../modules/rules/domain/index.js';
 import { hasFileError } from './file-errors.ts';
 import { networkDefaults, readPort } from './network.js';
-import { joinAttemptIntervalSeconds, telegramConfig } from './telegram.js';
+import { joinAttemptIntervalSeconds, joinWorkerSchedule, telegramConfig } from './telegram.js';
 
 export const ruleRefreshIntervalMs = 30_000;
 
-/** @param {NodeJS.ProcessEnv} env @param {'JOIN_ATTEMPT_INTERVAL_SECONDS' | 'RULE_REFRESH_INTERVAL_MS'} name @param {number} fallback */
-function interval(env, name, fallback) {
+/** @param {NodeJS.ProcessEnv} env
+ * @param {'JOIN_ATTEMPT_INTERVAL_SECONDS' | 'RULE_REFRESH_INTERVAL_MS' | 'SESSION_SCAN_CONCURRENCY' | 'SHARED_CHAT_RETRY_MS'} name
+ * @param {number} fallback
+ * @param {number} [maximum] */
+function readPositiveInteger(env, name, fallback, maximum = 2_147_483_647) {
   const raw = env[name];
   if (raw == null || raw === '') return fallback;
-  if (!/^[1-9]\d*$/.test(raw) || Number(raw) > 2_147_483_647) {
-    throw new Error(`${name} должен быть целым числом от 1 до 2147483647`);
+  if (!/^[1-9]\d*$/.test(raw) || Number(raw) > maximum) {
+    throw new Error(`${name} должен быть целым числом от 1 до ${maximum}`);
   }
   return Number(raw);
 }
@@ -47,8 +50,8 @@ export function sessionDirectory(env) {
 export const sessionSuffix = '.session';
 export const removingSessionSuffix = '.session.removing';
 
-/** @param {string} directory @param {'saved' | 'removing' | 'all'} [state] */
-export async function listAccountNames(directory, state = 'saved') {
+/** @param {string} directory */
+export async function listSessionFiles(directory) {
   const files = await readdir(directory, { withFileTypes: true });
   /** @type {Set<string>} */
   const saved = new Set();
@@ -66,6 +69,12 @@ export async function listAccountNames(directory, state = 'saved') {
       logEvent('session.filename.invalid');
     }
   }
+  return { saved, removing };
+}
+
+/** @param {string} directory @param {'saved' | 'removing' | 'all'} [state] */
+export async function listAccountNames(directory, state = 'saved') {
+  const { saved, removing } = await listSessionFiles(directory);
   if (state === 'removing') return [...removing];
   if (state === 'all') return [...new Set([...saved, ...removing])];
   return [...saved].filter(name => !removing.has(name));
@@ -73,8 +82,10 @@ export async function listAccountNames(directory, state = 'saved') {
 
 /** @param {NodeJS.ProcessEnv} env */
 export async function loadConfig(env) {
-  const joinInterval = interval(env, 'JOIN_ATTEMPT_INTERVAL_SECONDS', joinAttemptIntervalSeconds);
-  const refreshInterval = interval(env, 'RULE_REFRESH_INTERVAL_MS', ruleRefreshIntervalMs);
+  const joinInterval = readPositiveInteger(env, 'JOIN_ATTEMPT_INTERVAL_SECONDS', joinAttemptIntervalSeconds);
+  const refreshInterval = readPositiveInteger(env, 'RULE_REFRESH_INTERVAL_MS', ruleRefreshIntervalMs);
+  const sessionScanConcurrency = readPositiveInteger(env, 'SESSION_SCAN_CONCURRENCY', telegramConfig.maxConcurrentSessionReads, 128);
+  const sharedChatRetryMs = readPositiveInteger(env, 'SHARED_CHAT_RETRY_MS', joinWorkerSchedule.sharedChatRetryMs);
   const port = readPort(env, 'PORT', networkDefaults.httpPort);
   const host = env.HOST || networkDefaults.host;
   let rulesFile = env.RULES_FILE || './config/rules.json';
@@ -99,5 +110,6 @@ export async function loadConfig(env) {
   const accounts = await listAccountNames(directory);
   const credentials = env.TELEGRAM_API_ID || env.TELEGRAM_API_HASH
     ? telegramCredentials(env) : { apiId: undefined, apiHash: undefined };
-  return { host, port, accounts, directory, matchRules, joinInterval, refreshInterval, ...credentials };
+  return { host, port, accounts, directory, matchRules, joinInterval, refreshInterval,
+    sessionScanConcurrency, sharedChatRetryMs, ...credentials };
 }

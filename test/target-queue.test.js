@@ -4,6 +4,7 @@ import test from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
 import { createTargetQueue } from '../src/modules/targets/application/queue-scheduler.ts';
 import { executeRemoval } from '../src/modules/targets/application/removal.ts';
+import { resolveSharedChat } from '../src/modules/targets/application/shared-chat.ts';
 import { joinWorkerSchedule } from '../src/config/telegram.js';
 
 test('optional error properties can be omitted or undefined, malformed retry data is rejected', () => {
@@ -18,6 +19,42 @@ test('optional error properties can be omitted or undefined, malformed retry dat
 });
 
 const sessions = [{ accountName: 'first', userId: '1' }, { accountName: 'second', userId: '2' }];
+
+test('leaving a shared chat requires a live membership and unchanged identities on both sides', async () => {
+  const job = { chatId: '-21', pair: sessions };
+  for (const changed of ['first', 'second', null]) {
+    const events = [];
+    const accounts = {
+      first: {
+        userId: '1',
+        async hasMembership(chatId) {
+          events.push(['verify', chatId]);
+          if (changed) accounts[changed].userId = '3';
+          return true;
+        },
+      },
+      second: {
+        userId: '2',
+        async leaveGroup(chatId, confirm) {
+          if (!await confirm()) return 'retained';
+          events.push(['leave', chatId]);
+          return 'left';
+        },
+      },
+    };
+    const work = resolveSharedChat(job, {
+      async transfer(from, to) { events.push(['transfer', from.userId, to.userId]); },
+      async forget(member) { events.push(['forget', member.userId]); },
+    }, name => accounts[name]);
+    if (changed) {
+      await assert.rejects(work, { code: 'ABORTED' });
+      assert.deepEqual(events, [['verify', '-21']]);
+    } else {
+      await work;
+      assert.deepEqual(events, [['verify', '-21'], ['transfer', '2', '1'], ['leave', '-21'], ['forget', '2']]);
+    }
+  }
+});
 
 test('retrying removals cannot starve work on another account', async () => {
   let now = 0;
