@@ -80,6 +80,7 @@ test('removing a target cancels only its aliases, waits for Telegram and invalid
   await assert.rejects(targets.remove({ id, expectedAccountName: '' }), { code: 'ABORTED' });
   await assert.rejects(targets.remove({ id, expectedAccountName: 'other', expectedChatId: '-707' }), { code: 'ABORTED' });
   await assert.rejects(targets.remove({ id, expectedAccountName: 'reader', expectedChatId: '-808' }), { code: 'ABORTED' });
+  await assert.rejects(targets.remove({ id, expectedAccountName: 'reader', expectedChatId: '' }), { code: 'ABORTED' });
   assert.deepEqual((await targets.list()).targets, beforeRemoval);
   assert.deepEqual(await targets.remove({ id, expectedAccountName: 'reader', expectedChatId: '-707' }), { id, status: 'removing' });
   await assert.rejects(targets.remove({ id, expectedAccountName: 'other' }), { code: 'ABORTED' });
