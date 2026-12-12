@@ -1,9 +1,8 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
-import { clientAccessLimits } from '../config/client-access.js';
+import { APPROVAL_CODE_BYTES, APPROVAL_CODE_PATTERN, clientAccessLimits, ENROLLMENT_PROOF_PATTERN,
+  PROOF_HASH_PATTERN } from '../config/client-access.js';
 import { transaction } from '../db/pool.js';
 
-const proofPattern = /^[a-f0-9]{64}$/;
-const codePattern = /^[A-F0-9]{8}$/;
 const tokenPattern = /^sc1\.[A-Za-z0-9_-]{43}$/;
 
 function digest(value) {
@@ -38,7 +37,7 @@ async function newRequest(pool, proofHash, peerHash) {
       throw problem('RESOURCE_EXHAUSTED');
     }
     for (let attempt = 0; attempt < clientAccessLimits.approvalCodeAttempts; attempt++) {
-      const code = randomBytes(4).toString('hex').toUpperCase();
+      const code = randomBytes(APPROVAL_CODE_BYTES).toString('hex').toUpperCase();
       const result = await client.query(`
         INSERT INTO client_access_requests (proof_hash, peer_hash, approval_code, nonce)
         VALUES ($1, $2, $3, $4) ON CONFLICT (approval_code) DO NOTHING
@@ -54,7 +53,7 @@ export function createClientAccess(pool) {
   let pendingCalls = 0;
   return {
     async request({ proof }, peer) {
-      if (typeof proof !== 'string' || !proofPattern.test(proof)) throw problem('INVALID_ARGUMENT');
+      if (typeof proof !== 'string' || !ENROLLMENT_PROOF_PATTERN.test(proof)) throw problem('INVALID_ARGUMENT');
       if (pendingCalls >= clientAccessLimits.maxConcurrentCalls) throw problem('RESOURCE_EXHAUSTED');
       pendingCalls++;
       try {
@@ -77,7 +76,7 @@ export function createClientAccess(pool) {
       return result.rowCount === 1;
     },
     async approve(code, expectedProofHash) {
-      if (!codePattern.test(code) || (expectedProofHash !== undefined && !proofPattern.test(expectedProofHash))) {
+      if (!APPROVAL_CODE_PATTERN.test(code) || (expectedProofHash !== undefined && !PROOF_HASH_PATTERN.test(expectedProofHash))) {
         throw problem('INVALID_ARGUMENT');
       }
       const result = await pool.query(`
