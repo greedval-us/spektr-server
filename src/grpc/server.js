@@ -5,6 +5,7 @@ import { grpcLimits } from '../config/network.js';
 import { telegramConfig } from '../config/telegram.js';
 import { createLoginStreams } from './session-login.js';
 import { addTargetBatch } from './target-import.js';
+import { boundedPage, streamMatch } from './match-pages.js';
 import { participationError, requireAuthorization, unary, validField } from './rpc.js';
 
 function loadProtocol(filename, options) {
@@ -14,6 +15,7 @@ function loadProtocol(filename, options) {
 
 const { TelegramSessions } = loadProtocol('telegram_sessions.proto', { oneofs: true });
 const { ClientAccess } = loadProtocol('client_access.proto');
+const serializePage = TelegramSessions.service.ListMatches.responseSerialize;
 
 export async function startGrpcServer({ host, port, token, handlers, credentials, clientAccess }) {
   const authorize = requireAuthorization(token, clientAccess);
@@ -34,7 +36,8 @@ export async function startGrpcServer({ host, port, token, handlers, credentials
   }
   server.addService(TelegramSessions.service, {
     ping: secured(() => ({})),
-    listMatches: secured((request, viewer) => handlers.matchFeed.list(request, viewer)),
+    listMatches: secured(async (request, viewer) => boundedPage(await handlers.matchFeed.list(request, viewer), serializePage)),
+    streamMatch: streamMatch(authorize, handlers.matchFeed, serializePage),
     getMatchUnreadCount: secured((_request, viewer) => handlers.matchViews.count(viewer)),
     markMatchesViewed: secured(({ ids = [] }, viewer) => handlers.matchViews.mark(viewer, { ids })),
     listRules: secured(request => handlers.ruleCatalog.listRules(request)),

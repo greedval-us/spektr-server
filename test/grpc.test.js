@@ -111,6 +111,33 @@ test('match feed authorizes before reading and transports every reason and both 
   assert.equal(list.mock.callCount(), 1);
 });
 
+test('pages by encoded size, preserving the cursor and streaming exceptional rows without losing reasons', async t => {
+  const reasons = Array.from({ length: 600 }, (_, i) => ({ value: String(i), comment: 'Я'.repeat(3584) }));
+  const items = ['3', '2', '1'].map(id => ({ id, reasons: id === '1' ? reasons : reasons.slice(0, 300) }));
+  const list = t.mock.fn(({ beforeId = '4', limit = 3 }, viewer) => {
+    assert.equal(viewer, 'server-admin');
+    const rows = items.filter(item => item.id < beforeId);
+    return { items: rows.slice(0, limit), collections: ['Архив'], nextBeforeId: rows.length > limit ? rows[limit - 1].id : '' };
+  });
+  const client = await serve(t, { matchFeed: { list } });
+  const read = beforeId => new Promise((resolve, reject) => client.listMatches({ beforeId }, metadata, options(),
+    (error, page) => error ? reject(error) : resolve(page)));
+  const denied = client.streamMatch({}, new grpc.Metadata(), options());
+  const [error] = await once(denied, 'error');
+  assert.equal(error.code, grpc.status.UNAUTHENTICATED);
+  assert.equal(list.mock.callCount(), 0);
+  const first = await read('4');
+  assert.equal(first.nextBeforeId, '3');
+  assert.equal(first.items.length, 1);
+  const second = await read(first.nextBeforeId);
+  assert.equal(second.nextBeforeId, '2');
+  await assert.rejects(read(second.nextBeforeId), { code: grpc.status.OUT_OF_RANGE });
+  const frames = await Array.fromAsync(client.streamMatch({ beforeId: '2' }, metadata, options()));
+  assert.deepEqual(frames.flatMap(frame => frame.collections ?? []), ['Архив']);
+  assert.deepEqual(frames.flatMap(frame => frame.items?.[0].reasons ?? []), reasons);
+  assert.equal(frames.at(-1).nextBeforeId, '');
+});
+
 test('unread count, visible IDs and feed use the same authenticated viewer for each client', async t => {
   const first = 'device-a', second = 'device-b';
   const calls = [];

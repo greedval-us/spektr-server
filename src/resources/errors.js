@@ -7,6 +7,7 @@ export const rpcErrorMessages = Object.freeze({
   FAILED_PRECONDITION: 'Session cannot be used.',
   ABORTED: 'Session operation interrupted.',
   RESOURCE_EXHAUSTED: 'Session request limit reached.',
+  OUT_OF_RANGE: 'Feed entry requires streaming.',
   UNAVAILABLE: 'Session service unavailable.',
   CANCELLED: 'Session request cancelled.',
   DEADLINE_EXCEEDED: 'Session request expired.',
