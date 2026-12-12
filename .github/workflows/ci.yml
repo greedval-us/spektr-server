@@ -80,6 +80,9 @@ jobs:
       - run: npm audit --audit-level=high
       - name: Проверить синтаксис JavaScript
         run: git ls-files -z -- '*.js' | xargs -0 -r -n1 node --check
+      - name: Включить триграммные индексы в тестовой базе PostgreSQL 18
+        if: matrix.postgres == 18
+        run: docker exec ${{ job.services.postgres.id }} psql -U spektr -d spektr_test -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION pg_trgm'
       - name: Запустить тесты
         env:
           TEST_DATABASE_URL: postgresql://spektr:ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/spektr_test

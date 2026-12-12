@@ -46,6 +46,13 @@ test('pages captures once, searches sources and snapshots literally and returns 
   const pool = createPool(url.toString());
   try {
     await migrate(pool);
+    const indexes = await pool.query(`SELECT EXISTS(SELECT FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace
+      WHERE e.extname='pg_trgm' AND has_schema_privilege(n.oid, 'USAGE')) AS available,
+      to_regclass('captured_messages_search_idx') IS NOT NULL AS captures,
+      to_regclass('message_matches_search_idx') IS NOT NULL AS reasons`);
+    const { available, captures, reasons } = indexes.rows[0];
+    assert.equal(captures, available);
+    assert.equal(reasons, available);
     const feed = createMatchFeed(pool);
     const empty = { items: [], collections: [], nextBeforeId: '' };
     assert.deepEqual(await feed.list(), empty);
@@ -110,6 +117,18 @@ test('pages captures once, searches sources and snapshots literally and returns 
       SET message_details=jsonb_set(message_details, '{discussion,channelId}', to_jsonb($1::text))
       WHERE account='secondary'`, [channelId + '0']);
     assert.equal((await feed.list({ kind: 'comment' })).items[0].postUrl, '');
+    // A label cache hit must not survive a visibility change or a reason edit.
+    await pool.query("UPDATE message_matches SET collection_name = 'New' WHERE collection_name = 'Authors'");
+    assert.deepEqual((await feed.list()).collections, ['Archive', 'New']);
+    await pool.query(`UPDATE captured_messages SET message_details = '{"protectedContent":true}' WHERE account='secondary'`);
+    assert.deepEqual((await feed.list()).collections, ['Archive']);
+    assert.deepEqual((await feed.list({ search: 'source note' })).items, []);
+    await saveMatches(pool, { ...message, messageId: '12', text: 'path\\100%_done' },
+      [{ ...phrase, value: 'unique-term', comment: 'Alpha\\Omega' }]);
+    for (const search of ['path\\100%_', 'alpha\\omega', '12\nunique-term']) {
+      assert.equal((await feed.list({ search })).items.length, 1, search);
+    }
+    assert.equal((await feed.list({ search: '100__done' })).items.length, 0);
   } finally {
     await pool.end();
     await admin.query(`DROP SCHEMA ${schema} CASCADE`);
