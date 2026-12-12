@@ -1,5 +1,6 @@
 import { joinRetry, telegramConfig } from '../config/telegram.js';
-import { recordJoinError, reserveJoinAttempt } from './join-queue.js';
+import { recordJoinError } from './join-failures.js';
+import { reserveJoinAttempt } from './join-queue.js';
 import { reconcileRemovedJoin } from './target-removals.js';
 
 export async function saveJoinResult(client, id, status, chatId, submitted = false) {

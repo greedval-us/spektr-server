@@ -1,3 +1,5 @@
+import { telegramConfig } from '../config/telegram.js';
+
 // Telegram can hide the chat ID of a private invitation until the application is approved.
 export async function deferAmbiguousJoin(client, row, chatId, accountName, sessions) {
   const { rows } = await client.query(`SELECT DISTINCT account FROM telegram_join_targets
@@ -54,7 +56,7 @@ export async function mayInspect(client, { accountName, userId }) {
 export async function noteInspectionLimit(client, { accountName, userId }, error) {
   const atCapacity = error.accountAtCapacity === true;
   const seconds = Number.isSafeInteger(error.retryAfterSeconds) && error.retryAfterSeconds > 0
-    ? error.retryAfterSeconds : atCapacity ? null : 60;
+    ? error.retryAfterSeconds : atCapacity ? null : telegramConfig.defaultFloodWaitSeconds;
   // The row may not exist for a newly connected session. Set the initial
   // block on insertion, then merge with a concurrent registration by user ID.
   const inserted = await client.query(`

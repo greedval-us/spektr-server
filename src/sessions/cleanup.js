@@ -1,41 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { sessionCleanup } from '../config/telegram.js';
+import { executeCleanup } from './cleanup-execution.js';
 import { failure } from '../errors.js';
 import { requireAccountName } from '../request-validation.js';
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
-
-const stopCleanup = new Set(['UNAVAILABLE', 'ABORTED', 'RESOURCE_EXHAUSTED', 'DEADLINE_EXCEEDED']);
-
-function existingOutcome(original, current) {
-  if (original.owned || original.unsupported || (current && current.kind !== original.kind)) return 'blocked';
-  if (!current) return original.kind === 'private' ? 'removed' : 'left';
-}
-
-async function cleanDialog(cleanup, original, current, check) {
-  const outcome = existingOutcome(original, current);
-  if (outcome) return { result: outcome };
-  try {
-    return { result: await cleanup.remove(current, original.topId, check) };
-  } catch (error) {
-    if (stopCleanup.has(error.code)) throw error;
-    return { result: 'failed', code: error.code || 'FAILED_PRECONDITION' };
-  }
-}
-
-async function cleanPreviewedDialogs(cleanup, dialogs, lease, check) {
-  check();
-  // Changes since the preview must not expand the set of confirmed dialogs.
-  const current = new Map((await cleanup.list(check)).map(dialog => [dialog.peerId, dialog]));
-  let incomplete = false;
-  for (const original of dialogs) {
-    check();
-    const { result, code } = await cleanDialog(cleanup, original, current.get(original.peerId), check);
-    if (result === 'failed' || result === 'blocked') incomplete = true;
-    await lease.record(original.peerId, result, code);
-  }
-  return incomplete;
-}
 
 export function createCleanupService({ monitor, store, refreshMemberships, now = Date.now }) {
   const previews = new Map();
@@ -77,37 +46,6 @@ export function createCleanupService({ monitor, store, refreshMemberships, now =
     try { return await work; } finally { reading.delete(accountName); }
   }
 
-  async function execute(accountName, plan, account, lease) {
-    let live = null;
-    let reason = '';
-    let retryAfterSeconds = 0;
-    let incomplete = false;
-    function check() {
-      lease.check();
-      if (stopping || monitor.targetAccount(accountName).userId !== plan.userId) throw failure('ABORTED');
-    }
-    try {
-      incomplete = await cleanPreviewedDialogs(account.cleanup, plan.dialogs, lease, check);
-      check();
-      live = await account.cleanup.list(check);
-      if (incomplete || live.length) reason = 'Часть диалогов осталась в аккаунте. Проверьте список.';
-      if (!await refreshMemberships(accountName, plan.userId)) {
-        incomplete = true;
-        reason = 'Не удалось обновить список групп и каналов.';
-      }
-    } catch (error) {
-      incomplete = true;
-      if (error.code === 'RESOURCE_EXHAUSTED') {
-        retryAfterSeconds = error.retryAfterSeconds || sessionCleanup.defaultFloodWaitSeconds;
-        reason = 'Telegram ограничил частоту запросов. Повторите очистку позже.';
-      } else {
-        reason = 'Очистка прервана. Проверьте диалоги перед повторной очисткой.';
-      }
-    }
-    try { await lease.finish({ live, reason, retryAfterSeconds, incomplete }); }
-    finally { await lease.release(); }
-  }
-
   async function start({ accountName, previewId }) {
     requireAccountName(accountName);
     if (!uuid.test(previewId)) throw failure('INVALID_ARGUMENT');
@@ -127,7 +65,10 @@ export function createCleanupService({ monitor, store, refreshMemberships, now =
     const started = store.begin(accountName, plan.userId, previewId, plan.dialogs);
     const work = started.then(lease => {
       previews.delete(accountName);
-      return execute(accountName, plan, account, lease);
+      return executeCleanup({
+        accountName, plan, cleanup: account.cleanup, lease, refreshMemberships,
+        isCurrent: () => !stopping && monitor.targetAccount(accountName).userId === plan.userId,
+      });
     }).catch(() => {
       // A database disconnect releases the session lock. Recovery marks the job as interrupted.
     }).finally(() => jobs.delete(accountName));

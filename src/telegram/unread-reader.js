@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { joinRetry, unreadSchedule } from '../config/telegram.js';
+import { telegramConfig, unreadSchedule } from '../config/telegram.js';
 import { safeError } from './group-errors.js';
 
 // One reader per verified Telegram identity. Push events can bring a sweep forward
@@ -48,7 +48,7 @@ export function startUnreadReader({ userId, waits, scan, isActive, processMessag
     } catch (error) {
       const failure = error?.code === 'RESOURCE_EXHAUSTED' ? error : safeError(error);
       if (failure.code === 'RESOURCE_EXHAUSTED') {
-        const seconds = failure.retryAfterSeconds ?? joinRetry.defaultFloodWaitSeconds;
+        const seconds = failure.retryAfterSeconds ?? telegramConfig.defaultFloodWaitSeconds;
         earliest = Date.now() + Math.max(1, seconds) * 1000;
         if (!failure.managedWait) {
           try { await waits.postpone(userId, seconds); }

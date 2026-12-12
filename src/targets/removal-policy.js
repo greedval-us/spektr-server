@@ -1,4 +1,4 @@
-import { removalRetry } from '../config/telegram.js';
+import { removalRetry, telegramConfig } from '../config/telegram.js';
 
 const temporary = new Set(['UNAVAILABLE', 'DEADLINE_EXCEEDED', 'ABORTED', 'CANCELLED']);
 
@@ -25,6 +25,8 @@ export function removalFailure(error) {
   } else if (!error.retryable && !temporary.has(error.code)) {
     throw error;
   }
-  const outcome = pending(reason, error.retryAfterSeconds || removalRetry.retrySeconds);
-  return error.code === 'RESOURCE_EXHAUSTED' ? { ...outcome, blockAccount: true } : outcome;
+  if (error.code === 'RESOURCE_EXHAUSTED') {
+    return { ...pending(reason, error.retryAfterSeconds || telegramConfig.defaultFloodWaitSeconds), blockAccount: true };
+  }
+  return pending(reason, error.retryAfterSeconds || removalRetry.retrySeconds);
 }

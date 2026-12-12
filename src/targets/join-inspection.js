@@ -1,4 +1,4 @@
-import { recordJoinError } from '../db/join-queue.js';
+import { recordJoinError } from '../db/join-failures.js';
 import { mayInspect, noteInspectionLimit } from '../db/coverage-checks.js';
 import { discoverInviteOwner } from '../telegram/invite-coverage.js';
 import { failure, operationCodes } from './model.js';
