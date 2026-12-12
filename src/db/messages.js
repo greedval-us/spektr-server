@@ -18,8 +18,8 @@ export async function saveMatches(pool, message, matches) {
   }
   const details = message.details == null ? null : JSON.stringify(message.details);
   await transaction(pool, async client => {
-    // The upsert locks this observation until COMMIT. Concurrent redeliveries
-    // compare snapshots only after the first writer has committed.
+    // Preserve the first text and sender. A later scan can still identify
+    // the discussion, but evidence must describe exactly the stored snapshot.
     const observation = await client.query(`
       INSERT INTO captured_messages (account, chat_id, message_id, sender_id, body, sent_at, message_details)
       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
@@ -29,11 +29,12 @@ export async function saveMatches(pool, message, matches) {
                || jsonb_build_object('discussion', EXCLUDED.message_details->'discussion')
         ELSE captured_messages.message_details
       END
-      RETURNING id`, [
+      RETURNING id, body = $5 AND sender_id IS NOT DISTINCT FROM $4::bigint AS same_snapshot`, [
       message.account, message.chatId, message.messageId,
       message.senderId, message.text, message.sentAt, details,
     ]);
-    const id = observation.rows[0].id;
+    const { id, same_snapshot } = observation.rows[0];
+    if (!same_snapshot) return;
     await client.query(`
       WITH incoming AS (
         SELECT rule.*, CASE WHEN "ruleId" IS NULL THEN value END AS legacy_value

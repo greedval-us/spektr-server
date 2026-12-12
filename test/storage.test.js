@@ -47,7 +47,9 @@ test('PostgreSQL stores matched observations atomically across concurrent delive
       ...message,
       text: 'изменено',
       details: { ...details, chat: { ...details.chat, title: 'Новое название' } },
-    }, [{ ...phrase, priority: 99 }]);
+    }, [{ ...phrase, priority: 99 }, { ...phrase, ruleId: '40', value: 'изменено', matchedText: 'изменено', priority: 98 }]);
+    // A new rule ID used to add an unrelated reason to the old body, raising its priority.
+    await saveMatches(pool, { ...message, senderId: '7' }, [{ ...sender, ruleId: '7', value: '7', priority: 97 }]);
     const { rows: observations } = await pool.query(
       'SELECT account, chat_id, message_id, sender_id, body, sent_at, priority, message_details FROM captured_messages',
     );

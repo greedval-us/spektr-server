@@ -25,12 +25,14 @@ test('constructs Telegram links from the captured peer and verified discussion I
     { ...base, kind: 'comment', discussion },
     { ...base, kind: 'comment', discussion: { ...discussion, discussionChatId: '-100456' } },
     { ...base, kind: 'comment', discussion: { ...discussion, channelId: '-400' } },
+    { ...base, sourceUsername: 'news' }, { ...base, sourceUsername: 'Login' },
   ];
   const feed = createMatchFeed({ query: async () => ({ rows: [{ items: rows, collections: [] }] }) });
   const page = await feed.list();
   assert.deepEqual(page.items.map(({ postUrl, commentUrl }) => [postUrl, commentUrl]), [
     ['https://t.me/c/123/9', ''], ['https://t.me/c/123/9', ''], ['', ''], ['', ''], ['', ''],
     ['https://t.me/c/456/7', 'https://t.me/c/456/7?comment=9'], ['', ''], ['', ''],
+    ['https://t.me/news/9', ''], ['https://t.me/c/123/9', ''],
   ]);
 });
 

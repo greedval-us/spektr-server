@@ -1,3 +1,4 @@
+import { lockSql } from './lock-keys.js';
 import { membershipCapture, membershipFilters } from '../config/membership-filters.js';
 import { captureLimits, telegramPages } from '../config/telegram.js';
 import { failure } from '../errors.js';
@@ -114,5 +115,5 @@ export function createMembershipStore(pool, { onMembershipsChanged } = {}) {
 }
 
 export function lockMembershipPublication(client, accountName) {
-  return client.query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':spektr-snapshot:' || $1, 0))", [accountName]);
+  return client.query(`SELECT pg_advisory_xact_lock(${lockSql.snapshot})`, [accountName]);
 }

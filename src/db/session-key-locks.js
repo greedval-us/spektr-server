@@ -1,3 +1,4 @@
+import { lockSql } from './lock-keys.js';
 // All active MTProto keys on this server share one PostgreSQL connection.
 // Session-level advisory locks are released by PostgreSQL if that connection dies.
 export function createSessionKeyLocks(pool) {
@@ -40,7 +41,7 @@ export function createSessionKeyLocks(pool) {
     const state = connection;
     if (state.keys.has(key)) return null;
     const { rows } = await query(state,
-      "SELECT pg_try_advisory_lock(hashtextextended('spektr-mtproto:' || $1::text, 0)) AS locked", key);
+      `SELECT pg_try_advisory_lock(${lockSql.session}) AS locked`, key);
     if (state !== connection) throw new Error('Session lock connection lost.');
     if (!rows[0].locked) {
       if (!state.keys.size) releaseConnection(state);
@@ -51,7 +52,7 @@ export function createSessionKeyLocks(pool) {
     return () => serialize(async () => {
       if (released || connection !== state) return;
       released = true;
-      await query(state, "SELECT pg_advisory_unlock(hashtextextended('spektr-mtproto:' || $1::text, 0))", key);
+      await query(state, `SELECT pg_advisory_unlock(${lockSql.session})`, key);
       state.keys.delete(key);
       if (!state.keys.size) releaseConnection(state);
     });

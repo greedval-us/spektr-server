@@ -1,4 +1,6 @@
-const unfinished = new Set(['pending', 'assigned', 'joining', 'needs_invite']);
+import { targetStatus, canAttemptJoin, isCovered } from '../contracts/targets.js';
+
+const unfinished = status => canAttemptJoin(status) || status === targetStatus.needsInvite;
 const pendingFields = `status = CASE WHEN target_kind = 'chat_id' THEN 'needs_invite' ELSE 'pending' END,
   account = NULL, chat_id = CASE WHEN target_kind = 'chat_id' THEN chat_id END,
   membership_observed_at = NULL, next_join_at = now(), join_failures = 0`;
@@ -17,7 +19,7 @@ function updateDeparted(client, fields, scope, values, returnUpdated = false) {
 }
 
 export async function reopenDepartedTarget(client, row) {
-  if (row.status === 'left') {
+  if (row.status === targetStatus.left) {
     if (!row.account) {
       // Detached aliases retain their peer ID when another reference owns the queue entry.
       const canonical = await client.query(`SELECT * FROM telegram_join_targets WHERE chat_id = $1 AND id <> $2
@@ -29,7 +31,7 @@ export async function reopenDepartedTarget(client, row) {
       WHERE id = $1 AND status = 'left' RETURNING *`, [row.id]);
     return updated.rows[0] ?? row;
   }
-  if (row.status !== 'joined' && row.status !== 'already_member') return row;
+  if (!isCovered(row.status)) return row;
   const updated = await updateDeparted(client, pendingFields, 't.id = $1 AND t.status = $2 AND t.account = $3 AND t.chat_id = $4',
     [row.id, row.status, row.account, row.chat_id], true);
   return updated.rows[0] ?? row;
@@ -65,7 +67,7 @@ export async function reconcileReadyReimports(client, sessionNames) {
 // Both the import path and the worker may see a target before the other one
 // claims it. Only update the exact state inspected by this caller.
 export async function coverTarget(client, row, { chatId = '', owner = null, sessionNames = null } = {}) {
-  if (!unfinished.has(row.status) || (chatId && row.chat_id && chatId !== row.chat_id)) return null;
+  if (!unfinished(row.status) || (chatId && row.chat_id && chatId !== row.chat_id)) return null;
   const knownChat = chatId || row.chat_id || null;
   const username = !knownChat && row.target_kind === 'username' ? row.target_value : null;
   if (!knownChat && !username) return null;

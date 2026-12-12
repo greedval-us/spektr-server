@@ -1,4 +1,5 @@
 import { mkdir, readFile, readdir } from 'node:fs/promises';
+import { isValidAccountName } from '../contracts/telegram.js';
 import { compileRules } from '../rules/index.js';
 import { networkDefaults, readPort } from './network.js';
 import { joinAttemptIntervalSeconds, telegramConfig } from './telegram.js';
@@ -23,10 +24,7 @@ export function telegramCredentials(env) {
   return { apiId, apiHash: env.TELEGRAM_API_HASH };
 }
 
-export function isValidAccountName(name) {
-  return typeof name === 'string' && name.length <= telegramConfig.maxAccountNameLength && /^[a-z0-9][a-z0-9_-]*$/.test(name) &&
-    !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(name);
-}
+export { isValidAccountName };
 
 export function validateAccountName(name) {
   if (!isValidAccountName(name)) {

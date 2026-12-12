@@ -1,3 +1,4 @@
+import { lockKeys } from './lock-keys.js';
 import { noteInspectionLimit } from './coverage-checks.js';
 import { lockMembershipPublication } from './memberships.js';
 import { withSessionLocks } from './session-locks.js';
@@ -63,9 +64,9 @@ export async function withNextSharedChat(pool, online, retryMs, run) {
   return withSessionLocks(pool, async (db, lock) => {
     const chatId = candidate.chat_id;
     const names = candidate.accounts.slice(0, 2);
-    await lock(':spektr-shared-chat:' + chatId);
-    await lock(':spektr-private-join', true);
-    for (const name of names) await lock(':spektr-account:' + name);
+    await lock(lockKeys.sharedChat(chatId));
+    await lock(lockKeys.privateJoin, true);
+    for (const name of names) await lock(lockKeys.account(name));
     const next = await findOverlap(db, online, chatId);
     if (!next || names.some((name, i) => next.accounts[i] !== name)) return false;
     // Persist the retry window before any network call, including across restart.

@@ -11,6 +11,8 @@ import loader from '@grpc/proto-loader';
 import { listAccountNames } from '../src/config/index.js';
 import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
+import { listSessionInfo } from '../src/db/participation.js';
+import { SessionCatalog } from '../src/sessions/files.js';
 import { removeSessionData } from '../src/db/remove-session.js';
 import { createTargetService } from '../src/db/targets.js';
 import { startGrpcServer } from '../src/grpc/server.js';
@@ -75,7 +77,9 @@ test('deleting an offline session through gRPC preserves its chats and schedules
     },
   });
   const token = 'test-session-removal-token-1234567890';
-  const server = await startGrpcServer({ host: '127.0.0.1', port: 0, token, handlers: { ...sessions, targets } });
+  const catalog = new SessionCatalog(directory, (names, active) => listSessionInfo(pool, names, active));
+  const handlers = { ...sessions, targets, listSessions: () => catalog.list(online) };
+  const server = await startGrpcServer({ host: '127.0.0.1', port: 0, token, handlers });
   const client = new TelegramSessions('127.0.0.1:' + server.port, grpc.credentials.createInsecure());
   t.after(async () => { client.close(); await server.stop(); });
   const metadata = new grpc.Metadata();
@@ -85,7 +89,10 @@ test('deleting an offline session through gRPC preserves its chats and schedules
     const { targets } = await rpc('listTargets', {});
     return targets.map(row => [row.reference, row.chatId, row.status, row.accountName]).sort();
   };
-  assert.deepEqual(await rpc('deleteSession', { accountName: 'retired' }),
+  const retired = (await rpc('listSessions', {})).sessions.find(row => row.accountName === 'retired');
+  const selected = { accountName: retired.accountName, expectedRevision: retired.revision };
+  await assert.rejects(rpc('deleteSessionChecked', { accountName: 'retired' }), { code: grpc.status.FAILED_PRECONDITION });
+  assert.deepEqual(await rpc('deleteSessionChecked', selected),
     { accountName: 'retired', queuedCount: 1, coveredCount: 1, needsInviteCount: 0 });
   assert.deepEqual(await readdir(directory), ['reader.session']);
   assert.equal(await targets.processNext(), false);
@@ -96,4 +103,9 @@ test('deleting an offline session through gRPC preserves its chats and schedules
   assert.equal(await targets.processNext(), false);
   assert.deepEqual(joined, [['reader', { kind: 'username', value: news.username, chatId: news.chatId }]]);
   assert.deepEqual(await list(), [covered, ['@local_news', news.chatId, 'joined', 'reader']]);
+  await writeFile(join(directory, 'retired.session'), 'replacement');
+  await assert.rejects(rpc('deleteSessionChecked', selected), { code: grpc.status.ABORTED });
+  const { sessions: current } = await rpc('listSessions', {});
+  assert.notEqual(current.find(row => row.accountName === 'retired').revision, selected.expectedRevision);
+  assert.equal(current.find(row => row.accountName === 'reader').revision, undefined);
 });

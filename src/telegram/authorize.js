@@ -1,49 +1,7 @@
 import { Logger, TelegramClient } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
 import { telegramConfig, telegramRpc } from '../config/telegram.js';
-import { loginErrorMessages } from '../resources/errors.js';
-import { effectiveFloodWaitSeconds } from './flood-wait.js';
-import { accountRestriction, floodWait } from './group-errors.js';
-
-function failure(code) {
-  return Object.assign(new Error(loginErrorMessages[code]), { code });
-}
-
-function fromTelegram(error) {
-  if (typeof error?.code === 'string' && Object.hasOwn(loginErrorMessages, error.code)) return failure(error.code);
-  if (accountRestriction(error)) return failure('PERMISSION_DENIED');
-  const wait = floodWait(error);
-  if (wait || ['PHONE_NUMBER_FLOOD', 'PHONE_PASSWORD_FLOOD'].includes(error?.errorMessage)) {
-    return Object.assign(failure('RESOURCE_EXHAUSTED'), { retryAfterSeconds: effectiveFloodWaitSeconds(wait) });
-  }
-  switch (error?.errorMessage) {
-    case 'PHONE_NUMBER_INVALID':
-    case 'EMAIL_INVALID':
-    case 'EMAIL_NOT_ALLOWED':
-      return failure('INVALID_ARGUMENT');
-    case 'CODE_INVALID':
-    case 'PHONE_CODE_EMPTY':
-    case 'PHONE_CODE_INVALID':
-    case 'PASSWORD_HASH_INVALID':
-      return failure('UNAUTHENTICATED');
-    case 'PHONE_CODE_EXPIRED':
-    case 'PHONE_HASH_EXPIRED':
-    case 'EMAIL_VERIFY_EXPIRED':
-      return failure('DEADLINE_EXCEEDED');
-    case 'PHONE_NUMBER_BANNED':
-      return failure('PERMISSION_DENIED');
-    case 'API_ID_INVALID':
-    case 'API_ID_PUBLISHED_FLOOD':
-    case 'PHONE_NOT_OCCUPIED':
-    case 'PHONE_NUMBER_UNOCCUPIED':
-      return failure('FAILED_PRECONDITION');
-    default:
-      if (typeof error?.message === 'string' && error.message.startsWith('No account is registered with this phone number:')) {
-        return failure('FAILED_PRECONDITION');
-      }
-      return failure('UNAVAILABLE');
-  }
-}
+import { loginFailure as failure, isLoginFailure, fromTelegram } from './login-errors.js';
 
 function aborted(signal) {
   return failure(signal.reason?.name === 'TimeoutError' || signal.reason?.code === 'DEADLINE_EXCEEDED'
@@ -97,7 +55,7 @@ export async function authorizeTelegram({ apiId, apiHash, accountName, phoneNumb
     const reported = fromTelegram(original);
     if (signal.aborted && !reported.retryAfterSeconds) throw aborted(signal);
     const retryAt = reported.retryAfterSeconds ? await onWait?.(reported.retryAfterSeconds) : undefined;
-    if (!(typeof original?.code === 'string' && Object.hasOwn(loginErrorMessages, original.code))) {
+    if (!isLoginFailure(original)) {
       await recordError?.({ operation: 'login', accountName, error: original, retryAt });
     }
     throw reported;

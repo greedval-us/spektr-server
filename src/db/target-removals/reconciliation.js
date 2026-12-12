@@ -1,3 +1,4 @@
+import { targetStatus } from '../../contracts/targets.js';
 import { transactionOnClient } from './transaction.js';
 
 export async function cancelRemovedAlias(client, row, chatId) {
@@ -30,10 +31,10 @@ export async function reconcileRemovedJoin(client, id, chatId, status, submitted
   if (!stale) return null;
   return transactionOnClient(client, async () => {
     await client.query('DELETE FROM telegram_join_targets WHERE id = $1', [id]);
-    const row = { ...stale, chat_id: chatId, status: 'removed' };
+    const row = { ...stale, chat_id: chatId, status: targetStatus.removed };
     if (stale.wanted) return row;
     // An old queue entry must never cause another session to leave a chat it already owned.
-    const requestedHere = submitted || stale.status === 'awaiting_approval';
+    const requestedHere = submitted || stale.status === targetStatus.awaitingApproval;
     if (!stale.same_account && (!requestedHere || stale.member_before)) return row;
     const { rows: [active] } = await client.query(`SELECT id,status,failure_reason FROM telegram_target_removals
       WHERE account=$1 AND telegram_user_id=$2 AND chat_id=$3 AND status <> 'removed' LIMIT 1`,
@@ -42,7 +43,7 @@ export async function reconcileRemovedJoin(client, id, chatId, status, submitted
     await client.query(`INSERT INTO telegram_target_removals
       (id, account, telegram_user_id, chat_id, target_kind, target_value, title, check_approval, requested_at)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [id, stale.account, stale.telegram_user_id, chatId,
-      stale.target_kind, stale.target_value, stale.title, status === 'awaiting_approval', stale.withdrawal]);
-    return { ...row, status: 'removing' };
+      stale.target_kind, stale.target_value, stale.title, status === targetStatus.awaitingApproval, stale.withdrawal]);
+    return { ...row, status: targetStatus.removing };
   });
 }

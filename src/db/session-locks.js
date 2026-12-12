@@ -1,4 +1,4 @@
-const keyHash = 'hashtextextended(current_schema() || $1::text, 0)';
+import { lockSql } from './lock-keys.js';
 
 function lockFailure(message) {
   return Object.assign(new Error(message), { code: 'ABORTED' });
@@ -27,7 +27,7 @@ export async function withSessionLocks(pool, run) {
 
   async function tryLock(key, shared = false) {
     const suffix = shared ? '_shared' : '';
-    const result = await db.query(`SELECT pg_try_advisory_lock${suffix}(${keyHash}) AS locked`, [key]);
+    const result = await db.query(`SELECT pg_try_advisory_lock${suffix}(${lockSql.key}) AS locked`, [key]);
     if (!result.rows[0].locked) return false;
     acquired.push({ key, suffix });
     return true;
@@ -48,7 +48,7 @@ export async function withSessionLocks(pool, run) {
     let discard = false;
     for (const { key, suffix } of acquired.reverse()) {
       if (signal.aborted) break;
-      try { await client.query(`SELECT pg_advisory_unlock${suffix}(${keyHash})`, [key]); }
+      try { await client.query(`SELECT pg_advisory_unlock${suffix}(${lockSql.key})`, [key]); }
       catch { discard = true; break; }
     }
     client.removeListener('end', lost);

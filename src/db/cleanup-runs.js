@@ -1,0 +1,47 @@
+import { failure } from '../errors.js';
+
+export const interrupted = 'Очистка прервана. Проверьте диалоги перед повторной очисткой.';
+
+export async function startRun(query, { accountName, userId, confirmationId, dialogs }) {
+  const identity = await query(`
+    INSERT INTO telegram_accounts (account, telegram_user_id, accepts_joins) VALUES ($1, $2, false)
+    ON CONFLICT (account) DO UPDATE SET accepts_joins = false
+      WHERE telegram_accounts.telegram_user_id = EXCLUDED.telegram_user_id
+    RETURNING account`, [accountName, userId]);
+  if (!identity.rowCount) throw failure('FAILED_PRECONDITION');
+  // An abandoned job from a disconnected DB session cannot own this lock any more.
+  await query(`UPDATE telegram_cleanup_runs SET status = 'partial', finished_at = now(), reason = $2
+    WHERE account = $1 AND status IN ('queued','running')`, [accountName, interrupted]);
+  const run = await query(`INSERT INTO telegram_cleanup_runs (account,confirmation_id,status)
+    VALUES ($1,$2,'running') RETURNING id`, [accountName, confirmationId]);
+  const id = run.rows[0].id;
+  await query(`INSERT INTO telegram_cleanup_dialogs (cleanup_id,peer_id,kind)
+    SELECT $1, * FROM unnest($2::bigint[], $3::text[])`, [id, dialogs.map(d => d.peerId), dialogs.map(d => d.kind)]);
+  await query(`UPDATE telegram_join_targets SET status = 'pending', account = NULL, next_join_at = now()
+    WHERE account = $1 AND status = 'assigned'`, [accountName]);
+  return id;
+}
+
+export async function finishRun(query, accountName, id, { live, reason, retryAfterSeconds, incomplete }) {
+  if (live) {
+    const groups = live.filter(d => d.kind !== 'private').map(d => d.peerId);
+    await query(`UPDATE telegram_join_targets t SET status = 'left', recheck_membership = false
+      WHERE account = $1 AND chat_id IS NOT NULL AND NOT (chat_id = ANY($2::bigint[]))
+        AND (status IN ('joined','already_member') OR (status IN ('joining','awaiting_approval')
+          AND EXISTS (SELECT 1 FROM telegram_cleanup_dialogs d WHERE d.cleanup_id = $3
+            AND d.peer_id = t.chat_id AND d.status = 'left')))`, [accountName, groups, id]);
+  }
+  const pending = await query(`SELECT count(*)::int AS n FROM telegram_join_targets
+    WHERE account = $1 AND status IN ('joining','awaiting_approval')`, [accountName]);
+  const unresolved = pending.rows[0].n;
+  const succeeded = live?.length === 0 && !unresolved && !incomplete;
+  await query(`UPDATE telegram_cleanup_runs SET finished_at = now(),
+    status = $2, verified = $3, remaining_dialogs = $4, unresolved_requests = $5, reason = $6,
+    retry_at = CASE WHEN $7::int > 0 THEN now() + $7 * interval '1 second' END WHERE id = $1`,
+  [id, succeeded ? 'succeeded' : 'partial', Boolean(live), live?.length ?? 0, unresolved,
+    reason || (unresolved ? 'Остались незавершённые заявки на вступление.' : ''), retryAfterSeconds || 0]);
+  if (retryAfterSeconds > 0) {
+    await query(`UPDATE telegram_accounts a SET join_blocked_until = greatest(a.join_blocked_until, c.retry_at)
+      FROM telegram_cleanup_runs c WHERE c.id = $1 AND a.account = c.account`, [id]);
+  }
+}

@@ -24,7 +24,9 @@ service TelegramSessions {
   rpc CreateSession(stream CreateSessionRequest) returns (stream CreateSessionEvent);
   // Attach a previously saved session to the running listener.
   rpc ConnectSession(ConnectSessionRequest) returns (ConnectedSession);
-  rpc DeleteSession(ConnectSessionRequest) returns (DeleteSessionResult);
+  // Name-only deletion is retained for compatibility and always fails closed.
+  rpc DeleteSession(ConnectSessionRequest) returns (DeleteSessionResult) { option deprecated = true; }
+  rpc DeleteSessionChecked(DeleteSessionRequest) returns (DeleteSessionResult);
   rpc ListSessions(EmptyRequest) returns (SessionList);
   rpc ListSessionErrors(ListSessionErrorsRequest) returns (SessionErrorPage);
   rpc AddTarget(AddTargetRequest) returns (JoinTargetInfo);
@@ -84,6 +86,11 @@ message ConnectSessionRequest {
   string account_name = 1;
 }
 
+message DeleteSessionRequest {
+  string account_name = 1;
+  string expected_revision = 2;
+}
+
 message DeleteSessionResult {
   string account_name = 1;
   uint32 queued_count = 2;
@@ -140,6 +147,8 @@ message SessionInfo {
   bool accepts_joins = 4;
   // Absent until a complete membership snapshot exists for this account.
   optional uint32 joined_count = 5;
+  // Opaque identity of an offline saved session. Required for deletion.
+  optional string revision = 6;
 }
 
 message SessionList {

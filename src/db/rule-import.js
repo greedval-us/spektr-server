@@ -10,13 +10,30 @@ const insertBatch = `
   ), phrases AS (
     INSERT INTO monitored_phrases (phrase, phrase_key, priority, comment, collection_id)
     SELECT value, key, priority, comment, "collectionId" FROM incoming WHERE kind='phrase'
-    ORDER BY ordinal ON CONFLICT (phrase_key) DO NOTHING RETURNING 1
+    ORDER BY ordinal ON CONFLICT (phrase_key) DO NOTHING
+    RETURNING 'phrase' AS kind, phrase AS value, priority, id, comment, collection_id
   ), senders AS (
     INSERT INTO monitored_telegram_users (user_id, priority, comment, collection_id)
     SELECT value::bigint, priority, comment, "collectionId" FROM incoming WHERE kind='sender'
-    ORDER BY ordinal ON CONFLICT (user_id) DO NOTHING RETURNING 1
+    ORDER BY ordinal ON CONFLICT (user_id) DO NOTHING
+    RETURNING 'sender' AS kind, user_id::text AS value, priority, user_id AS id, comment, collection_id
+  ), inserted AS (
+    SELECT * FROM phrases UNION ALL SELECT * FROM senders
   )
-  SELECT ((SELECT count(*) FROM phrases) + (SELECT count(*) FROM senders))::int AS added`;
+  SELECT count(*)::int AS added`;
+
+// The main SELECT sees the pre-write snapshot, and RETURNING includes only
+// the winning rows. Migration 036 advances the revision for both INSERT
+// statements, even if one type was absent. Any other change forces a reload.
+const importWithChanges = insertBatch + `,
+    (SELECT state.revision FROM rule_catalog_state state) AS "baseRevision",
+    json_agg(json_build_object(
+      'kind', r.kind, 'value', r.value, 'priority', r.priority, 'ruleId', r.id::text,
+      'comment', r.comment, 'collectionId', r.collection_id::text, 'collectionName', c.name
+    )) AS additions
+  FROM inserted r LEFT JOIN rule_collections c ON c.id = r.collection_id`;
+const importCount = insertBatch + ' FROM inserted';
+const importRevisionSteps = 2n;
 
 export async function importRules(pool, { rules = [] } = {}, saveRule, onChange) {
   if (!Array.isArray(rules) || rules.length > ruleCatalogLimits.maxBatchEntries) throw failure('INVALID_ARGUMENT');
@@ -34,10 +51,15 @@ export async function importRules(pool, { rules = [] } = {}, saveRule, onChange)
     }
   }
   if (!items.length) return result;
+  let changes;
   try {
-    const { rows: [batch] } = await pool.query(insertBatch, [JSON.stringify(items)]);
+    const { rows: [batch] } = await pool.query(onChange ? importWithChanges : importCount, [JSON.stringify(items)]);
     result.added = batch.added;
     result.duplicates = items.length - batch.added;
+    if (batch.baseRevision != null && batch.additions?.length === batch.added) {
+      const { baseRevision, additions } = batch;
+      changes = { baseRevision, additions, revision: String(BigInt(baseRevision) + importRevisionSteps) };
+    }
   } catch (error) {
     // A deadlock between overlapping imports also rolls back the statement. Recover
     // the valid prefix and precise row number only for such definite failures.
@@ -55,7 +77,7 @@ export async function importRules(pool, { rules = [] } = {}, saveRule, onChange)
     }
   } finally {
     // The fallback can commit a prefix before reporting a bad row or losing the connection.
-    if (result.added) await onChange?.();
+    if (result.added) await onChange?.(changes);
   }
   return result;
 }

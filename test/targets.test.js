@@ -31,7 +31,7 @@ test('normalizes Telegram public links and retains case in private invitations',
     '+12345678900', 'https://t.me/+12345678900', 'tg://resolve?phone=12345678900', 'https://t.me/c/12345/1',
     'https://t.me/me?profile', 'https://t.me/iv?url=https://example.org', 't.me/contact/abcdef', 'https://t.me.evil.example/+Ab_-9',
     'https://telegram.me:8080/+Ab_-9', 'tg://join?invite=Ab_-9&invite=Other', 'tg://join?invite=a%2Fb',
-    'tg://join?invite=', 't.me/joinchat/', 't.me/joinchat', '+', 'bad code', '+!']) {
+    'tg://join?invite=', 't.me/joinchat/', 't.me/joinchat', 't.me/Login', '@SHARE', 't.me/c', '@' + 'x'.repeat(33), '+', 'bad code', '+!']) {
     assert.throws(() => parseTargetReference(invalid), { code: 'INVALID_ARGUMENT' });
   }
 });

@@ -41,24 +41,45 @@ function* split(values, frame, measure, serialize) {
   yield frame(part);
 }
 
-function* frames({ items, collections, nextBeforeId }, serialize) {
+function* frames({ items, collections }, serialize) {
   if (collections?.length) yield* split(collections, labels => ({ collections: labels }),
     label => serialize({ collections: [label] }).length, serialize);
   const item = items?.[0];
   if (item) yield* split(item.reasons ?? [], reasons => ({ items: [{ ...item, reasons }] }),
     reason => serialize({ items: [{ reasons: [reason] }] }).length, serialize);
-  yield { nextBeforeId };
+}
+
+// grpc-js can skip a pending write callback after cancellation. Always
+// reject the producer so its cursor and PostgreSQL connection are released.
+async function writeFrame(call, frame) {
+  if (call.cancelled) throw failure('CANCELLED');
+  const write = Promise.withResolvers();
+  const cancel = () => write.reject(failure('CANCELLED'));
+  call.once('cancelled', cancel);
+  try {
+    call.write(frame, error => error ? write.reject(error) : write.resolve());
+    await write.promise;
+  } finally {
+    call.off('cancelled', cancel);
+  }
 }
 
 export function streamMatch(authorize, feed, serialize) {
   return async call => {
     try {
       const viewer = await authorize(call);
-      const page = await feed.list({ ...call.request, limit: 1 }, viewer);
-      for (const frame of frames(page, serialize)) {
-        if (call.cancelled) return;
-        await new Promise((resolve, reject) => call.write(frame, error => error ? reject(error) : resolve()));
+      if (call.cancelled) return;
+      async function send(batch) {
+        for (const frame of frames(batch, serialize)) await writeFrame(call, frame);
       }
+      let nextBeforeId;
+      if (feed.stream) nextBeforeId = await feed.stream(call.request, viewer, send);
+      else {
+        const page = await feed.list({ ...call.request, limit: 1 }, viewer);
+        await send(page);
+        nextBeforeId = page.nextBeforeId;
+      }
+      await writeFrame(call, { nextBeforeId });
       call.end();
     } catch (error) {
       if (!call.cancelled) call.emit('error', rpcError(error?.code));

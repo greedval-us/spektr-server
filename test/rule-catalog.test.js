@@ -83,11 +83,18 @@ test('catalog edits reject stale forms, concurrent changes and reused sender IDs
   const stale = { code: 'ABORTED' };
   await catalog.saveCollection({ name: 'Русский' });
   const [group] = (await catalog.listRules()).collections;
+  const firstPage = await catalog.listRules({ knownCollectionsVersion: '' });
+  assert.deepEqual(firstPage.collections, [group]);
+  const cachedPage = () => catalog.listRules({ knownCollectionsVersion: firstPage.collectionsVersion });
+  assert.deepEqual((await cachedPage()).collections, []);
   await catalog.saveCollection({ ...group, name: 'Темы' });
+  assert.equal((await cachedPage()).collections[0].name, 'Темы');
   await assert.rejects(catalog.saveCollection({ ...group, name: 'Новости' }), stale);
   await assert.rejects(catalog.deleteCollection(group), stale);
   const sender = { kind: 'sender', value: '42', priority: 1, collectionId: group.id };
   await catalog.saveRule(sender);
+  const current = await cachedPage();
+  assert.deepEqual((await catalog.listRules({ knownCollectionsVersion: current.collectionsVersion })).collections, []);
   const [first] = (await catalog.listRules()).rules;
   await catalog.saveRule({ ...first, priority: 9 });
   await assert.rejects(catalog.saveRule({ ...first, comment: 'старый черновик' }), stale);
@@ -99,6 +106,9 @@ test('catalog edits reject stale forms, concurrent changes and reused sender IDs
   await assert.rejects(catalog.deleteRule(first), stale);
   const { rules: [recreated], collections: [renamed] } = await catalog.listRules();
   await catalog.deleteCollection(renamed);
+  const afterDelete = await catalog.listRules({ knownCollectionsVersion: current.collectionsVersion });
+  assert.notEqual(afterDelete.collectionsVersion, current.collectionsVersion);
+  assert.deepEqual(afterDelete.collections, []);
   await assert.rejects(catalog.saveRule(recreated), stale);
   assert.equal((await catalog.listRules()).rules[0].collectionId, '');
 

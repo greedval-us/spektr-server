@@ -1,71 +1,16 @@
-import { createPhraseIndex } from './phrase-index.js';
+import { phraseKey } from '../contracts/text.js';
+import { RuleIndex } from './rule-index.js';
 import { isPositiveId, isRulePriority, MAX_RULE_PRIORITY } from '../validation.js';
+
+export { phraseKey };
 
 const fields = new Set(['kind', 'value', 'priority']);
 const storedFields = new Set([...fields, 'ruleId', 'collectionId', 'collectionName', 'comment']);
-const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-
-export function phraseKey(value) {
-  return value.normalize('NFC').toLowerCase().normalize('NFC');
-}
 
 function russianStem(key) {
   if (!/^[а-яё]+$/u.test(key)) return null;
   const stem = key.replace(/[аяоеьй]$/u, '');
   return stem.length >= 4 ? stem : null;
-}
-
-// Lowercasing or NFC can change the length of the text (e.g. İ or е + ◌̈).
-// Map changed graphemes back to the original evidence, including combining marks.
-function originalOffsets(source) {
-  const starts = [];
-  const ends = [];
-  for (const { segment, index } of graphemes.segment(source)) {
-    const key = phraseKey(segment);
-    const positional = key.length === segment.length && key === segment.toLowerCase();
-    for (let offset = 0; offset < key.length; offset++) {
-      starts.push(positional ? index + offset : index);
-      ends.push(positional ? index + offset + 1 : index + segment.length);
-    }
-  }
-  return { starts, ends };
-}
-
-function createIndex(entries) {
-  const senders = Map.groupBy(entries.filter(entry => entry.rule.kind === 'sender'), entry => entry.key);
-  const phrases = entries.filter(entry => entry.rule.kind === 'phrase');
-  const search = phrases.length && createPhraseIndex(phrases);
-  const highest = new Map();
-  for (const { rule } of phrases) {
-    highest.set(rule.collectionId, Math.max(highest.get(rule.collectionId) ?? -1, rule.priority));
-  }
-  return (message, allowsRule, collectionId, minPriority = 0) => {
-    const readText = search && (collectionId == null || highest.get(collectionId) >= minPriority);
-    const source = readText ? message.text || message.caption || '' : '';
-    const body = phraseKey(source);
-    let offsets;
-    const hits = body ? search(body) : new Map();
-    for (const entry of senders.get(message.senderId) ?? []) hits.set(entry, null);
-    if (!hits.size) return [];
-    const positional = body.length === source.length && body === source.toLowerCase();
-    const matches = [];
-    for (const [entry, range] of [...hits].sort(([a], [b]) => a.order - b.order)) {
-      const { rule } = entry;
-      if (collectionId != null && rule.collectionId !== collectionId) continue;
-      if (allowsRule && !allowsRule(rule)) continue;
-      let matchedText = message.senderId;
-      if (range) {
-        const { start, end } = range;
-        if (positional) matchedText = source.slice(start, end);
-        else {
-          offsets ??= originalOffsets(source);
-          matchedText = source.slice(offsets.starts[start], offsets.ends[end - 1]);
-        }
-      }
-      matches.push({ ...rule, matchedText });
-    }
-    return matches;
-  };
 }
 
 function normalizeRule(input, label, allowedFields) {
@@ -127,6 +72,15 @@ function compileEntries(rawRules, combineDuplicates) {
  * of the earliest match. Sender IDs are always exact strings.
  */
 export function compileRules(rawRules, { combineDuplicates = false } = {}) {
-  const compiled = compileEntries(rawRules, combineDuplicates);
-  return Object.assign(createIndex(compiled), { ruleCount: compiled.length });
+  const index = new RuleIndex(compileEntries(rawRules, combineDuplicates));
+  return Object.assign(index.match, { ruleCount: index.ruleCount });
+}
+
+export function createCatalogIndex(rows) {
+  const index = new RuleIndex(compileEntries(rows, true));
+  return {
+    get ruleCount() { return index.ruleCount; },
+    match: index.match,
+    append: additions => index.append(compileEntries(additions, true)),
+  };
 }

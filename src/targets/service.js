@@ -1,3 +1,4 @@
+import { targetStatus, isCovered } from '../contracts/targets.js';
 import { readTargetPage, requestMembershipRecheck, retryFailedTarget, withImportedTarget, withTargetLocks } from '../db/target-store.js';
 import { reserveNextTarget } from '../db/join-queue.js';
 import { coverTarget, reopenDepartedTarget } from '../db/target-coverage.js';
@@ -43,14 +44,14 @@ export function createTargetService({ pool, monitor, isReadyForAssignment = () =
       return withImportedTarget(pool, parseTargetReference(reference), async (client, row) => {
         const online = monitor?.connectedSessions?.() ?? [];
         const ready = isReadyForAssignment(online, refreshMemberships);
-        if (['joined', 'already_member', 'left'].includes(row.status)) {
-          if (row.status !== 'left' && !ready && online.some(session => session.accountName === row.account)) {
+        if (isCovered(row.status) || row.status === targetStatus.left) {
+          if (row.status !== targetStatus.left && !ready && online.some(session => session.accountName === row.account)) {
             await requestMembershipRecheck(client, row.id);
             return target(row);
           }
           row = await reopenDepartedTarget(client, row);
         }
-        if (ready && row.status === 'pending') {
+        if (ready && row.status === targetStatus.pending) {
           const sessionNames = await sessionNamesFor(online);
           const covered = await coverTarget(client, row, { sessionNames });
           if (covered && await cancelRemovedAlias(client, covered, covered.chat_id)) throw failure('FAILED_PRECONDITION');

@@ -1,3 +1,4 @@
+import { lockSql } from './lock-keys.js';
 import { readdir, readFile } from 'node:fs/promises';
 import { transaction } from './pool.js';
 
@@ -6,7 +7,7 @@ const directory = new URL('../../migrations/', import.meta.url);
 export async function migrate(pool) {
   const files = (await readdir(directory)).filter(name => /^\d+_[\w-]+\.sql$/.test(name)).sort();
   await transaction(pool, async client => {
-    await client.query("SELECT pg_advisory_xact_lock(hashtextextended('spektr-schema-migrations', 0))");
+    await client.query(`SELECT pg_advisory_xact_lock(${lockSql.migrations})`);
     await client.query(`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         filename text PRIMARY KEY,

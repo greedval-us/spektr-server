@@ -1,3 +1,4 @@
+import { matchFeedConfig } from '../config/database.js';
 import { maxMatchViewIds } from '../config/telegram.js';
 import { failure } from '../errors.js';
 import { isPositiveId } from '../validation.js';
@@ -22,8 +23,6 @@ const countQuery = `
      ) END)::text AS count
   FROM checkpoint`;
 
-const maxCachedViewers = 128;
-
 export function createMatchViews(pool) {
   const checkpoints = new Map();
 
@@ -33,7 +32,7 @@ export function createMatchViews(pool) {
     ]);
     checkpoints.delete(viewer);
     checkpoints.set(viewer, result);
-    if (checkpoints.size > maxCachedViewers) checkpoints.delete(checkpoints.keys().next().value);
+    if (checkpoints.size > matchFeedConfig.maxCachedViewers) checkpoints.delete(checkpoints.keys().next().value);
     return { count: result.count };
   }
 

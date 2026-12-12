@@ -1,6 +1,6 @@
 import { maxReferenceCodeUnits } from '../config/telegram.js';
+import { isPublicUsername } from '../contracts/telegram.js';
 
-const publicName = /^[a-z][a-z0-9_]{0,31}$/i;
 const inviteHash = /^[a-z0-9_-]{1,128}$/i;
 const numericReference = /^[\d-]+$/;
 const webLink = /^(?:https?:\/\/)?(?:t\.me|telegram\.(?:me|dog))\/([^?#]+?)\/?(\?[^#]*)?(?:#.*)?$/i;
@@ -11,7 +11,7 @@ function invalidReference() {
 }
 
 function username(value) {
-  if (!publicName.test(value)) throw invalidReference();
+  if (!isPublicUsername(value)) throw invalidReference();
   return { kind: 'username', value: value.toLowerCase() };
 }
 

@@ -1,3 +1,4 @@
+import { targetStatus } from '../contracts/targets.js';
 import { telegramConfig } from '../config/telegram.js';
 
 // Telegram can hide the chat ID of a private invitation until the application is approved.
@@ -8,7 +9,7 @@ export async function deferAmbiguousJoin(client, row, chatId, accountName, sessi
       AND (target_kind='invite_hash' OR $3='invite_hash')`, [row.id, chatId || null, row.target_kind]);
   if (!rows.some(r => r.account !== accountName)) return null;
   const applicant = rows.length === 1 && sessions.find(s => s.accountName === rows[0].account);
-  if (applicant && row.status === 'pending') {
+  if (applicant && row.status === targetStatus.pending) {
     // A new, unsubmitted reference can use the original applicant. The worker will inspect it again.
     const updated = await client.query(`UPDATE telegram_join_targets t SET account=a.account,status='assigned',
       next_join_at=now(), assigned_from_queue_at=clock_timestamp()

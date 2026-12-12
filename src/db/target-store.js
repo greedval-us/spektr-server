@@ -1,3 +1,5 @@
+import { targetStatus, canRetryJoin } from '../contracts/targets.js';
+import { lockKeys } from './lock-keys.js';
 import { telegramPages } from '../config/telegram.js';
 import { failure } from '../errors.js';
 import { positiveId } from '../request-validation.js';
@@ -24,14 +26,14 @@ export async function claim(client, id, accountName, userId, { previousAccount, 
     const selected = await client.query('SELECT * FROM telegram_join_targets WHERE id = $1 FOR UPDATE', [id]);
     const row = selected.rows[0];
     if (!row) throw failure('NOT_FOUND');
-    const canMove = row.status === 'assigned' && row.account === previousAccount;
-    if (row.status !== 'already_member' && row.account && row.account !== accountName && !canMove) throw failure('FAILED_PRECONDITION');
-    if (!inspecting && !readOnly && ['pending', 'assigned'].includes(row.status)) {
+    const canMove = row.status === targetStatus.assigned && row.account === previousAccount;
+    if (row.status !== targetStatus.alreadyMember && row.account && row.account !== accountName && !canMove) throw failure('FAILED_PRECONDITION');
+    if (!inspecting && !readOnly && (row.status === targetStatus.pending || row.status === targetStatus.assigned)) {
       await client.query(`UPDATE telegram_join_targets SET account = $2, status = 'joining',
         assigned_from_queue_at = CASE WHEN account IS NULL OR assigned_from_queue_at IS NOT NULL THEN clock_timestamp() END
         WHERE id = $1`, [id, accountName]);
       row.account = accountName;
-      row.status = 'joining';
+      row.status = targetStatus.joining;
     }
     await client.query('COMMIT');
     return row;
@@ -87,7 +89,7 @@ export function retryFailedTarget(pool, id) {
   return transaction(pool, async client => {
     const { rows: [row] } = await client.query('SELECT * FROM telegram_join_targets WHERE id = $1 FOR UPDATE', [id]);
     if (!row) throw failure('NOT_FOUND');
-    if (row.status !== 'failed') throw failure('FAILED_PRECONDITION');
+    if (!canRetryJoin(row.status)) throw failure('FAILED_PRECONDITION');
     // A previous denial or ambiguous submission stays with its account. The worker
     // checks both membership and Telegram's account limits before trying again.
     const updated = await client.query(`UPDATE telegram_join_targets
@@ -100,12 +102,12 @@ export function retryFailedTarget(pool, id) {
 
 export function withTargetLocks(pool, accountName, id, run) {
   return withSessionLocks(pool, async (client, lock) => {
-    const lockAccount = name => lock(':spektr-account:' + name);
+    const lockAccount = name => lock(lockKeys.account(name));
     await lockAccount(accountName);
-    await lock(':spektr-target:' + id);
+    await lock(lockKeys.target(id));
     return run(client, {
       lockAccount,
-      lockInspection: kind => lock(':spektr-private-join', kind !== 'invite_hash'),
+      lockInspection: kind => lock(lockKeys.privateJoin, kind !== 'invite_hash'),
     });
   });
 }

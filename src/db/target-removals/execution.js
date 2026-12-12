@@ -1,3 +1,4 @@
+import { lockKeys } from '../lock-keys.js';
 import { lockMembershipPublication } from '../memberships.js';
 import { withSessionLocks } from '../session-locks.js';
 import { transactionOnClient } from './transaction.js';
@@ -42,7 +43,7 @@ export async function withNextRemoval(pool, online, run) {
     ORDER BY r.next_attempt_at,r.id LIMIT 1`, [online.map(s => s.accountName), online.map(s => s.userId)]);
   if (!candidate) return false;
   return withSessionLocks(pool, async (client, _lock, tryLock) => {
-    if (!await tryLock(':spektr-account:' + candidate.account)) return false;
+    if (!await tryLock(lockKeys.account(candidate.account))) return false;
     const { rows: [job] } = await client.query(`SELECT r.* FROM telegram_target_removals r WHERE r.id = $1
       AND r.status='removing' AND r.next_attempt_at <= now() AND NOT EXISTS (
         SELECT 1 FROM telegram_accounts a WHERE a.account=r.account AND a.telegram_user_id=r.telegram_user_id

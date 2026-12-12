@@ -245,15 +245,17 @@ test('rule import authenticates, bounds each batch and reports committed rows in
 
 test('deletion authenticates the client and returns the transfer summary', async t => {
   const counts = { accountName: 'work', queuedCount: 3, coveredCount: 2, needsInviteCount: 1 };
+  const selection = { accountName: 'work', expectedRevision: 'x'.repeat(43) };
   const remove = t.mock.fn(async request => {
-    assert.deepEqual(request, { accountName: 'work' });
+    assert.deepEqual(request, selection);
     return counts;
   });
   const client = await serve(t, { remove });
-  const request = headers => new Promise((resolve, reject) => {
-    client.deleteSession({ accountName: 'work' }, headers, options(), (error, result) => error ? reject(error) : resolve(result));
+  const request = (headers, method = 'deleteSessionChecked') => new Promise((resolve, reject) => {
+    client[method](selection, headers, options(), (error, result) => error ? reject(error) : resolve(result));
   });
   await assert.rejects(request(new grpc.Metadata()), { code: grpc.status.UNAUTHENTICATED });
+  await assert.rejects(request(metadata, 'deleteSession'), { code: grpc.status.FAILED_PRECONDITION });
   assert.deepEqual(await request(metadata), counts);
   assert.equal(remove.mock.callCount(), 1);
 });

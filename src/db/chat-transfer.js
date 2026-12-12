@@ -1,3 +1,5 @@
+import { targetStatus } from '../contracts/targets.js';
+import { lockSql } from './lock-keys.js';
 import { failure } from '../errors.js';
 import { planTransfer } from '../sessions/chat-transfer.js';
 
@@ -9,7 +11,7 @@ export async function lockTransferTargets(client, ids, names) {
   // advisory lock through the write of the result, including on another account.
   if (known.rowCount) {
     const busy = await client.query(`SELECT 1 FROM unnest($1::bigint[]) ids(id)
-      WHERE NOT pg_try_advisory_xact_lock(hashtextextended(current_schema() || ':spektr-target:' || id::text, 0))
+      WHERE NOT pg_try_advisory_xact_lock(${lockSql.targetId})
       LIMIT 1`, [known.rows.map(row => row.id)]);
     if (busy.rowCount) throw failure('ABORTED');
   }
@@ -28,7 +30,7 @@ function simpleTransfers(chats, known, shared) {
     if (shared.has(chat_id) || (username && incoming.get(username).length > 1)) continue;
     const candidates = byPeer.get(chat_id) ?? [];
     const [target] = candidates;
-    if (candidates.length > 1 || (target && (target.status !== 'left' || target.account))) continue;
+    if (candidates.length > 1 || (target && (target.status !== targetStatus.left || target.account))) continue;
     if (names.has(username) && names.get(username) !== target) continue;
     const plan = planTransfer(chat, candidates, false);
     if (target && (plan.tryUsername || !plan.row)) continue;
@@ -63,7 +65,7 @@ export async function transferIndependentChats(client, chats, counts) {
   const done = new Set();
   for (const row of transferred.rows) {
     done.add(row.chat_id);
-    if (row.status === 'needs_invite') counts.needsInviteCount++;
+    if (row.status === targetStatus.needsInvite) counts.needsInviteCount++;
     else counts.queuedCount++;
   }
   // If another import won a unique key race, re-read it under lock as usual.

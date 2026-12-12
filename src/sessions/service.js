@@ -1,7 +1,9 @@
+import { isPhoneNumber } from '../contracts/telegram.js';
 import { listAccountNames } from '../config/index.js';
 import { failure } from '../errors.js';
 import { requireAccountName } from '../request-validation.js';
 import { sessionFiles } from './files.js';
+import { SessionRemoval } from './removal.js';
 
 function sessionBusy() {
   return Object.assign(failure('FAILED_PRECONDITION'), { participationReason: 'session_busy' });
@@ -10,11 +12,13 @@ function sessionBusy() {
 export function createSessionService({ directory, apiId, apiHash, authorize, connect, prepareRemoval, removeData, changeParticipation,
   withRemovalLock = (_session, operation) => operation(() => {}) }) {
   const operations = new Map();
+  const removal = new SessionRemoval({ directory, prepareRemoval, withRemovalLock, removeData });
 
-  function run(accountName, kind, perform) {
+  function run(accountName, kind, perform, revision) {
     requireAccountName(accountName);
     const previous = operations.get(accountName);
     if (previous) {
+      if (kind === previous.kind && kind === 'remove' && previous.revision !== revision) throw failure('ABORTED');
       if (kind === previous.kind && (kind === 'connect' || kind === 'remove')) return previous.work;
       if (kind === 'create' && previous.kind === 'create') throw failure('ALREADY_EXISTS');
       throw sessionBusy();
@@ -25,7 +29,7 @@ export function createSessionService({ directory, apiId, apiHash, authorize, con
       if (removing && kind !== 'remove') throw sessionBusy();
       return perform(files, removing);
     })().finally(() => operations.delete(accountName));
-    operations.set(accountName, { kind, work });
+    operations.set(accountName, { kind, work, revision });
     return work;
   }
 
@@ -35,7 +39,7 @@ export function createSessionService({ directory, apiId, apiHash, authorize, con
 
   async function create({ accountName, phoneNumber, ask, signal }) {
     return run(accountName, 'create', async files => {
-      if (typeof phoneNumber !== 'string' || !/^\+[1-9][0-9]{4,14}$/.test(phoneNumber)) {
+      if (!isPhoneNumber(phoneNumber)) {
         throw failure('INVALID_ARGUMENT');
       }
       requireCredentials();
@@ -60,38 +64,27 @@ export function createSessionService({ directory, apiId, apiHash, authorize, con
 
   async function connectSaved({ accountName }) {
     return run(accountName, 'connect', async files => {
-      const session = await files.read();
-      if (session === null) throw failure('NOT_FOUND');
+      const saved = await files.snapshot();
+      if (!saved) throw failure('NOT_FOUND');
       requireCredentials();
-      return connectCurrent(accountName, session, files);
+      return connectCurrent(accountName, saved.session, files);
     });
   }
 
-  async function remove({ accountName }) {
-    return run(accountName, 'remove', async (files, removing) => {
-      const session = await files.read(removing);
-      if (session === null) throw failure('NOT_FOUND');
-      await prepareRemoval(accountName);
-      return withRemovalLock(session, async checkLock => {
-        if (!await files.matches(session, removing) || (!removing && await files.pendingRemoval())) throw failure('ABORTED');
-        checkLock();
-        if (!removing) await files.markRemoval();
-        const remaining = (await listAccountNames(directory)).filter(name => name !== accountName);
-        checkLock();
-        const counts = await removeData(accountName, remaining);
-        // Preserve the marker for recovery if ownership was lost during the database commit.
-        checkLock();
-        await files.finishRemoval();
-        return { accountName, ...counts };
-      });
-    });
+  async function remove({ accountName, expectedRevision }) {
+    requireAccountName(accountName);
+    if (!expectedRevision) throw failure('FAILED_PRECONDITION');
+    if (typeof expectedRevision !== 'string' || !/^[\w-]{43}$/.test(expectedRevision)) throw failure('INVALID_ARGUMENT');
+    return run(accountName, 'remove', (files, removing) =>
+      removal.execute(accountName, files, removing, expectedRevision), expectedRevision);
   }
 
   async function recoverRemovals() {
     const names = await listAccountNames(directory, 'removing');
     for (const accountName of names) {
       try {
-        await remove({ accountName });
+        const marker = await sessionFiles(directory, accountName).snapshot(true);
+        if (marker) await remove({ accountName, expectedRevision: marker.revision });
       } catch {
         // Leave this marker visible for retry without blocking unrelated accounts.
         console.warn(`Не удалось завершить удаление сессии ${accountName}. Повторите удаление в клиенте.`);

@@ -6,6 +6,8 @@ message RulePageRequest {
   uint32 offset = 1;
   uint32 limit = 2;
   string collection_id = 3;
+  // Send an empty string to request the first versioned collection list.
+  optional string known_collections_version = 4;
 }
 
 // Leave id and version empty on create. Edits and deletes must include
@@ -66,4 +68,6 @@ message RulePage {
   repeated CatalogRule rules = 1;
   repeated RuleCollection collections = 2;
   uint32 total = 3;
+  // When equal to the supplied version, the client keeps its existing list.
+  optional string collections_version = 4;
 }

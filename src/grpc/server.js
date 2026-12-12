@@ -2,6 +2,7 @@ import { fileURLToPath } from 'node:url';
 import grpc from '@grpc/grpc-js';
 import loader from '@grpc/proto-loader';
 import { grpcLimits } from '../config/network.js';
+import { failure } from '../errors.js';
 import { telegramConfig } from '../config/telegram.js';
 import { createLoginStreams } from './session-login.js';
 import { addTargetBatch } from './target-import.js';
@@ -51,7 +52,8 @@ export async function startGrpcServer({ host, port, token, handlers, credentials
       if (!validField(accountName, telegramConfig.maxAccountNameLength)) throw Object.assign(new Error(), { code: 'INVALID_ARGUMENT' });
       return handlers.connect({ accountName });
     }),
-    deleteSession: secured(request => handlers.remove(request)),
+    deleteSession: secured(() => { throw failure('FAILED_PRECONDITION'); }),
+    deleteSessionChecked: secured(request => handlers.remove(request)),
     listSessions: secured(() => handlers.listSessions()),
     listSessionErrors: secured(request => handlers.listSessionErrors(request)),
     previewSessionCleanup: secured(request => handlers.cleanup.preview(request)),

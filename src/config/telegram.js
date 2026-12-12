@@ -1,29 +1,19 @@
+import { sessionLimits } from '../contracts/limits.js';
+export { telegramPages, matchKinds, maxMatchViewIds, maxTargetBatchEntries, maxReferenceCodeUnits,
+  captureLimits, ruleCatalogLimits } from '../contracts/limits.js';
+
 export const telegramConfig = Object.freeze({
   connectionRetries: 3,
   maxConcurrentRestores: 2,
   loginTimeoutMs: 5 * 60_000,
   loginLeaseGraceSeconds: 30,
   defaultFloodWaitSeconds: 60,
-  maxFloodWaitSeconds: 2_147_483_647,
-  maxAccountNameLength: 64,
-  maxPhoneNumberBytes: 64,
-  maxChallengeAnswerBytes: 4 * 1024,
+  ...sessionLimits,
   membershipFreshnessMs: 60_000,
   membershipRetryMs: 30_000,
   membershipChangeDelayMs: 2_000,
   membershipChangeGapMs: 10_000,
 });
-
-export const telegramPages = Object.freeze({ defaultSize: 50, maxSize: 100 });
-
-export const matchKinds = Object.freeze({ message: 'message', comment: 'comment' });
-export const maxMatchViewIds = 100;
-export const maxTargetBatchEntries = 100;
-export const maxReferenceCodeUnits = 256;
-
-export const captureLimits = Object.freeze({ scenarioName: 80, searchLength: 128, maxChats: 100 });
-
-export const ruleCatalogLimits = Object.freeze({ maxOffset: 0xffffffff, maxBatchEntries: 100 });
 
 export const telegramRpc = Object.freeze({
   maxRetryCount: 0,

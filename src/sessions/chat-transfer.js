@@ -1,13 +1,8 @@
-const covered = new Set(['joined', 'already_member']);
-const scheduled = new Set(['pending', 'assigned', 'joining', 'awaiting_approval']);
+import { isPublicUsername } from '../contracts/telegram.js';
+import { isScheduled as scheduled, isCovered as covered } from '../contracts/targets.js';
 
-export function isCovered(row) {
-  return covered.has(row.status);
-}
-
-export function isScheduled(row) {
-  return scheduled.has(row.status);
-}
+export const isScheduled = row => scheduled(row.status);
+export const isCovered = row => covered(row.status);
 
 export function chatsForTransfer(owned, memberships) {
   const chats = new Map();
@@ -17,7 +12,7 @@ export function chatsForTransfer(owned, memberships) {
     }
   }
   for (const membership of memberships) {
-    const username = /^[a-z][a-z0-9_]{0,31}$/.test(membership.username) ? membership.username : null;
+    const username = isPublicUsername(membership.username) ? membership.username : null;
     chats.set(membership.chat_id, { ...membership, username, fromSnapshot: true });
   }
   return chats.values();

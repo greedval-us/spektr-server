@@ -1,3 +1,4 @@
+import { lockSql } from './lock-keys.js';
 import { transaction } from './pool.js';
 import { clearance } from './join-queue.js';
 
@@ -39,7 +40,7 @@ export async function setSessionParticipation(pool, monitor, { accountName, enab
     return await transaction(pool, async client => {
       if (enabled) {
         const { rows: [state] } = await client.query(`SELECT pg_try_advisory_xact_lock(
-          hashtextextended(current_schema() || ':spektr-account:' || $1::text, 0)) AS acquired,
+          ${lockSql.account}) AS acquired,
           EXISTS (SELECT 1 FROM telegram_cleanup_runs WHERE account = $1 AND status IN ('queued', 'running')) AS cleaning,
           EXISTS (SELECT 1 FROM telegram_account_restrictions WHERE telegram_user_id = $2) AS restricted`,
         [accountName, session.userId]);

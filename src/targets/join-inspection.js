@@ -1,3 +1,4 @@
+import { targetStatus } from '../contracts/targets.js';
 import { recordJoinError } from '../db/join-failures.js';
 import { mayInspect, noteInspectionLimit } from '../db/coverage-checks.js';
 import { discoverInviteOwner } from '../telegram/invite-coverage.js';
@@ -20,7 +21,7 @@ export async function inspectTarget(client, row, account, reference, { accountNa
 export async function resolveMembership(client, row, current, reference, { candidate, sessions, monitor, options }) {
   const chatId = current.chatId || reference.chatId;
   if (reference.kind !== 'invite_hash' || chatId) {
-    return { chatId, owner: current.status === 'joined' ? candidate : null };
+    return { chatId, owner: current.status === targetStatus.joined ? candidate : null };
   }
 
   async function lockOwner(session) {

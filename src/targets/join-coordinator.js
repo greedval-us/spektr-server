@@ -1,3 +1,4 @@
+import { targetStatus, canAttemptJoin } from '../contracts/targets.js';
 import { claim, hasOtherApproval } from '../db/target-store.js';
 import { claimedJoinStore, saveJoinResult } from '../db/join-results.js';
 import { coverTarget, releaseDepartedAlias } from '../db/target-coverage.js';
@@ -11,7 +12,7 @@ export function createJoinCoordinator({ monitor, sessionNamesFor, isReadyForAssi
   joinAttemptIntervalSeconds }) {
   async function finishJoin(client, row, account, inspected) {
     const store = claimedJoinStore(client, row, account.userId, joinAttemptIntervalSeconds);
-    return target(await joinClaimed(row, account, store, inspected));
+    return joinClaimed(row, account, store, inspected);
   }
 
   async function deferJoin(client, row, chatId, { accountName, sessions, sessionNames, online }) {
@@ -29,33 +30,46 @@ export function createJoinCoordinator({ monitor, sessionNamesFor, isReadyForAssi
     return null;
   }
 
-  return async function checkAndJoin(client, id, accountName, account, options) {
-    const { readOnly } = options;
-    const row = await claim(client, id, accountName, account.userId, { ...options, inspecting: true });
-    if (row.status === 'awaiting_approval') {
-      if (row.chat_id) refreshSessionMemberships?.({ accountName, userId: account.userId });
-      return finishJoin(client, row, account);
-    }
-    if (await cancelRemovedAlias(client, row, row.chat_id)) return target({ ...row, status: 'removed' });
-    if (!['pending', 'assigned', 'joining'].includes(row.status)) return await finishJoin(client, row, account);
-    const candidate = { accountName, userId: account.userId };
+  // Inspection can finish the operation from an existing membership, or yield
+  // a verified peer for the final claim. No remote join happens in this stage.
+  async function prepareJoin(client, row, account, candidate, options) {
+    const { accountName } = candidate;
     const online = () => monitor.connectedSessions?.() ?? [candidate];
     const sessions = online();
-    if (!isReadyForAssignment(sessions)) return target(row);
+    if (!isReadyForAssignment(sessions)) return { result: row };
     const sessionNames = await sessionNamesFor(sessions);
     const cached = await coverTarget(client, row, { sessionNames });
-    if (cached) return target(await cancelRemovedAlias(client, cached, cached.chat_id) ? { ...cached, status: 'removed' } : cached);
+    if (cached) {
+      const removed = await cancelRemovedAlias(client, cached, cached.chat_id);
+      return { result: removed ? { ...cached, status: targetStatus.removed } : cached };
+    }
     const reference = targetReference(row);
-    const current = await inspectTarget(client, row, account, reference, { accountName, readOnly, lockInspection: options.lockInspection });
-    if (row.status === 'joining' && current.status === 'joined') return target(await saveJoinResult(client, id, 'joined', current.chatId));
+    const current = await inspectTarget(client, row, account, reference, {
+      accountName, readOnly: options.readOnly, lockInspection: options.lockInspection,
+    });
+    if (row.status === targetStatus.joining && current.status === targetStatus.joined) {
+      return { result: await saveJoinResult(client, row.id, targetStatus.joined, current.chatId) };
+    }
     const { chatId, owner } = await resolveMembership(client, row, current, reference, { candidate, sessions, monitor, options });
-    if (await cancelRemovedAlias(client, row, chatId)) return target({ ...row, status: 'removed' });
+    if (await cancelRemovedAlias(client, row, chatId)) return { result: { ...row, status: targetStatus.removed } };
     const covered = await coverTarget(client, row, { chatId, owner, sessionNames });
-    if (covered) return target(covered);
-    if (owner || readOnly) return target(row);
+    if (covered || owner || options.readOnly) return { result: covered ?? row };
     const deferred = await deferJoin(client, row, chatId, { accountName, sessions, sessionNames, online });
-    if (deferred) return target(deferred);
+    return deferred ? { result: deferred } : { inspected: { ...current, chatId } };
+  }
+
+  return async function checkAndJoin(client, id, accountName, account, options) {
+    const candidate = { accountName, userId: account.userId };
+    const row = await claim(client, id, accountName, account.userId, { ...options, inspecting: true });
+    if (row.status === targetStatus.awaitingApproval) {
+      if (row.chat_id) refreshSessionMemberships?.(candidate);
+      return target(await finishJoin(client, row, account));
+    }
+    if (await cancelRemovedAlias(client, row, row.chat_id)) return target({ ...row, status: targetStatus.removed });
+    if (!canAttemptJoin(row.status)) return target(await finishJoin(client, row, account));
+    const { result, inspected } = await prepareJoin(client, row, account, candidate, options);
+    if (result) return target(result);
     const claimed = await claim(client, id, accountName, account.userId, options);
-    return await finishJoin(client, claimed, account, { ...current, chatId });
+    return target(await finishJoin(client, claimed, account, inspected));
   };
 }

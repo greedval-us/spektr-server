@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createSessionService } from '../src/sessions/service.js';
+import { sessionFiles, SessionCatalog } from '../src/sessions/files.js';
 import { listAccountNames, removingSessionSuffix, sessionSuffix } from '../src/config/index.js';
 import { grpcToken } from '../src/config/secrets.js';
 
@@ -19,6 +20,11 @@ async function fixture(t, overrides = {}) {
 }
 
 const input = { accountName: 'work', phoneNumber: '+15555550123', signal: new AbortController().signal };
+
+async function select(directory) {
+  const { revision } = await sessionFiles(directory, input.accountName).snapshot();
+  return { accountName: input.accountName, expectedRevision: revision };
+}
 
 test('create activates the stored session immediately and connect works on an existing file', async t => {
   const { service, directory, authorize, connect } = await fixture(t);
@@ -71,10 +77,12 @@ test('inactive deletion shares concurrent requests and reserves its name while t
   });
   const { directory, service } = await fixture(t, { prepareRemoval, removeData });
   await Promise.all(['work', 'other'].map(name => writeFile(join(directory, name + sessionSuffix), name)));
-  const first = service.remove(input);
-  const second = service.remove(input);
+  const selected = await select(directory);
+  const first = service.remove(selected);
+  const second = service.remove(selected);
   await entered.promise;
   try {
+    await assert.rejects(service.remove({ ...selected, expectedRevision: 'x'.repeat(43) }), { code: 'ABORTED' });
     assert.deepEqual(await listAccountNames(directory), ['other']);
     assert.deepEqual((await listAccountNames(directory, 'all')).sort(), ['other', 'work']);
     await assert.rejects(service.create(input), { code: 'FAILED_PRECONDITION' });
@@ -87,8 +95,48 @@ test('inactive deletion shares concurrent requests and reserves its name while t
   assert.deepEqual(await readdir(directory), ['other.session']);
   assert.equal(prepareRemoval.mock.callCount(), 1);
   assert.equal(removeData.mock.callCount(), 1);
-  await assert.rejects(service.remove(input), { code: 'NOT_FOUND' });
+  await assert.rejects(service.remove(selected), { code: 'NOT_FOUND' });
   await assert.rejects(service.remove({ accountName: '../other' }), { code: 'INVALID_ARGUMENT' });
+});
+
+test('an earlier confirmation cannot prepare or delete a replacement offline file', async t => {
+  const prepareRemoval = t.mock.fn();
+  const removeData = t.mock.fn();
+  const { directory, service } = await fixture(t, { prepareRemoval, removeData });
+  const path = join(directory, 'work.session');
+  const catalog = new SessionCatalog(directory, async names => names.map(accountName => ({ accountName, connected: false })));
+  await writeFile(path, 'first');
+  const { sessions: [first] } = await catalog.list([]);
+  assert.match(first.revision, /^[\w-]{43}$/);
+  assert.deepEqual(Object.keys(first).sort(), ['accountName', 'connected', 'revision']);
+  assert.deepEqual((await catalog.list([])).sessions, [first]);
+  await assert.rejects(service.remove(input), { code: 'FAILED_PRECONDITION' });
+  await assert.rejects(service.remove({ ...input, expectedRevision: 'bad' }), { code: 'INVALID_ARGUMENT' });
+  await writeFile(path, 'replacement');
+  const { sessions: [replacement] } = await catalog.list([]);
+  assert.notEqual(first.revision, replacement.revision);
+  await assert.rejects(service.remove({ ...input, expectedRevision: first.revision }), { code: 'ABORTED' });
+  assert.equal(prepareRemoval.mock.callCount(), 0);
+  assert.equal(removeData.mock.callCount(), 0);
+  assert.equal(await readFile(path, 'utf8'), 'replacement');
+  await service.remove({ ...input, expectedRevision: replacement.revision });
+  assert.equal(removeData.mock.callCount(), 1);
+});
+
+test('deletion rechecks the selected revision after acquiring the lock', async t => {
+  const removeData = t.mock.fn();
+  const { directory, service } = await fixture(t, {
+    prepareRemoval() {},
+    async withRemovalLock(_key, operation) {
+      await writeFile(join(directory, 'work.session'), 'replacement');
+      return operation(() => {});
+    },
+    removeData,
+  });
+  await writeFile(join(directory, 'work.session'), 'original');
+  await assert.rejects(service.remove(await select(directory)), { code: 'ABORTED' });
+  assert.equal(removeData.mock.callCount(), 0);
+  assert.equal(await readFile(join(directory, 'work.session'), 'utf8'), 'replacement');
 });
 
 test('in-flight connects and connected sessions keep their original key and assignments', async t => {
@@ -101,12 +149,13 @@ test('in-flight connects and connected sessions keep their original key and assi
     removeData,
   });
   await writeFile(join(directory, 'work.session'), 'original');
+  const selected = await select(directory);
   const connecting = service.connect(input);
   await entered.promise;
-  await assert.rejects(service.remove(input), { code: 'FAILED_PRECONDITION' });
+  await assert.rejects(service.remove(selected), { code: 'FAILED_PRECONDITION' });
   resume.resolve();
   await connecting;
-  await assert.rejects(service.remove(input), { code: 'FAILED_PRECONDITION' });
+  await assert.rejects(service.remove(selected), { code: 'FAILED_PRECONDITION' });
   assert.equal(await readFile(join(directory, 'work.session'), 'utf8'), 'original');
   assert.deepEqual(await readdir(directory), ['work.session']);
   assert.equal(removeData.mock.callCount(), 0);
@@ -118,7 +167,7 @@ test('interrupted removal recovers before restore and preserves a separately ins
     removeData() { throw new Error('database connection lost'); },
   });
   await writeFile(join(directory, 'work.session'), 'old');
-  await assert.rejects(service.remove(input), /database connection lost/);
+  await assert.rejects(service.remove(await select(directory)), /database connection lost/);
   assert.deepEqual(await listAccountNames(directory), []);
   assert.equal(await readFile(join(directory, 'work' + removingSessionSuffix), 'utf8'), 'old');
   await assert.rejects(service.connect(input), { code: 'FAILED_PRECONDITION' });

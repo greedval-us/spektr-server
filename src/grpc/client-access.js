@@ -1,3 +1,4 @@
+import { lockSql } from '../db/lock-keys.js';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { APPROVAL_CODE_BYTES, APPROVAL_CODE_PATTERN, clientAccessLimits, ENROLLMENT_PROOF_PATTERN,
   PROOF_HASH_PATTERN } from '../config/client-access.js';
@@ -24,7 +25,7 @@ async function findRequest(client, proofHash) {
 async function newRequest(pool, proofHash, peerHash) {
   return transaction(pool, async client => {
     // Serialize admission, including simultaneous polls with the same proof.
-    await client.query("SELECT pg_advisory_xact_lock(hashtextextended('spektr-client-access-admission', 0))");
+    await client.query(`SELECT pg_advisory_xact_lock(${lockSql.admission})`);
     await client.query('DELETE FROM client_access_requests WHERE expires_at <= now()');
     const existing = await findRequest(client, proofHash);
     if (existing) return existing;

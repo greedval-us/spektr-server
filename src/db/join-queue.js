@@ -1,3 +1,5 @@
+import { targetStatus } from '../contracts/targets.js';
+import { lockSql } from './lock-keys.js';
 import { joinWorkerSchedule } from '../config/telegram.js';
 import { transaction } from './pool.js';
 import { reconcileReadyReimports } from './target-coverage.js';
@@ -22,7 +24,7 @@ export async function reserveNextTarget(pool, connectedSessions, isReadyForAssig
   return transaction(pool, async client => {
     // Serialize load calculations and assignments; release before any Telegram I/O.
     const election = await client.query(`
-      SELECT pg_try_advisory_xact_lock(hashtextextended(current_schema() || ':spektr-distribution', 0)) AS won`);
+      SELECT pg_try_advisory_xact_lock(${lockSql.distribution}) AS won`);
     if (!election.rows[0].won) return null;
     const sessions = connectedSessions();
     if (!sessions.length) return null;
@@ -64,7 +66,7 @@ export async function reserveNextTarget(pool, connectedSessions, isReadyForAssig
         )
       ))) ORDER BY t.next_join_at, t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED`, [accounts, names, approvalReaders, canCheckNewTargets]);
     if (!due.rowCount) return null;
-    if (due.rows[0].status !== 'awaiting_approval' && !isReadyForAssignment(sessions)) {
+    if (due.rows[0].status !== targetStatus.awaitingApproval && !isReadyForAssignment(sessions)) {
       // Approval checks perform no join. Continue polling them while new work waits for a snapshot.
       due = await client.query(`
         SELECT id, account, status FROM telegram_join_targets WHERE status = 'awaiting_approval'
@@ -75,7 +77,7 @@ export async function reserveNextTarget(pool, connectedSessions, isReadyForAssig
     const { id, account, status } = due.rows[0];
     // 'assigned' precedes any Telegram call. An expired, unstarted reservation
     // can move if its session went offline or was paused by its operator.
-    const checkApproval = status === 'awaiting_approval';
+    const checkApproval = status === targetStatus.awaitingApproval;
     const accountName = checkApproval || accounts.includes(account) ? account : accounts[0] ?? readers[0].account;
     // Lease the check only. The selected reader may discover that another
     // account already owns the chat, or that membership is still unknown.

@@ -1,15 +1,16 @@
+import { targetStatus } from '../contracts/targets.js';
 import { removalRetry, telegramConfig } from '../config/telegram.js';
 
 const temporary = new Set(['UNAVAILABLE', 'DEADLINE_EXCEEDED', 'ABORTED', 'CANCELLED']);
 
 function pending(reason = null, delay = removalRetry.approvalPollSeconds) {
-  return { status: reason ? 'remove_failed' : 'removing', delay, reason };
+  return { status: reason ? targetStatus.removeFailed : targetStatus.removing, delay, reason };
 }
 
 export function removalOutcome(result, awaitingApproval = false) {
   switch (result) {
-    case 'absent': return awaitingApproval ? pending() : { status: 'removed' };
-    case 'left': return { status: 'removed' };
+    case 'absent': return awaitingApproval ? pending() : { status: targetStatus.removed };
+    case 'left': return { status: targetStatus.removed };
     case 'waiting': return pending();
     case 'owner': return pending('owner');
     case 'blocked': return pending('restricted');

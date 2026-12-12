@@ -41,8 +41,7 @@ export function createPhraseIndex(entries) {
     pending = next;
   }
 
-  return function search(body) {
-    const hits = new Map();
+  return function search(body, hits = new Map()) {
     let state = 0;
     for (let i = 0; i < body.length; i++) {
       state = advance(state, body.charCodeAt(i));

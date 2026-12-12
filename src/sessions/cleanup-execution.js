@@ -33,7 +33,7 @@ async function cleanPreviewedDialogs(cleanup, dialogs, lease, check) {
   return incomplete;
 }
 
-export async function executeCleanup({ accountName, plan, cleanup, lease, refreshMemberships, isCurrent }) {
+async function collectResult({ accountName, plan, cleanup, lease, refreshMemberships, isCurrent }) {
   let live = null;
   let reason = '';
   let retryAfterSeconds = 0;
@@ -45,7 +45,9 @@ export async function executeCleanup({ accountName, plan, cleanup, lease, refres
   try {
     incomplete = await cleanPreviewedDialogs(cleanup, plan.dialogs, lease, check);
     check();
-    live = await cleanup.list(check);
+    const current = await cleanup.list(check);
+    check();
+    live = current;
     if (incomplete || live.length) reason = 'Часть диалогов осталась в аккаунте. Проверьте список.';
     if (!await refreshMemberships(accountName, plan.userId)) {
       incomplete = true;
@@ -60,6 +62,15 @@ export async function executeCleanup({ accountName, plan, cleanup, lease, refres
       reason = 'Очистка прервана. Проверьте диалоги перед повторной очисткой.';
     }
   }
-  try { await lease.finish({ live, reason, retryAfterSeconds, incomplete }); }
-  finally { await lease.release(); }
+  return { live, reason, retryAfterSeconds, incomplete };
+}
+
+export async function executeCleanup(job) {
+  const { lease } = job;
+  try {
+    const result = await collectResult(job);
+    await lease.finish(result);
+  } finally {
+    await lease.release();
+  }
 }

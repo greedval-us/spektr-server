@@ -1,10 +1,11 @@
+import { targetStatus } from '../contracts/targets.js';
 import { joinRetry, telegramConfig } from '../config/telegram.js';
 import { recordJoinError } from './join-failures.js';
 import { reserveJoinAttempt } from './join-queue.js';
 import { reconcileRemovedJoin } from './target-removals.js';
 
 export async function saveJoinResult(client, id, status, chatId, submitted = false) {
-  if (chatId && status !== 'joining') {
+  if (chatId && status !== targetStatus.joining) {
     const departure = await reconcileRemovedJoin(client, id, chatId, status, submitted);
     if (departure) return departure;
   }
@@ -26,8 +27,8 @@ export async function saveJoinResult(client, id, status, chatId, submitted = fal
     if (error.code !== '23505' || error.constraint !== 'telegram_join_targets_chat_id_key') throw error;
     // Two opaque invites can reveal the same peer after submission. Keep the
     // verified membership or outstanding request without reserving it twice.
-    if (status === 'joined') return (await update('already_member', chatId)).rows[0];
-    if (status === 'awaiting_approval') return (await update(status, chatId, true)).rows[0];
+    if (status === targetStatus.joined) return (await update(targetStatus.alreadyMember, chatId)).rows[0];
+    if (status === targetStatus.awaitingApproval) return (await update(status, chatId, true)).rows[0];
     throw Object.assign(new Error('Peer already reserved.'), { code: 'ALREADY_EXISTS' });
   }
 }

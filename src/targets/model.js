@@ -1,3 +1,4 @@
+import { targetStatus, canAttemptJoin } from '../contracts/targets.js';
 import { formatInviteLink } from '../telegram/target-reference.js';
 
 export { failure } from '../errors.js';
@@ -21,14 +22,14 @@ export function target(row) {
 }
 
 function retryDetails(row) {
-  if (row.status === 'awaiting_approval') {
+  if (row.status === targetStatus.awaitingApproval) {
     const check = { nextCheckAt: row.next_join_at.toISOString() };
     if (row.join_failures) Object.assign(check, { attemptCount: row.join_failures, failureReason: row.failure_reason || 'temporary' });
     return check;
   }
-  if (row.status === 'remove_failed') return { failureReason: row.failure_reason || 'failed' };
-  if (row.status === 'failed') return { attemptCount: row.join_failures, failureReason: row.failure_reason || 'failed' };
-  if (!row.join_failures || !['pending', 'assigned', 'joining'].includes(row.status)) return {};
+  if (row.status === targetStatus.removeFailed) return { failureReason: row.failure_reason || 'failed' };
+  if (row.status === targetStatus.failed) return { attemptCount: row.join_failures, failureReason: row.failure_reason || 'failed' };
+  if (!row.join_failures || !canAttemptJoin(row.status)) return {};
   return { attemptCount: row.join_failures, failureReason: row.failure_reason || 'temporary',
     nextAttemptAt: row.next_join_at.toISOString() };
 }

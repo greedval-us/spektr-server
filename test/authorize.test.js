@@ -39,6 +39,8 @@ test('classifies Telegram errors and hides raw request and transport details', a
     [{ errorMessage: 'EMAIL_VERIFY_EXPIRED' }, 'DEADLINE_EXCEEDED'],
     [{ errorMessage: 'PEER_FLOOD', code: 400 }, 'PERMISSION_DENIED'],
     [new FloodWaitError({ capture: '17', request: { className: 'secret' } }), 'RESOURCE_EXHAUSTED'],
+    [{ errorMessage: 'PHONE_NUMBER_UNOCCUPIED' }, 'FAILED_PRECONDITION'],
+    [new Error('No account is registered with this phone number: secret'), 'FAILED_PRECONDITION'],
     [new Error('secret transport error'), 'UNAVAILABLE'],
   ];
   const destroy = t.mock.method(TelegramClient.prototype, 'destroy', async () => {});

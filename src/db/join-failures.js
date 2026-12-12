@@ -1,3 +1,4 @@
+import { targetStatus } from '../contracts/targets.js';
 import { joinRetry, telegramConfig } from '../config/telegram.js';
 import { GroupOperationError } from '../telegram/group-errors.js';
 
@@ -17,7 +18,7 @@ export async function recordJoinError(client, row, error, accountName = row.acco
   const retryDelay = reason === 'telegram_wait'
     ? (error.retryAfterSeconds || telegramConfig.defaultFloodWaitSeconds)
     : Math.min(joinRetry.maxDelaySeconds, joinRetry.initialDelaySeconds * 2 ** Math.min(row.join_failures, 30));
-  const checkingApproval = row.status === 'awaiting_approval';
+  const checkingApproval = row.status === targetStatus.awaitingApproval;
   const delay = checkingApproval ? Math.max(joinRetry.approvalPollSeconds, retryDelay) : retryDelay;
   await client.query('BEGIN');
   try {

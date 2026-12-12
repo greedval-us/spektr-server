@@ -1,12 +1,13 @@
+import { targetStatus, isCovered } from '../../contracts/targets.js';
+import { lockKeys, lockSql } from '../lock-keys.js';
 import { failure } from '../../errors.js';
 import { transaction } from '../pool.js';
 
-const uncertain = new Set(['joining', 'awaiting_approval']);
-const remote = new Set(['joining', 'awaiting_approval', 'joined', 'already_member']);
-const keyHash = "hashtextextended(current_schema() || $1::text, 0)";
+const uncertain = new Set([targetStatus.joining, targetStatus.awaitingApproval]);
+const isRemote = status => uncertain.has(status) || isCovered(status);
 
 async function lock(client, key) {
-  const result = await client.query(`SELECT pg_try_advisory_xact_lock(${keyHash}) AS acquired`, [key]);
+  const result = await client.query(`SELECT pg_try_advisory_xact_lock(${lockSql.key}) AS acquired`, [key]);
   if (!result.rows[0].acquired) throw failure('ABORTED');
 }
 
@@ -21,9 +22,9 @@ async function existing(client, id, account, chatId, request) {
     ORDER BY id DESC LIMIT 1 FOR UPDATE`, [id, account, chatId]);
   if (!job) return;
   checkSelection(job, request);
-  if (job.status === 'remove_failed') {
+  if (job.status === targetStatus.removeFailed) {
     await client.query("UPDATE telegram_target_removals SET status = 'removing', failure_reason=NULL, next_attempt_at = now() WHERE id = $1", [job.id]);
-    return { id: job.id, status: 'removing' };
+    return { id: job.id, status: targetStatus.removing };
   }
   return { id: job.id, status: job.status };
 }
@@ -39,7 +40,7 @@ async function resolveTarget(client, { id, accountName, chatId }) {
   const { rows: [row] } = await client.query(`SELECT * FROM telegram_join_targets WHERE account = $1 AND
     (chat_id = $2 OR (chat_id IS NULL AND target_kind = 'username' AND target_value = lower($3 COLLATE "C")))
     ORDER BY (chat_id IS NOT NULL) DESC,id LIMIT 1 FOR UPDATE`, [accountName, chatId, membership.username]);
-  return { ...row, account: accountName, chat_id: chatId, title: membership.title, status: 'joined',
+  return { ...row, account: accountName, chat_id: chatId, title: membership.title, status: targetStatus.joined,
     target_kind: row?.target_kind ?? 'chat_id', target_value: row?.target_value ?? chatId, telegram_user_id: membership.telegram_user_id };
 }
 
@@ -47,7 +48,7 @@ async function forgetAliases(client, row) {
   const { rows } = await client.query(`SELECT id,status,approval_check_failed FROM telegram_join_targets WHERE id = $1
     OR (chat_id = $2 AND (account IS NULL OR account = $3))
     ORDER BY id FOR UPDATE`, [row.id, row.chat_id, row.account]);
-  for (const alias of rows) await lock(client, ':spektr-target:' + alias.id);
+  for (const alias of rows) await lock(client, lockKeys.target(alias.id));
   await client.query('DELETE FROM telegram_join_targets WHERE id = ANY($1::bigint[])', [rows.map(r => r.id)]);
   return rows;
 }
@@ -55,13 +56,13 @@ async function forgetAliases(client, row) {
 export function requestTargetRemoval(pool, request) {
   return transaction(pool, async client => {
     // Joining by a second reference can reveal the peer only after Telegram replies.
-    await lock(client, ':spektr-private-join');
+    await lock(client, lockKeys.privateJoin);
     const saved = await existing(client, request.id, request.accountName, request.chatId, request);
     if (saved) return saved;
     const row = await resolveTarget(client, request);
-    if (!row) return { id: request.id, status: 'removed' };
+    if (!row) return { id: request.id, status: targetStatus.removed };
     checkSelection(row, request);
-    if (row.account) await lock(client, ':spektr-account:' + row.account);
+    if (row.account) await lock(client, lockKeys.account(row.account));
     const prior = row.chat_id && await existing(client, null, row.account, row.chat_id, request);
     const aliases = await forgetAliases(client, row);
     if (prior) return { id: request.id || prior.id, status: prior.status };
@@ -70,10 +71,10 @@ export function requestTargetRemoval(pool, request) {
       JOIN telegram_membership_snapshots s USING (account) LEFT JOIN telegram_accounts a ON a.account=s.account
       WHERE m.account=$1 AND m.chat_id=$2 AND (a.account IS NULL OR a.telegram_user_id=s.telegram_user_id)`,
     [row.account, row.chat_id])).rows[0];
-    const confirmed = Boolean(membership) || [row, ...aliases].some(alias => ['joined','already_member'].includes(alias.status));
-    if (!row.account || !(checkApproval || confirmed || remote.has(row.status)
-      || (row.status === 'failed' && row.chat_id))) {
-      return { id: row.id, status: 'removed' };
+    const confirmed = Boolean(membership) || [row, ...aliases].some(alias => isCovered(alias.status));
+    if (!row.account || !(checkApproval || confirmed || isRemote(row.status)
+      || (row.status === targetStatus.failed && row.chat_id))) {
+      return { id: row.id, status: targetStatus.removed };
     }
     const { rows: [identity] } = await client.query('SELECT telegram_user_id FROM telegram_accounts WHERE account = $1', [row.account]);
     if (identity && row.telegram_user_id && identity.telegram_user_id !== row.telegram_user_id) throw failure('FAILED_PRECONDITION');
