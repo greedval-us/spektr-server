@@ -1,5 +1,6 @@
 import { ruleCatalogLimits } from '../config/telegram.js';
 import { failure } from '../errors.js';
+import { prepareRule } from '../rules/catalog-input.js';
 
 // Both inserts commit together. Input order determines which duplicate wins.
 const insertBatch = `
@@ -17,14 +18,14 @@ const insertBatch = `
   )
   SELECT ((SELECT count(*) FROM phrases) + (SELECT count(*) FROM senders))::int AS added`;
 
-export async function importRules(pool, { rules = [] } = {}, prepare, saveRule) {
+export async function importRules(pool, { rules = [] } = {}, saveRule, onChange) {
   if (!Array.isArray(rules) || rules.length > ruleCatalogLimits.maxBatchEntries) throw failure('INVALID_ARGUMENT');
   const result = { added: 0, duplicates: 0, failedRow: 0, errorCode: '' };
   const items = [];
   for (const [index, rule] of rules.entries()) {
     try {
       if (!rule || (rule.id !== undefined && rule.id !== '')) throw failure('INVALID_ARGUMENT');
-      items.push({ ordinal: index, ...prepare(rule) });
+      items.push({ ordinal: index, ...prepareRule(rule) });
     } catch (error) {
       if (error.code !== 'INVALID_ARGUMENT') throw error;
       result.failedRow = index + 1;
@@ -52,6 +53,9 @@ export async function importRules(pool, { rules = [] } = {}, prepare, saveRule) 
         } else throw cause;
       }
     }
+  } finally {
+    // The fallback can commit a prefix before reporting a bad row or losing the connection.
+    if (result.added) await onChange?.();
   }
   return result;
 }

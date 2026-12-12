@@ -1,7 +1,7 @@
 import { createMessageCollector } from '../collector.js';
 import { createCaptureService } from '../capture/service.js';
 import { listAccountNames } from '../config/index.js';
-import { joinAttemptIntervalSeconds, joinWorkerSchedule, telegramRequestSchedule } from '../config/telegram.js';
+import { joinAttemptIntervalSeconds, telegramRequestSchedule } from '../config/telegram.js';
 import { saveMatches } from '../db/index.js';
 import { createMembershipStore } from '../db/memberships.js';
 import { createMembershipDetailsStore } from '../db/membership-details.js';
@@ -53,7 +53,7 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
     pool, monitor, isReadyForAssignment: memberships.isReadyForAssignment,
     listSavedSessions: () => listAccountNames(directory),
   });
-  const worker = createJoinWorker({ targets, dispatchGapMs: joinWorkerSchedule.dispatchGapMs });
+  const worker = createJoinWorker({ targets });
   const cleanupStore = createCleanupStore(pool);
   const cleanup = createCleanupService({ monitor, store: cleanupStore, refreshMemberships: memberships.refreshAfterCleanup });
   const sessions = createSessionService({
@@ -88,7 +88,7 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
       listNames: () => listAccountNames(directory, 'all'),
       onlineId: name => monitor.connectedSessions().find(session => session.accountName === name)?.userId,
     }),
-    ruleCatalog: createRuleCatalog(pool),
+    ruleCatalog: createRuleCatalog(pool, collector.rulesChanged),
     capture,
     matchFeed: createMatchFeed(pool),
     matchViews: createMatchViews(pool),
