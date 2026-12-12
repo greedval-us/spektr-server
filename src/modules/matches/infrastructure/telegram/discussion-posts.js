@@ -1,9 +1,15 @@
+// @ts-check
+/** @import { ThreadOptions, ThreadPage, ThreadState } from './types.ts' */
+/** @import { DiscussionKey, DiscussionState } from '../../ports/history.ts' */
 import { Api, utils } from 'teleproto';
 import { discussionSchedule } from '../../../../config/telegram.js';
-import { excludesCapture } from './message-dto.js';
+import { excludesCapture, isProtectedChat } from './message-dto.js';
+import { rpcErrorName } from '../../../../telegram/group-errors.js';
 import { acknowledgeDiscussion, isMissingPost } from './discussion-receipts.js';
 
+/** @param {Api.Message[]} candidates @param {DiscussionKey} key */
 function discussionPosts(candidates, key) {
+  /** @type {Map<number, Api.Message>} */
   const posts = new Map();
   for (const post of candidates) {
     if (post instanceof Api.Message && post.post && post.replies?.comments && post.replies.channelId != null && post.replies.replies > 0 &&
@@ -13,11 +19,12 @@ function discussionPosts(candidates, key) {
   return posts;
 }
 
+/** @param {ThreadOptions} options @param {ThreadPage} page */
 async function processThreadPage(options, { post, peer, since, root, origin, protectedThread, cursor }) {
   const { client, request, groupId, isActive, processMessage } = options;
   if (cursor === 0 && post.date < since) {
     const [prior] = await request(() => client.getMessages(peer, { replyTo: post.id, offsetDate: since, limit: 1 }));
-    if (prior?.date < since && prior.peerId && utils.getPeerId(prior.peerId) === groupId) cursor = prior.id;
+    if (prior && prior.date < since && prior.peerId && utils.getPeerId(prior.peerId) === groupId) cursor = prior.id;
   }
   const page = await request(() => client.getMessages(peer, { replyTo: post.id, reverse: true,
     minId: cursor, limit: discussionSchedule.commentsPerPage }));
@@ -34,36 +41,38 @@ async function processThreadPage(options, { post, peer, since, root, origin, pro
   return { cursor, readMaxId, full: page.length === discussionSchedule.commentsPerPage };
 }
 
+/** @param {ThreadOptions} options @param {Api.Message} post @param {ThreadState} thread */
 async function scanPost(options, post, { key, state, peer, since, previous }) {
   const { store, channel, groupId, invoke, isActive, protectedChat, rememberRestrictedThread } = options;
   const thread = { ...key, postId: post.id };
   const cursor = Math.max(previous, state.cursor);
-  if (post.replies.maxId && post.replies.maxId <= cursor) return false;
+  if (post.replies?.maxId && post.replies.maxId <= cursor) return false;
   try {
     const discussion = await invoke(new Api.messages.GetDiscussionMessage({ peer, msgId: post.id }));
     const root = discussion.messages.at(-1);
     if (!(root instanceof Api.Message) || utils.getPeerId(root.peerId) !== groupId) return false;
     const protectedThread = protectedChat || channel.noforwards || excludesCapture(post) ||
-      discussion.messages.some(excludesCapture) || discussion.chats?.some(chat => chat.noforwards);
+      discussion.messages.some(excludesCapture) || discussion.chats?.some(isProtectedChat);
     const origin = { channelId: key.channelId, postId: String(post.id), discussionChatId: groupId, rootId: String(root.id) };
     if (protectedThread) rememberRestrictedThread?.({ ...origin, protectedSource: true });
     const page = await processThreadPage(options, { post, peer, since, root, origin, protectedThread, cursor });
     if (!page || !isActive()) return false;
     const group = discussion.chats?.find(chat => chat instanceof Api.Channel && utils.getPeerId(chat) === groupId);
-    if (page.readMaxId && group && !group.min && group.accessHash != null) {
+    if (page.readMaxId && group instanceof Api.Channel && !group.min && group.accessHash != null) {
       await acknowledgeDiscussion(invoke, { peer: utils.getInputPeer(group), msgId: root.id, readMaxId: page.readMaxId }, true);
     }
     if (!isActive() || page.cursor <= previous) return false;
     await store.advanceThread({ ...thread, cursor: page.cursor });
     return page.full;
   } catch (error) {
-    if (isMissingPost(error) || error?.errorMessage === 'CHANNEL_PRIVATE') return false;
+    if (isMissingPost(error) || rpcErrorName(error) === 'CHANNEL_PRIVATE') return false;
     throw error;
   }
 }
 
 // A channel subscriber can sometimes open individual comment threads while the
 // linked group's timeline is private. Telegram verifies each thread through the post.
+/** @param {ThreadOptions} options @param {DiscussionState} [opened] */
 export async function scanDiscussionPosts(options, opened) {
   const { channel, groupId, client, request, isActive, store, userId, getHintedPosts, monitoringStartedAt } = options;
   const key = { channelId: utils.getPeerId(channel), userId, groupId };
@@ -91,7 +100,7 @@ export async function scanDiscussionPosts(options, opened) {
     }
   }
   if (isActive() && !holdRotation) {
-    const next = older.length === limit ? older.at(-1).id : 0;
+    const next = older.length === limit ? older.at(-1)?.id ?? 0 : 0;
     if (next !== offsetId) await store.setRotation({ ...key, offsetId: next });
   }
   return isActive() && more;

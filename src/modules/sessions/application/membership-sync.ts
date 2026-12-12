@@ -1,22 +1,14 @@
-import { telegramConfig } from '../../../config/telegram.js';
+import { membershipTiming } from '../domain/membership-timing.ts';
 import type { Schedule } from '../ports/memberships.ts';
 import { createMembershipScan, type ScanDependencies } from './membership-scan.ts';
-
-const { membershipFreshnessMs, membershipRetryMs, membershipChangeDelayMs, membershipChangeGapMs } = telegramConfig;
 
 type SyncOptions = ScanDependencies & {
   now: () => number;
   isOnline: () => boolean;
   schedule: Schedule;
-  predecessor?: Promise<void>;
+  predecessor?: Promise<void> | undefined;
   onSynchronized?(): void;
 };
-
-function retryDelay(error: unknown) {
-  const seconds = error && typeof error === 'object' && 'retryAfterSeconds' in error
-    ? Number(error.retryAfterSeconds) : NaN;
-  return Number.isFinite(seconds) ? Math.max(membershipRetryMs, seconds * 1000) : membershipRetryMs;
-}
 
 export class MembershipSync {
   readonly userId: string;
@@ -50,12 +42,12 @@ export class MembershipSync {
     if (this.#stopped) return;
     this.#changed = true;
     const now = this.#now();
-    if (!this.#work && now >= this.#retryAt) this.#after(Math.max(membershipChangeDelayMs, this.#nextChangeAt - now));
+    if (!this.#work && now >= this.#retryAt) this.#after(membershipTiming.changeDelay(now, this.#nextChangeAt));
   }
 
   ensureFresh(force = false): boolean {
     if (!force && this.status === 'ready' && !this.#changed && this.#completedAt !== null &&
-        this.#now() - this.#completedAt < membershipFreshnessMs) return true;
+        membershipTiming.isFresh(this.#now(), this.#completedAt)) return true;
     this.#synchronize();
     return false;
   }
@@ -91,7 +83,7 @@ export class MembershipSync {
 
   #synchronize() {
     if (this.#stopped || this.#work || this.#cancelTimer || this.#now() < this.#retryAt) return;
-    if (this.#changed) this.#nextChangeAt = this.#now() + membershipChangeGapMs;
+    if (this.#changed) this.#nextChangeAt = membershipTiming.nextChange(this.#now());
     this.#changed = false;
     this.#work = this.#run();
   }
@@ -109,10 +101,10 @@ export class MembershipSync {
         updated = true;
       } else if (result === 'discarded') {
         this.#completedAt = null;
-        this.#after(membershipRetryMs);
+        this.#after(membershipTiming.retryDelay());
       }
     } catch (error) {
-      this.#retryAt = this.#now() + retryDelay(error);
+      this.#retryAt = this.#now() + membershipTiming.retryDelay(error);
     } finally {
       this.#work = undefined;
     }

@@ -1,11 +1,17 @@
 import { lockKeys } from '../../../../db/lock-keys.js';
-import { noteInspectionLimit } from './coverage-checks.js';
-import { lockMembershipPublication } from '../../../../db/memberships.js';
-import { withSessionLocks } from '../../../sessions/infrastructure/postgres/session-locks.js';
+import { noteInspectionLimit } from './coverage-checks.ts';
+import { lockMembershipPublication } from '../../../../db/membership-lock.ts';
+import { withSessionLocks, type LockedConnection, type SqlConnection } from '../../../../db/session-locks.ts';
+import type { Pool } from 'pg';
+import type { Session } from '../../domain/target.ts';
+import type { SharedChat, SharedChatStore } from '../../ports/maintenance.ts';
 import { transactionOnClient } from '../../../../db/transaction-on-client.ts';
 
-async function findOverlap(db, online, chatId = null) {
-  const result = await db.query(`
+type Resolve = (job: SharedChat, store: SharedChatStore, signal: AbortSignal) => Promise<void>;
+type Overlap = { chat_id: string; accounts: string[] };
+
+async function findOverlap(db: SqlConnection, online: Session[], chatId: string | null = null) {
+  const result = await db.query<Overlap>(`
     WITH members AS (
       SELECT m.chat_id,m.account,m.conflict_retry_at,
         EXISTS (SELECT 1 FROM telegram_join_targets t WHERE t.chat_id=m.chat_id AND t.account=m.account
@@ -27,7 +33,7 @@ async function findOverlap(db, online, chatId = null) {
   return result.rows[0];
 }
 
-async function transfer(db, chatId, from, to) {
+async function transfer(db: SqlConnection, chatId: string, from: string, to: string) {
   // Preserve public and private aliases even if the server stops after Telegram accepts the exit.
   await db.query(`UPDATE telegram_join_targets SET account=$3, membership_observed_at=clock_timestamp(),
     status=CASE WHEN status='joined' THEN 'joined' ELSE 'already_member' END,
@@ -36,7 +42,7 @@ async function transfer(db, chatId, from, to) {
   [chatId,from,to]);
 }
 
-async function forgetMember(db, chatId, name, userId) {
+async function forgetMember(db: LockedConnection, chatId: string, name: string, userId: string) {
   return transactionOnClient(db, async () => {
     await lockMembershipPublication(db, name);
     await db.query(`WITH changed AS (UPDATE telegram_membership_snapshots SET last_conflict_exit_at=clock_timestamp()
@@ -46,7 +52,7 @@ async function forgetMember(db, chatId, name, userId) {
   });
 }
 
-function sharedChatStore(db, chatId) {
+function sharedChatStore(db: LockedConnection, chatId: string): SharedChatStore {
   return {
     transfer: (from, to) => transfer(db, chatId, from.accountName, to.accountName),
     forget: member => forgetMember(db, chatId, member.accountName, member.userId),
@@ -54,7 +60,7 @@ function sharedChatStore(db, chatId) {
   };
 }
 
-export async function withNextSharedChat(pool, online, retryMs, run) {
+export async function withNextSharedChat(pool: Pool, online: Session[], retryMs: number, run: Resolve) {
   const candidate = await findOverlap(pool, online);
   if (!candidate) return false;
   return withSessionLocks(pool, async (db, lock) => {
@@ -68,8 +74,9 @@ export async function withNextSharedChat(pool, online, retryMs, run) {
     // Persist the retry window before any network call, including across restart.
     await db.query(`UPDATE telegram_memberships SET conflict_retry_at=now()+$2*interval '1 millisecond'
       WHERE chat_id=$1`, [chatId, retryMs]);
-    const pair = names.map(name => online.find(member => member.accountName === name));
-    await run({ chatId, pair }, sharedChatStore(db, chatId), db.signal);
+    const [keeper, extra] = names.map(name => online.find(member => member.accountName === name));
+    if (!keeper || !extra) return false;
+    await run({ chatId, pair: [keeper, extra] }, sharedChatStore(db, chatId), db.signal);
     return true;
   });
 }

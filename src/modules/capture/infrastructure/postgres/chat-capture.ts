@@ -1,8 +1,19 @@
+import type { Pool, PoolClient } from 'pg';
+import type { CheckedAssignment, SelectedChat, Selection } from '../../domain/capture.ts';
+import type { Mutation } from '../../ports/repository.ts';
+import type { Membership } from '../../../../shared/membership.ts';
 import { failure } from '../../../../errors.js';
-import { lockMembershipPublication } from '../../../../db/memberships.js';
+import { lockMembershipPublication } from '../../../../db/membership-lock.ts';
 
-export async function selectedMemberships(db, { accountName, userId, chatIds }) {
-  const { rows } = await db.query(`
+// A missing left join is distinct from a missing snapshot: only the latter is a conflict.
+type SelectedRow = (Membership | { chatId: null }) & { paused: boolean | null } & (
+  | { scenarioId: null; scenarioName: null; scenarioVersion: null }
+  | { scenarioId: string; scenarioName: string; scenarioVersion: string }
+);
+type AssignmentRow = { chat_id: string; paused: boolean | null; scenario_id: string | null };
+
+export async function selectedMemberships(db: Pool, { accountName, userId, chatIds }: Selection) {
+  const { rows } = await db.query<SelectedRow>(`
     SELECT m.chat_id AS "chatId", m.title, m.username, m.kind, c.paused,
       p.id AS "scenarioId", p.name AS "scenarioName", p.version AS "scenarioVersion"
     FROM telegram_membership_snapshots s
@@ -12,14 +23,18 @@ export async function selectedMemberships(db, { accountName, userId, chatIds }) 
     WHERE s.account=$1 AND s.telegram_user_id=$2
     ORDER BY array_position($3::bigint[], m.chat_id)`, [accountName, userId, chatIds]);
   if (!rows.length) throw failure('ABORTED');
-  return { memberships: rows.filter(row => row.chatId !== null)
-    .map(({ paused, scenarioId, scenarioName, scenarioVersion, ...chat }) => ({
-      ...chat, ...(paused && { paused }), ...(scenarioId && { scenarioId, scenarioName, scenarioVersion }),
-    })) };
+  const memberships: SelectedChat[] = [];
+  for (const row of rows) {
+    if (row.chatId === null) continue;
+    const { paused, scenarioId, scenarioName, scenarioVersion, ...chat } = row;
+    memberships.push({ ...chat, ...(paused && { paused }),
+      ...(scenarioId !== null && { scenarioId, scenarioName, scenarioVersion }) });
+  }
+  return { memberships };
 }
 
 // Only explicit resets to the default state remove an override.
-export function planAssignments(rows, { paused, scenarioId, expected }) {
+export function planAssignments(rows: AssignmentRow[], { paused, scenarioId, expected }: CheckedAssignment) {
   const reset = [];
   const changed = [];
   for (const row of rows) {
@@ -37,24 +52,24 @@ export function planAssignments(rows, { paused, scenarioId, expected }) {
   return { reset, changed };
 }
 
-async function lockScenario(db, { scenarioId, expectedScenarioVersion }) {
+async function lockScenario(db: PoolClient, { scenarioId, expectedScenarioVersion }: CheckedAssignment) {
   if (!scenarioId) return;
   // Editors lock the scenario before bumping account revisions. Use the same order.
   // FOR KEY SHARE from the foreign key alone would allow concurrent threshold edits.
-  const { rows: [scenario] } = await db.query(
+  const { rows: [scenario] } = await db.query<{ version: string }>(
     'SELECT version::text FROM capture_scenarios WHERE id=$1 FOR SHARE', [scenarioId]);
   if (!scenario) throw failure('NOT_FOUND');
   if (scenario.version !== expectedScenarioVersion) throw failure('ABORTED');
 }
 
-export async function assignCapture(db, input) {
+export async function assignCapture(db: PoolClient, input: CheckedAssignment): Promise<Mutation<Record<string, never>>> {
   const { accountName, userId, chatIds } = input;
   await lockScenario(db, input);
   await lockMembershipPublication(db, accountName);
   const snapshot = await db.query(`SELECT 1 FROM telegram_membership_snapshots
     WHERE account=$1 AND telegram_user_id=$2 FOR UPDATE`, [accountName, userId]);
   if (!snapshot.rowCount) throw failure('ABORTED');
-  const selected = await db.query(`SELECT m.chat_id, c.paused, c.scenario_id FROM telegram_memberships m
+  const selected = await db.query<AssignmentRow>(`SELECT m.chat_id, c.paused, c.scenario_id FROM telegram_memberships m
     LEFT JOIN chat_capture_settings c ON c.account=m.account AND c.chat_id=m.chat_id AND c.telegram_user_id=$3
     WHERE m.account=$1 AND m.chat_id=ANY($2::bigint[]) ORDER BY m.chat_id FOR KEY SHARE OF m`, [accountName, chatIds, userId]);
   if (selected.rowCount !== chatIds.length) throw failure('NOT_FOUND');

@@ -3,8 +3,8 @@ import { createPool } from '../db/pool.js';
 import { createClientAccess } from '../grpc/client-access.js';
 
 const [input, expectedProofHash] = process.argv.slice(2);
-const code = input?.toUpperCase();
-if (!APPROVAL_CODE_PATTERN.test(code ?? '') || (expectedProofHash !== undefined && !PROOF_HASH_PATTERN.test(expectedProofHash))
+const code = input?.toUpperCase() ?? '';
+if (!APPROVAL_CODE_PATTERN.test(code) || (expectedProofHash !== undefined && !PROOF_HASH_PATTERN.test(expectedProofHash))
     || process.argv.length > 4) {
   console.error('Укажите восьмизначный код, показанный в клиенте Spektr.');
   process.exitCode = 2;

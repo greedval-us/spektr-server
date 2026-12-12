@@ -99,6 +99,33 @@ test('inactive deletion shares concurrent requests and reserves its name while t
   await assert.rejects(service.remove({ accountName: '../other' }), { code: 'INVALID_ARGUMENT' });
 });
 
+test('simultaneous catalog requests share a scan, without reusing an older snapshot after a mutation', async t => {
+  const { directory } = await fixture(t);
+  await writeFile(join(directory, 'work.session'), 'before');
+  const entered = Promise.withResolvers();
+  const blocked = Promise.withResolvers();
+  let reads = 0;
+  const catalog = new SessionCatalog(directory, async (names, active) => {
+    if (++reads === 1) {
+      entered.resolve();
+      await blocked.promise;
+    }
+    return names.map(accountName => ({ accountName, connected: active.length > 0 }));
+  });
+  const first = Promise.all(Array.from({ length: 10 }, () => catalog.list([])));
+  await entered.promise;
+  try {
+    await writeFile(join(directory, 'work.session'), 'replacement');
+    const [changed, active] = await Promise.all([catalog.list([]), catalog.list([{ accountName: 'work', userId: '1' }])]);
+    assert.equal(reads, 3);
+    assert.equal(active.sessions[0].connected, true);
+    blocked.resolve();
+    for (const older of await first) assert.notEqual(older.sessions[0].revision, changed.sessions[0].revision);
+  } finally {
+    blocked.resolve();
+  }
+});
+
 test('an earlier confirmation cannot prepare or delete a replacement offline file', async t => {
   const prepareRemoval = t.mock.fn();
   const removeData = t.mock.fn();

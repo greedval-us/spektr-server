@@ -1,15 +1,18 @@
+// @ts-check
 import { Api, utils } from 'teleproto';
 import { forwardedPost, resolveDiscussionRoot } from './discussion-origin.js';
-import { excludesCapture } from './message-dto.js';
+import { excludesCapture, isProtectedChat } from './message-dto.js';
 
 export const pendingDiscussionCheck = Symbol('pendingDiscussionCheck');
 
 // Missing access leaves a root unresolved. A verified ordinary message can be cached as null.
+/** @param {unknown} root @param {number} rootId @param {string} groupId */
 export async function verifyReplyRoot(root, rootId, groupId) {
   if (!(root instanceof Api.Message) || root.id !== rootId || !root.peerId ||
       utils.getPeerId(root.peerId) !== groupId) return pendingDiscussionCheck;
   const group = root.chat;
-  if (group instanceof Api.ChannelForbidden || group?.left || group?.deactivated || group?.bannedRights?.viewMessages) {
+  if (group && (group instanceof Api.ChannelForbidden || ('left' in group && group.left) ||
+      ('deactivated' in group && group.deactivated) || ('bannedRights' in group && group.bannedRights?.viewMessages))) {
     return pendingDiscussionCheck;
   }
   if (!(root.fromId instanceof Api.PeerChannel)) return excludesCapture(root) ? pendingDiscussionCheck : null;
@@ -21,7 +24,8 @@ export async function verifyReplyRoot(root, rootId, groupId) {
   if (!forward.verified) return pendingDiscussionCheck;
   const origin = await resolveDiscussionRoot(root, { rootId, groupId, channelId });
   const channel = root.sender;
-  if (origin && (channel instanceof Api.ChannelForbidden || channel?.noforwards || channel?.bannedRights?.viewMessages)) {
+  if (origin && channel && (channel instanceof Api.ChannelForbidden || isProtectedChat(channel) ||
+      ('bannedRights' in channel && channel.bannedRights?.viewMessages))) {
     origin.protectedSource = true;
   }
   return origin;

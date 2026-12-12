@@ -1,40 +1,49 @@
 import type grpc from '@grpc/grpc-js';
 import type { TelegramSessionsDefinition, TelegramSessionsHandlers } from '../../.cache/grpc/spektr/v1/TelegramSessions.js';
 import type { createServices } from '../runtime/services.js';
-import type { createLoginStreams } from './session-login.js';
+import type { createLoginStreams } from './session-login.ts';
 import { cleanupReply } from './cleanup.ts';
 import { failure } from '../errors.js';
 import { positiveId } from '../request-validation.js';
 import { telegramConfig } from '../config/telegram.js';
-import { targetHandlers } from './target-handlers.js';
+import { targetHandlers } from './target-handlers.ts';
 import { boundedPage, streamMatch } from './match-pages.js';
-import { catalogHandlers } from './catalog-handlers.js';
-import { participationError, type requireAuthorization, unary, validField } from './rpc.js';
+import { catalogHandlers } from './catalog-handlers.ts';
+import { participationError, type requireAuthorization, unary, validField } from './rpc.ts';
 
 // grpc-js registers handlers by their lower camel case aliases. Discard the
 // open string index so adding an RPC also requires an implementation here.
-type ServiceHandlers = {
+export type ServiceHandlers = {
   [K in keyof TelegramSessionsHandlers as string extends K ? never :
     K extends string ? Uncapitalize<K> : never]: TelegramSessionsHandlers[K]
 };
 
+export type Handlers = ReturnType<typeof createServices>['handlers'];
+export type Secured = ReturnType<typeof secureWith>;
+
+function secureWith(authorize: ReturnType<typeof requireAuthorization>) {
+  return function secured<Req, Res>(
+    invoke: (request: Req, viewer: string, call: grpc.ServerUnaryCall<Req, Res>) => Res | Promise<Res>,
+    formatError?: typeof participationError,
+  ): grpc.handleUnaryCall<Req, Res> {
+    return unary(async (call: grpc.ServerUnaryCall<Req, Res>) => {
+      const viewer = await authorize(call);
+      // Authorization can wait for the database after the caller has gone away.
+      if (call.cancelled) throw failure('CANCELLED');
+      return invoke(call.request, viewer, call);
+    }, formatError);
+  };
+}
+
 export function sessionHandlers(
-  handlers: ReturnType<typeof createServices>['handlers'],
+  handlers: Handlers,
   authorize: ReturnType<typeof requireAuthorization>,
   logins: ReturnType<typeof createLoginStreams>,
   service: TelegramSessionsDefinition,
 ): ServiceHandlers {
   const serializePage = service.ListMatches.responseSerialize;
 
-  function secured<Req, Res>(
-    invoke: (request: Req, viewer: string, call: grpc.ServerUnaryCall<Req, Res>) => Res | Promise<Res>,
-    formatError?: typeof participationError,
-  ): grpc.handleUnaryCall<Req, Res> {
-    return unary(async (call: grpc.ServerUnaryCall<Req, Res>) => {
-      const viewer = await authorize(call);
-      return invoke(call.request, viewer, call);
-    }, formatError);
-  }
+  const secured = secureWith(authorize);
 
   return {
     ping: secured(() => ({})),

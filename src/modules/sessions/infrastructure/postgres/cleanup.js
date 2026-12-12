@@ -1,9 +1,11 @@
-import { CleanupLease } from './cleanup-lease.js';
-import { interrupted } from './cleanup-runs.js';
+import { CleanupLease } from './cleanup-lease.ts';
+import { interrupted } from './cleanup-runs.ts';
 import { lockSql } from '../../../../db/lock-keys.js';
 import { transaction } from '../../../../db/pool.js';
 
+/** @param {import('pg').Pool} pool */
 export function createCleanupStore(pool) {
+  /** @param {string | null} [accountName] */
   async function recover(accountName = null) {
     // Another server can own a live job. Use the same per-account lock as the join worker.
     await transaction(pool, async client => {
@@ -18,11 +20,15 @@ export function createCleanupStore(pool) {
     });
   }
 
+  /** @param {string} accountName @param {string} userId @param {string} confirmationId @param {readonly import('./cleanup-runs.ts').CleanupPeer[]} dialogs */
   function begin(accountName, userId, confirmationId, dialogs) {
     return CleanupLease.acquire(pool, { accountName, userId, confirmationId, dialogs });
   }
 
+  /** @param {string} accountName @param {string} [jobId]
+   * @returns {Promise<import('../../ports/cleanup.ts').CleanupProgress>} */
   async function status(accountName, jobId) {
+    /** @type {import('pg').QueryResult<Omit<import('../../ports/cleanup.ts').CleanupProgress, 'accountName'>>} */
     const result = await pool.query(`
       SELECT r.confirmation_id AS "jobId", r.status, r.reason, r.verified,
         r.remaining_dialogs AS "remainingDialogs", r.unresolved_requests AS "unresolvedRequests",

@@ -2,8 +2,9 @@ import { access, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { Writable } from 'node:stream';
-import { sessionDirectory, telegramCredentials, validateAccountName } from '../config/index.js';
+import { sessionDirectory, sessionSuffix, telegramCredentials, validateAccountName } from '../config/index.js';
 import { writeNewSecret } from '../config/secrets.js';
+import { hasFileError } from '../config/file-errors.ts';
 import { createPool, migrate } from '../db/index.js';
 import { createTelegramErrorRecorder } from '../modules/sessions/infrastructure/postgres/telegram-errors.js';
 import { createGuardedLogin } from '../modules/sessions/infrastructure/telegram/login-guard.js';
@@ -13,12 +14,12 @@ async function login() {
   const { apiId, apiHash } = telegramCredentials(process.env);
   const directory = sessionDirectory(process.env);
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  const path = join(directory, name + '.session');
+  const path = join(directory, name + sessionSuffix);
   try {
     await access(path);
     throw new Error(`Сессия ${name} уже существует`);
   } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
+    if (!hasFileError(error, 'ENOENT')) throw error;
   }
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
     throw new Error('Для входа запустите команду в интерактивном терминале');
@@ -36,6 +37,7 @@ async function login() {
   const cancel = new AbortController();
   terminal.on('close', () => cancel.abort());
   terminal.on('SIGINT', () => terminal.close());
+  /** @param {string} prompt */
   async function ask(prompt, secret = false) {
     hidden = secret;
     process.stdout.write(prompt);
@@ -46,6 +48,8 @@ async function login() {
       hidden = false;
     }
   }
+  /** @typedef {import('../modules/sessions/ports/accounts.ts').LoginRequest['ask']} Ask */
+  /** @satisfies {Record<Parameters<Ask>[0], string>} */
   const prompts = {
     PHONE_CODE: 'Код входа из Telegram: ',
     PASSWORD: 'Пароль двухэтапной аутентификации: ',
@@ -58,9 +62,11 @@ async function login() {
     catch { throw new Error('Не удалось подготовить PostgreSQL для входа. Проверьте подключение к базе Spektr.'); }
     const authorize = createGuardedLogin(pool, { directory, recordError: createTelegramErrorRecorder(pool) });
     const phoneNumber = await ask('Номер телефона с кодом страны: ');
+    /** @type {Ask} */
+    const challenge = kind => ask(prompts[kind], kind !== 'EMAIL_ADDRESS');
     const session = await authorize({
       apiId, apiHash, accountName: name, phoneNumber, signal: cancel.signal,
-      ask: kind => ask(prompts[kind], kind !== 'EMAIL_ADDRESS'),
+      ask: challenge,
     });
     await writeNewSecret(path, session);
     console.info(`Сессия ${name} сохранена. Подключите её через gRPC ConnectSession или перезапустите сервер.`);

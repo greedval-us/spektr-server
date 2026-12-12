@@ -1,20 +1,26 @@
+// @ts-check
+/** @import { GroupPage, MessageReader, DiscussionOptions, LinkedGroup } from './types.ts' */
 import { Api, utils } from 'teleproto';
 import { createDiscussionResolver, discussionRootId } from './discussion-origin.js';
-import { excludesCapture } from './message-dto.js';
+import { excludesCapture, isProtectedChat } from './message-dto.js';
 import { isMissingPost } from './discussion-receipts.js';
 
+/** @param {MessageReader} reader @param {GroupPage} group */
 export function createRootLoader({ client, request }, { page, peer, start }) {
   const groupId = utils.getPeerId(peer);
   const pageById = new Map(page.map(message => [message.id, message]));
   // Resolve any older roots together; a busy group can contain many independent threads.
+  /** @type {Map<number, Api.Message> | undefined} */
   let olderRoots;
+  /** @param {number} id @param {number} cursor */
   return async function loadRoot(id, cursor) {
     if (pageById.has(id)) return pageById.get(id);
     if (!olderRoots) {
+      /** @type {Set<number>} */
       const ids = new Set();
       for (const message of page) {
         const root = discussionRootId(message, groupId);
-        if (message.id > cursor && message.date >= start && root > 0 && !pageById.has(root)) ids.add(root);
+        if (message.id > cursor && message.date >= start && root && !pageById.has(root)) ids.add(root);
       }
       const roots = await request(() => client.getMessages(peer, { ids: [...ids] }));
       olderRoots = new Map(roots.filter(Boolean).map(root => [root.id, root]));
@@ -23,19 +29,24 @@ export function createRootLoader({ client, request }, { page, peer, start }) {
   };
 }
 
+/** @param {DiscussionOptions} options @param {GroupPage & {after:number, linked: LinkedGroup}} context */
 export async function processGroupPage(options, context) {
   const { invoke, channel, isActive, processMessage, rememberRestrictedThread } = options;
   const { page, after, start, linked: { channelId, groupId, protectedChat } } = context;
   const findRoot = createRootLoader(options, context);
   let cursor = after;
+  /** @param {number} id */
   const loadRoot = id => findRoot(id, cursor);
   const resolve = createDiscussionResolver();
+  /** @type {Map<number, number>} */
   const reads = new Map();
+  /** @type {Set<number>} */
   const protectedPosts = new Set();
+  /** @param {number} postId @param {number} rootId */
   async function verifyPost(postId, rootId) {
     try {
       const result = await invoke(new Api.messages.GetDiscussionMessage({ peer: utils.getInputPeer(channel), msgId: postId }));
-      if (result.messages.some(excludesCapture) || result.chats?.some(chat => chat.noforwards)) protectedPosts.add(postId);
+      if (result.messages.some(excludesCapture) || result.chats?.some(isProtectedChat)) protectedPosts.add(postId);
       const root = result.messages.at(-1);
       return root instanceof Api.Message && root.id === rootId && utils.getPeerId(root.peerId) === groupId;
     } catch (error) {

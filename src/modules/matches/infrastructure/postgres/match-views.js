@@ -1,3 +1,6 @@
+// @ts-check
+/** @import { Checkpoint } from './feed-rows.ts' */
+/** @import { MatchViewRequest } from '../../../../../.cache/grpc/spektr/v1/MatchViewRequest.js' */
 import { matchFeedConfig } from '../../../../config/database.js';
 import { maxMatchViewIds } from '../../../../config/telegram.js';
 import { failure } from '../../../../errors.js';
@@ -23,21 +26,31 @@ const countQuery = `
      ) END)::text AS count
   FROM checkpoint`;
 
+/** @param {import('pg').Pool} pool */
 export function createMatchViews(pool) {
+  /** @type {Map<string, Checkpoint>} */
   const checkpoints = new Map();
 
+  /** @param {string} viewer @param {Checkpoint | undefined} previous */
   async function read(viewer, previous) {
+    /** @type {{rows: (Checkpoint & {count:string})[]}} */
     const { rows: [result] } = await pool.query(countQuery, [
       viewer, previous?.revision, previous?.marks, previous?.last_id, previous?.count,
     ]);
+    if (!result) throw failure('INTERNAL');
     checkpoints.delete(viewer);
     checkpoints.set(viewer, result);
-    if (checkpoints.size > matchFeedConfig.maxCachedViewers) checkpoints.delete(checkpoints.keys().next().value);
+    if (checkpoints.size > matchFeedConfig.maxCachedViewers) {
+      const oldest = checkpoints.keys().next();
+      if (!oldest.done) checkpoints.delete(oldest.value);
+    }
     return { count: result.count };
   }
 
   return {
+    /** @param {string} viewer */
     count: viewer => read(viewer, checkpoints.get(viewer)),
+    /** @param {string} viewer @param {MatchViewRequest} request */
     async mark(viewer, request) {
       const ids = request?.ids;
       if (!Array.isArray(ids) || ids.length > maxMatchViewIds || !ids.every(isPositiveId)) {
@@ -45,6 +58,7 @@ export function createMatchViews(pool) {
       }
       let previous = checkpoints.get(viewer);
       if (ids.length) {
+        /** @type {{rows: {captured_message_id:string}[]}} */
         const { rows } = await pool.query(`
           INSERT INTO match_views (viewer, captured_message_id)
           SELECT $1, c.id FROM visible_captured_messages c
@@ -56,7 +70,8 @@ export function createMatchViews(pool) {
         if (previous && rows.length) {
           // Only subtract newly marked IDs in the cached prefix. A concurrent
           // mark advances the reader revision again and forces a fresh count.
-          const marked = rows.filter(row => BigInt(row.captured_message_id) <= BigInt(previous.last_id));
+          const through = BigInt(previous.last_id);
+          const marked = rows.filter(row => BigInt(row.captured_message_id) <= through);
           previous = { ...previous, marks: BigInt(previous.marks) + 1n, count: BigInt(previous.count) - BigInt(marked.length) };
         }
       }

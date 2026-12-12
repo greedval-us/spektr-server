@@ -8,6 +8,58 @@ import { createTargetService } from '../src/db/targets.js';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
+test('shared transfers select saved owners in bulk, preserving identities and active reservations', {
+  skip: !databaseUrl && 'Set TEST_DATABASE_URL to run the shared transfer test',
+}, async t => {
+  const schema = 'spektr_shared_' + randomUUID().replaceAll('-', '');
+  const admin = createPool(databaseUrl);
+  const url = new URL(databaseUrl);
+  url.searchParams.set('options', '-c search_path=' + schema);
+  const pool = createPool(url.href);
+  t.after(async () => {
+    await pool.end();
+    try { await admin.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE'); }
+    finally { await admin.end(); }
+  });
+  await admin.query('CREATE SCHEMA ' + schema);
+  await migrate(pool);
+  const chats = Array.from({ length: 102 }, (_, i) => ({
+    chatId: String(-1 - i), title: 'Common ' + i, username: i % 2 ? '' : 'public' + i, kind: 'group',
+  }));
+  await pool.query(`INSERT INTO telegram_accounts(account, telegram_user_id, accepts_joins)
+    VALUES ('gone', 1, true), ('paused', 2, false), ('changed', 3, true), ('other', 4, true)`);
+  const store = createMembershipStore(pool);
+  await store.replace('gone', '1', chats);
+  await store.replace('paused', '2', chats.slice(0, 50));
+  await store.replace('reader', '5', chats.slice(0, 100));
+  await store.replace('absent', '6', chats);
+  await store.replace('changed', '7', chats);
+  await store.replace('alias', '4', chats);
+  await pool.query(`INSERT INTO telegram_join_targets(account, target_kind, target_value, chat_id, status)
+    SELECT 'gone', 'username', username, chat_id, 'joined'
+    FROM telegram_memberships WHERE account = 'gone' AND username <> ''`);
+  const client = await pool.connect();
+  const queries = t.mock.method(client, 'query');
+  try {
+    const result = await removeSessionData({ connect: async () => client }, 'gone', ['paused', 'reader', 'changed', 'alias']);
+    assert.deepEqual(result, { queuedCount: 1, coveredCount: 100, needsInviteCount: 1 });
+    assert.ok(queries.mock.callCount() < 30, 'common chats must not require per-chat queries');
+  } finally {
+    queries.mock.restore();
+  }
+  const { rows } = await pool.query(`SELECT t.chat_id, t.account, t.status, a.accepts_joins,
+      t.membership_observed_at = s.synced_at AS exact_time
+    FROM telegram_join_targets t
+    LEFT JOIN telegram_accounts a ON a.account=t.account
+    LEFT JOIN telegram_membership_snapshots s ON s.account=t.account
+    ORDER BY t.chat_id DESC`);
+  assert.deepEqual(rows, chats.map(({ chatId }, i) => ({
+    chat_id: chatId, account: i < 50 ? 'paused' : i < 100 ? 'reader' : null,
+    status: i < 100 ? 'already_member' : i === 100 ? 'pending' : 'needs_invite',
+    accepts_joins: i < 100 ? i >= 50 : null, exact_time: i < 100 ? true : null,
+  })));
+});
+
 test('large independent transfers use a bounded query count while respecting active workers', {
   skip: !databaseUrl && 'Set TEST_DATABASE_URL to run the batched session transfer test',
 }, async t => {

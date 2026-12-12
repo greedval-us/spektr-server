@@ -19,9 +19,13 @@ import { createJoinWorker } from '../modules/targets/application/join-worker.js'
 import { createCleanupService } from '../modules/sessions/application/cleanup.js';
 import { createMembershipService } from '../modules/sessions/memberships.js';
 import { createTelegramMonitor } from '../telegram/client.js';
+import { createTargetHandlers } from './target-handlers.ts';
 import { createSessionRuntime } from './sessions.js';
 import { createMonitoringRefresh } from './monitoring-refresh.js';
 
+/** @param {import('pg').Pool} pool
+ * @param {Pick<Awaited<ReturnType<typeof import('../config/index.js').loadConfig>>,
+ * 'directory' | 'apiId' | 'apiHash' | 'matchRules' | 'joinInterval' | 'refreshInterval'>} config */
 export function createServices(pool, { directory, apiId, apiHash, matchRules,
   joinInterval = joinAttemptIntervalSeconds, refreshInterval }) {
   const recordError = createTelegramErrorRecorder(pool);
@@ -33,10 +37,12 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
     fallbackMatchRules: matchRules,
     saveMessage: (message, matches) => saveMatches(pool, message, matches),
   });
-  const monitor = createTelegramMonitor({ apiId, apiHash, onMessage: collector.receive, recordError, acquireKey: createSessionKeyLocks(pool),
+  const monitor = createTelegramMonitor({
+    apiId, apiHash, onMessage: collector.receive, recordError, acquireKey: createSessionKeyLocks(pool),
     shouldRead: collector.hasRules, canReadChat: capture.canRead,
     unreadWaits: createUnreadWaitStore(pool), discussionStore: createDiscussionStore(pool),
-    requestSchedule: telegramRequestSchedule, onMembershipChange: identity => memberships.changed(identity) });
+    requestSchedule: telegramRequestSchedule, onMembershipChange: identity => memberships.changed(identity),
+  });
   const memberships = createMembershipService({
     monitor, store: createMembershipStore(pool, { onMembershipsChanged: capture.refreshAccount }),
     detailsStore: createMembershipDetailsStore(pool),
@@ -65,26 +71,8 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
     cleanup,
     listSessionMemberships: memberships.list,
     getSessionMembership: memberships.get,
-    targets: {
-      list: targets.list,
-      listSession: targets.listSession,
-      add: updateTargets(targets.add),
-      async addBatch(request, cancelled) {
-        // Even a cancelled fallback can have committed a prefix.
-        try { return await targets.addBatch(request, cancelled); }
-        finally { worker.wake(); }
-      },
-      retry: updateTargets(targets.retry),
-      remove: updateTargets(targets.remove),
-    },
+    targets: createTargetHandlers(targets, worker.wake),
   };
-  function updateTargets(operation) {
-    return async request => {
-      const result = await operation(request);
-      worker.wake();
-      return result;
-    };
-  }
   const refresh = createMonitoringRefresh(collector.refreshRules, capture.refresh, refreshInterval);
   return { handlers, cleanupStore, sessions, worker, cleanup, monitor, memberships, refresh };
 }

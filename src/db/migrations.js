@@ -4,6 +4,7 @@ import { transaction } from './pool.js';
 
 const directory = new URL('../../migrations/', import.meta.url);
 
+/** @param {import('pg').Pool} pool */
 export async function migrate(pool) {
   const files = (await readdir(directory)).filter(name => /^\d+_[\w-]+\.sql$/.test(name)).sort();
   await transaction(pool, async client => {
@@ -13,6 +14,7 @@ export async function migrate(pool) {
         filename text PRIMARY KEY,
         applied_at timestamptz NOT NULL DEFAULT now()
       )`);
+    /** @type {import('pg').QueryResult<{filename: string}>} */
     const applied = await client.query('SELECT filename FROM schema_migrations');
     const versions = new Set(applied.rows.map(row => row.filename));
     for (const name of files) {

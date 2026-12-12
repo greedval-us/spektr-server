@@ -1,48 +1,27 @@
+// @ts-check
+/** @import { RuleAdditions, RuleSource } from '../../rules/application/rule-index-manager.ts' */
+/** @import { MatchRules, RuleMatch } from '../../rules/domain/rule.ts' */
+/** @import { IncomingMessage } from '../domain/message.ts' */
 import { logEvent } from '../../../shared/logger.ts';
-import { createCatalogIndex } from '../../rules/domain/index.js';
+import { RuleIndexManager } from '../../rules/application/rule-index-manager.ts';
 
-export function createMessageCollector({ loadRules, readRevision, fallbackMatchRules, saveMessage, capture }) {
-  let index;
-  let loadedRevision;
-  let tail = Promise.resolve();
-  let queued;
+/**
+ * @param {RuleSource & {
+ *   saveMessage(message: IncomingMessage, matches: RuleMatch[]): Promise<void>,
+ *   capture?: {match(message: IncomingMessage, matchRules: MatchRules): RuleMatch[] | null}
+ * }} options
+ */
+export function createMessageCollector({ saveMessage, capture, ...source }) {
+  const index = new RuleIndexManager(source);
+  /** @type {Promise<void> | undefined} */
   let applying;
 
-  async function reload() {
-    const { changes } = queued;
-    queued = undefined;
-    const revision = await readRevision?.();
-    if (readRevision && revision === loadedRevision) return;
-    if (index && changes && loadedRevision === changes.baseRevision && changes.revision === revision) {
-      if (changes.additions.length) index.append(changes.additions);
-      loadedRevision = revision;
-      return;
-    }
-    const stored = await loadRules();
-    const next = stored === null ? undefined : createCatalogIndex(stored);
-    // A concurrent commit may already be in the loaded rows. Only a stable
-    // snapshot is a safe starting point for the next incremental update.
-    loadedRevision = next && readRevision && await readRevision() !== revision ? undefined : revision;
-    index = next;
-  }
-
-  function refreshRules(changes) {
-    // A write can share a queued read, never a poll which has already taken its snapshot.
-    if (!queued) {
-      tail = tail.then(reload, reload);
-      queued = { changes, work: tail };
-    } else {
-      // Coalesced writes may have committed in a different order.
-      queued.changes = undefined;
-    }
-    return queued.work;
-  }
-
   return {
-    hasRules: () => Boolean(applying) || (index ?? fallbackMatchRules)?.ruleCount > 0,
-    refreshRules,
+    hasRules: () => Boolean(applying) || index.ruleCount > 0,
+    refreshRules: index.refresh,
+    /** @param {RuleAdditions} [changes] */
     async rulesChanged(changes) {
-      const update = refreshRules(changes);
+      const update = index.refresh(changes);
       applying = update;
       try {
         await update;
@@ -54,9 +33,11 @@ export function createMessageCollector({ loadRules, readRevision, fallbackMatchR
       }
     },
 
+    /** @param {IncomingMessage} message */
     async receive(message) {
-      if (applying) await applying;
-      const matchRules = index?.match ?? fallbackMatchRules;
+      while (applying) await applying;
+      const matchRules = index.active;
+      if (!matchRules) return;
       const matches = capture ? capture.match(message, matchRules) : matchRules(message);
       if (!matches) return;
       if (matches.length || message.details?.discussion) await saveMessage(message, matches);

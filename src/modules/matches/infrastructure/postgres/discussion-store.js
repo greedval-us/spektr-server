@@ -1,14 +1,21 @@
+// @ts-check
+/** @typedef {{cursor:number, started_at:Date, rotation_offset:number}} CursorRow */
+import { failure } from '../../../../errors.js';
+
+/** @param {import('pg').Pool} pool @returns {import('../../ports/history.ts').DiscussionStore} */
 export function createDiscussionStore(pool) {
   const fields = 'cursor, started_at, rotation_offset';
   return {
     async open({ userId, channelId, groupId }, startedAt) {
       const key = [userId, channelId, groupId];
+      /** @type {{rows: CursorRow[]}} */
       const existing = await pool.query(`
         SELECT ${fields} FROM telegram_discussion_cursors
         WHERE telegram_user_id = $1 AND channel_id = $2 AND group_id = $3`, key);
       let state = existing.rows[0];
       if (!state) {
         // A competing discovery may already have opened or advanced this cursor.
+        /** @type {{rows: CursorRow[]}} */
         const { rows } = await pool.query(`
           INSERT INTO telegram_discussion_cursors AS current (telegram_user_id, channel_id, group_id, started_at)
           VALUES ($1, $2, $3, coalesce(to_timestamp($4), now()))
@@ -16,6 +23,7 @@ export function createDiscussionStore(pool) {
           RETURNING ${fields}`, [...key, startedAt ?? null]);
         state = rows[0];
       }
+      if (!state) throw failure('INTERNAL');
       return { cursor: state.cursor, startedAt: Math.floor(state.started_at.getTime() / 1000), offsetId: state.rotation_offset };
     },
     async advance({ userId, channelId, groupId, cursor }) {
@@ -31,6 +39,7 @@ export function createDiscussionStore(pool) {
     },
     async threadCursors({ userId, channelId, groupId, postIds }) {
       if (!postIds.length) return new Map();
+      /** @type {{rows: {post_id:number, cursor:number}[]}} */
       const { rows } = await pool.query(`SELECT post_id, cursor FROM telegram_discussion_threads
         WHERE telegram_user_id = $1 AND channel_id = $2 AND group_id = $3 AND post_id = ANY($4::integer[])`,
       [userId, channelId, groupId, postIds]);

@@ -1,4 +1,4 @@
-import type { Pool, PoolClient } from 'pg';
+import type { Pool } from 'pg';
 import type { JoinWork, ParsedReference, TargetRow } from '../../domain/target.ts';
 import type { LockedTarget, Page, Scope } from '../../ports/repository.ts';
 import { targetStatus, canRetryJoin } from '../../../../contracts/targets.js';
@@ -9,10 +9,7 @@ import { positiveId } from '../../../../request-validation.js';
 import { clearance } from './join-queue.js';
 import { transaction } from '../../../../db/pool.js';
 import { transactionOnClient } from '../../../../db/transaction-on-client.ts';
-import { withSessionLocks } from '../../../sessions/infrastructure/postgres/session-locks.js';
-
-type Connection = Pick<PoolClient, 'query'>;
-type LockedConnection = Connection & { signal: AbortSignal; discard(): void };
+import { withSessionLocks, type SqlConnection as Connection, type LockedConnection } from '../../../../db/session-locks.ts';
 type Locks = Pick<LockedTarget, 'lockInspection' | 'lockAccount'>;
 type Claim = { previousAccount: JoinWork['previousAccount']; readOnly: boolean; inspecting: boolean };
 type Account = { telegram_user_id: string; accepts_joins: boolean; blocked: boolean | null; restricted: boolean };

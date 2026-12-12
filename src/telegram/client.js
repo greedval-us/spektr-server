@@ -1,5 +1,8 @@
+/** @import { AccountConnection, MonitorOptions, RuntimeEntry } from './types.ts' */
+/** @import { SessionEntry } from '../modules/sessions/domain/session.ts' */
 import { logEvent } from '../shared/logger.ts';
 import { Logger, TelegramClient } from 'teleproto';
+import { LogLevel } from 'teleproto/extensions/Logger';
 import { telegramConfig, telegramRpc } from '../config/telegram.js';
 import { createAccountUpdates } from '../modules/sessions/infrastructure/telegram/account-updates.js';
 import { invalidSession, MonitorError, stoppingError } from './monitor-error.js';
@@ -12,6 +15,12 @@ import { createAccountAdapter } from './account.js';
 
 export { normalizeMessage } from '../modules/matches/infrastructure/telegram/incoming-messages.js';
 
+/** @param {SessionEntry} entry @returns {asserts entry is RuntimeEntry} */
+function requireClient(entry) {
+  if (!(entry.client instanceof TelegramClient)) throw invalidSession();
+}
+
+/** @param {MonitorOptions} options */
 export function createTelegramMonitor(options) {
   const { apiId, apiHash, recordError, acquireKey, unreadWaits, requestSchedule, onMembershipChange } = options;
   const requestsFor = requestSchedule && createRequestScheduler(unreadWaits, requestSchedule);
@@ -20,16 +29,9 @@ export function createTelegramMonitor(options) {
   const { lockForConnection, withRemovalLock } = createSessionKeys(acquireKey, close);
   const updates = createAccountUpdates(options, { active, isStopping, close });
 
-  function createClient(saved) {
-    const Client = requestsFor ? ScheduledTelegramClient : TelegramClient;
-    return new Client(saved, apiId, apiHash, {
-      baseLogger: new Logger('none'),
-      connectionRetries: telegramConfig.connectionRetries,
-      floodSleepThreshold: telegramRpc.floodSleepThreshold,
-    });
-  }
-
+  /** @param {SessionEntry} entry @param {AccountConnection['isSaved']} isSaved */
   async function activate(entry, isSaved) {
+    requireClient(entry);
     const { client, name } = entry;
     try {
       await lockForConnection(entry, isSaved);
@@ -41,33 +43,41 @@ export function createTelegramMonitor(options) {
         await recordError?.({ operation: 'connect', accountName: name, error: client.updates.authorizationError });
         throw invalidSession();
       }
-      sessions.claimIdentity(entry, personalUserId(self));
+      const userId = personalUserId(self);
+      sessions.claimIdentity(entry, userId);
       if (requestsFor) {
-        const { userId } = entry;
         client.scheduleRequest = requestsFor(userId, entry.closed.signal, (method, error, retryAt) =>
           recordError?.({ operation: 'rpc', accountName: name, userId, method, error, retryAt }));
       }
       updates.start(entry);
       entry.verified.resolve(true);
       logEvent('telegram.connected', { accountName: name });
-      return Object.freeze({ accountName: name, userId: entry.userId });
+      return Object.freeze({ accountName: name, userId });
     } catch (error) {
       if (error instanceof MonitorError) throw error;
       throw new MonitorError('UNAVAILABLE', 'Could not activate the Telegram account.');
     }
   }
 
+  /** @param {AccountConnection} account */
   async function connect({ name, session, isSaved }) {
     if (isStopping()) throw stoppingError();
     if (!apiId || !apiHash) throw new MonitorError('FAILED_PRECONDITION', 'Telegram API credentials are missing.');
     const { saved, keyId } = await parseSession(session);
-    return sessions.open(name, keyId, () => createClient(saved), entry => activate(entry, isSaved));
+    const Client = requestsFor ? ScheduledTelegramClient : TelegramClient;
+    const createClient = () => new Client(saved, apiId, apiHash, {
+      baseLogger: new Logger(LogLevel.NONE),
+      connectionRetries: telegramConfig.connectionRetries,
+      floodSleepThreshold: telegramRpc.floodSleepThreshold,
+    });
+    return sessions.open(name, keyId, createClient, entry => activate(entry, isSaved));
   }
 
   function stop() {
     return sessions.stop(updates.drain);
   }
 
+  /** @param {string} accountName @param {AbortSignal} [signal] */
   function targetAccount(accountName, signal) {
     const entry = sessions.get(accountName);
     function requireActive() {
@@ -75,21 +85,25 @@ export function createTelegramMonitor(options) {
       if (!active(entry)) {
         throw Object.assign(new MonitorError('UNAVAILABLE', 'The selected Telegram account is offline.'), { retryable: true });
       }
+      return entry;
     }
-    requireActive();
-    return createAccountAdapter(entry, { signal, requireActive, active, onMembershipChange });
+    const current = requireActive();
+    requireClient(current);
+    return createAccountAdapter(current, { signal, requireActive, active, onMembershipChange });
   }
 
   return { connect, connectedSessions, releaseInactive, withRemovalLock, targetAccount, stop };
 }
 
-/** Keep successful accounts online when another saved session fails at startup. */
+/** Keep successful accounts online when another saved session fails at startup.
+ * @param {MonitorOptions & {accounts: AccountConnection[]}} options */
 export async function startTelegram({ accounts, ...options }) {
   const monitor = createTelegramMonitor(options);
   const results = await Promise.allSettled(accounts.map(account => monitor.connect(account)));
   results.forEach((result, index) => {
-    if (result.status === 'rejected') {
-      logEvent('telegram.skipped', { accountName: accounts[index].name, code: result.reason?.code });
+    const account = accounts[index];
+    if (account && result.status === 'rejected') {
+      logEvent('telegram.skipped', { accountName: account.name, code: result.reason?.code });
     }
   });
   if (accounts.length && results.every(result => result.status === 'rejected')) {

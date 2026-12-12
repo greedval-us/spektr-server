@@ -3,6 +3,19 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createPool, migrate, saveMatches } from '../src/db/index.js';
 import { createMatchFeed } from '../src/modules/matches/infrastructure/postgres/match-feed.js';
+import { discussionLinks, telegramPost } from '../src/modules/matches/domain/telegram-links.ts';
+
+test('validates both Telegram link paths and the signed 32-bit message ID range', () => {
+  const discussion = { channelId: '-100456', postId: '2147483647', discussionChatId: '-100123' };
+  assert.deepEqual(discussionLinks(discussion, '-100123', '2147483647', 'news'), {
+    postUrl: 'https://t.me/news/2147483647', commentUrl: 'https://t.me/news/2147483647?comment=2147483647',
+  });
+  for (const id of ['0', '01', '-9', '2147483648', '7?comment=90', 7, null]) {
+    assert.equal(telegramPost('-100123', id), '');
+    assert.equal(discussionLinks(discussion, '-100123', id).commentUrl, '');
+  }
+  assert.equal(telegramPost('-100123', '9', 'abc/../evil'), 'https://t.me/c/123/9');
+});
 
 test('rejects malformed filters, oversized limits and out-of-range decimal identifiers before querying', async () => {
   const feed = createMatchFeed({});

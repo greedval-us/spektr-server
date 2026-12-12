@@ -1,4 +1,4 @@
-import type { Membership } from '../../sessions/domain/membership.ts';
+import type { Membership } from '../../../shared/membership.ts';
 
 export type Selection = { accountName: string; userId: string; chatIds: string[] };
 export type ChatState = { chatId: string; paused: boolean; scenarioId: string };

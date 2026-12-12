@@ -1,18 +1,17 @@
-import type { Pool, PoolClient } from 'pg';
+import type { Pool } from 'pg';
+import type { SqlConnection as Connection } from '../../../db/session-locks.ts';
 import { targetStatus } from '../../../contracts/targets.js';
 import { readTargetPage, requestMembershipRecheck, retryFailedTarget, withImportedTarget, withTargetLocks,
   claim, hasOtherApproval } from './postgres/target-store.ts';
-import { claimedJoinStore, saveJoinResult } from './postgres/join-results.js';
+import { claimedJoinStore, saveJoinResult } from './postgres/join-results.ts';
 import { recordJoinError } from './postgres/join-failures.js';
 import { coverTarget, reopenDepartedTarget, releaseDepartedAlias } from './postgres/target-coverage.ts';
-import { deferAmbiguousJoin, offlineCoverageUnknown, mayInspect, noteInspectionLimit } from './postgres/coverage-checks.js';
+import { deferAmbiguousJoin, offlineCoverageUnknown, mayInspect, noteInspectionLimit } from './postgres/coverage-checks.ts';
 import { cancelRemovedAlias, requestTargetRemoval } from './postgres/target-removals.js';
 import { insertPendingBatch } from './postgres/target-batch.ts';
 import type { BatchEntry, JoinWork, ParsedReference, TargetRow } from '../domain/target.ts';
 import type { ImportedTarget, JoinRepository, LockedTarget, Page, PendingBatch, Removal, RemovalResult,
   Scope, TargetCommands, TargetPage, TargetQueries } from '../ports/repository.ts';
-
-type Connection = Pick<PoolClient, 'query'>;
 
 function evidence(db: Connection): Pick<LockedTarget, 'cover' | 'cancelRemovedAlias'> {
   return {

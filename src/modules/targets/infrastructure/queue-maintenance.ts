@@ -1,7 +1,7 @@
 import type { Pool } from 'pg';
 import { telegramConfig } from '../../../config/telegram.js';
 import { withNextRemoval } from './postgres/target-removals.js';
-import { withNextSharedChat } from './postgres/shared-chats.js';
+import { withNextSharedChat } from './postgres/shared-chats.ts';
 import { executeRemoval } from '../application/removal.ts';
 import { resolveSharedChat } from '../application/shared-chat.ts';
 import { isOperationError, type Session } from '../domain/target.ts';

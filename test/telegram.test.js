@@ -57,6 +57,31 @@ function fakeSession(keyByte) {
 
 const monitorOptions = { apiId: 12345, apiHash: 'x'.repeat(32), onMessage() {} };
 
+test('cancelling a target RPC reaches the SDK and keeps the next scheduled request usable', async t => {
+  t.mock.method(TelegramClient.prototype, 'connect', async function () {
+    Object.defineProperty(this, 'connected', { value: true });
+  });
+  t.mock.method(TelegramClient.prototype, 'getMe', async () => new Api.User({ id: 77n }));
+  const abort = new AbortController();
+  const signals = [];
+  t.mock.method(TelegramClient.prototype, 'invoke', async (request, dcId, options) => {
+    signals.push(options.abortSignal);
+    if (signals.length === 1) abort.abort();
+    options.abortSignal.throwIfAborted();
+    return new Api.ChatInvite({ title: 'Group' });
+  });
+  const recordError = t.mock.fn();
+  const monitor = createTelegramMonitor({ ...monitorOptions, shouldRead: () => false, recordError,
+    unreadWaits: { remaining: async () => 0 }, requestSchedule: { globalGapMs: 0, accountGapMs: 0 } });
+  t.after(() => monitor.stop());
+  await monitor.connect({ name: 'reader', session: fakeSession(1) });
+  const inspect = signal => monitor.targetAccount('reader', signal).inspect({ kind: 'invite_hash', value: 'example' });
+  await assert.rejects(inspect(abort.signal), { code: 'UNAVAILABLE' });
+  assert.equal((await inspect()).status, 'not_joined');
+  assert.deepEqual(signals.map(signal => signal.aborted), [true, false]);
+  assert.equal(recordError.mock.callCount(), 0);
+});
+
 test('a Telegram wait stops other requests for the same account and survives reconnect', async t => {
   const clients = new Map();
   t.mock.method(TelegramClient.prototype, 'connect', async function () {

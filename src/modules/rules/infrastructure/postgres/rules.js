@@ -1,9 +1,22 @@
+// @ts-check
+/** @import { Rule } from '../../domain/rule.ts' */
+
+/** @param {import('pg').Pool | import('pg').PoolClient} pool @returns {Promise<string | null>} */
 export async function readRuleRevision(pool) {
+  /** @type {{rows: {revision:string}[]}} */
   const { rows } = await pool.query('SELECT revision FROM rule_catalog_state');
   return rows[0]?.revision ?? null;
 }
 
+// The LEFT JOIN emits a single placeholder for an initialized catalog with no enabled rules.
+/** @param {(Rule | {kind:null})[]} rows @returns {rows is Rule[]} */
+function containsRules(rows) {
+  return rows[0]?.kind != null;
+}
+
+/** @param {import('pg').Pool} pool @returns {Promise<Rule[] | null>} */
 export async function loadStoredRules(pool) {
+  /** @type {{rows: (Rule | {kind:null})[]}} */
   const { rows } = await pool.query(`
     SELECT rules.kind, rules.value, rules.priority, rules.id AS "ruleId", rules.comment,
            rules.collection_id AS "collectionId", collections.name AS "collectionName"
@@ -25,6 +38,5 @@ export async function loadStoredRules(pool) {
   `);
 
   if (rows.length === 0) return null;
-  // An initialized catalog with zero enabled rules yields one empty row.
-  return rows[0].kind === null ? [] : rows;
+  return containsRules(rows) ? rows : [];
 }

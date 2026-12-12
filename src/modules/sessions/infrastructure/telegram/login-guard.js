@@ -1,3 +1,6 @@
+// @ts-check
+/** @import { LoginRequest, Credentials } from '../../ports/accounts.ts' */
+/** @import { RecordTelegramError } from '../../ports/telegram-journal.ts' */
 import { logEvent } from '../../../../shared/logger.ts';
 import { isPhoneNumber } from '../../../../contracts/telegram.js';
 import { telegramConfig } from '../../../../config/telegram.js';
@@ -5,12 +8,18 @@ import { loginFailure } from './login-errors.js';
 import { authorizeTelegram } from './authorize.js';
 import { LoginWaitStore } from './login-waits.js';
 
+/** @param {number} seconds */
 function waitError(seconds) {
   return Object.assign(loginFailure('RESOURCE_EXHAUSTED'), { retryAfterSeconds: seconds });
 }
 
+/**
+ * @param {import('pg').Pool} pool
+ * @param {{ directory: string, recordError?: RecordTelegramError, waits?: LoginWaitStore, authorize?: typeof authorizeTelegram }} options
+ */
 export function createGuardedLogin(pool, { directory, recordError, waits = new LoginWaitStore(pool, directory),
   authorize = authorizeTelegram }) {
+  /** @param {LoginRequest & Credentials} options */
   return async function login(options) {
     const phone = typeof options.phoneNumber === 'string' ? options.phoneNumber.replace(/[()\s-]/g, '') : '';
     if (!isPhoneNumber(phone)) {
@@ -34,6 +43,7 @@ export function createGuardedLogin(pool, { directory, recordError, waits = new L
       throw Object.assign(new Error('Вход для этого номера уже выполняется. Повторите попытку после его завершения.'), { code: 'ABORTED' });
     }
     let postponed = false;
+    /** @param {number} seconds */
     async function onWait(seconds) {
       postponed = true;
       try { return await waits.saveWait(key, seconds); }

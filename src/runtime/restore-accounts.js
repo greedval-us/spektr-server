@@ -1,6 +1,10 @@
+import { errorCode } from '../errors.js';
 import { logEvent } from '../shared/logger.ts';
 import { telegramConfig } from '../config/telegram.js';
 
+/** @param {string[]} accounts
+ * @param {Pick<ReturnType<typeof import('../modules/sessions/index.ts').createSessionService>, 'connect'>} sessions
+ * @param {AbortSignal} signal */
 export async function restoreAccounts(accounts, sessions, signal) {
   const remaining = accounts.values();
   async function worker() {
@@ -9,7 +13,7 @@ export async function restoreAccounts(accounts, sessions, signal) {
       try {
         await sessions.connect({ accountName });
       } catch (error) {
-        if (!signal.aborted) logEvent('session.restore.failed', { accountName, code: error?.code });
+        if (!signal.aborted) logEvent('session.restore.failed', { accountName, code: errorCode(error) });
       }
     }
   }

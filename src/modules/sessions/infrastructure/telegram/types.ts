@@ -1,0 +1,27 @@
+import type { CleanupDialog as PreviewDialog } from '../../ports/cleanup.ts';
+import type { Api } from 'teleproto';
+import type { SessionEntry, SessionIdentity } from '../../domain/session.ts';
+import type { RecordTelegramError } from '../../ports/telegram-journal.ts';
+import type { MessageHandlerOptions, ReaderOptions } from '../../../matches/infrastructure/telegram/types.ts';
+import type { DiscussionStore, UnreadWaitStore } from '../../../matches/ports/history.ts';
+
+export type AcquireKey = (keyId: string, onLost: () => void) => NonNullable<SessionEntry['keyLock']>;
+export type AccountUpdateOptions = {
+  onMessage: MessageHandlerOptions['onMessage'];
+  shouldRead?: MessageHandlerOptions['shouldRead'];
+  canReadChat?: MessageHandlerOptions['canReadChat'];
+  unreadWaits?: UnreadWaitStore;
+  discussionStore?: DiscussionStore;
+  unreadTiming?: ReaderOptions['schedule'];
+  recordError?: RecordTelegramError;
+  onMembershipChange?(identity: SessionIdentity): void;
+};
+export interface UpdateLifecycle {
+  isStopping(): boolean;
+  active(entry: SessionEntry): boolean;
+  close(entry: SessionEntry): Promise<void>;
+}
+export type CleanupDialog = PreviewDialog & {
+  inputEntity: Api.TypeInputPeer;
+  left: boolean;
+};

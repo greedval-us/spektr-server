@@ -1,12 +1,17 @@
+/** @import { RequestSchedule, RpcReporter, ScheduleRequest } from './types.ts' */
 import { setTimeout as delay } from 'node:timers/promises';
-import { createRequestLimits } from './request-limits.js';
+import { createRequestLimits } from './request-limits.ts';
 
+/** @param {import('../modules/matches/ports/history.ts').UnreadWaitStore | undefined} waits @param {RequestSchedule} schedule */
 export function createRequestScheduler(waits, { globalGapMs, accountGapMs }) {
+  if (!waits) throw new Error('Telegram scheduling requires a wait store.');
   let nextGlobal = 0;
   const limitsFor = createRequestLimits(waits);
 
+  /** @param {string} userId @param {AbortSignal} closed @param {RpcReporter} [reportRpcError] @returns {ScheduleRequest} */
   return function forAccount(userId, closed, reportRpcError) {
     const limits = limitsFor(userId);
+    /** @type {Promise<void>} */
     let tail = Promise.resolve();
     let nextAccount = 0;
 
@@ -41,7 +46,8 @@ export function createRequestScheduler(waits, { globalGapMs, accountGapMs }) {
           throw failure;
         }
       });
-      tail = work.catch(() => {});
+      // Keep only the completion marker, never the previous Telegram response.
+      tail = work.then(() => {}, () => {});
       return work;
     };
   };

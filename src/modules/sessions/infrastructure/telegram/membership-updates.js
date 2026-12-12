@@ -1,14 +1,18 @@
+// @ts-check
+/** @import { TelegramConnection } from '../../../../telegram/types.ts' */
 import { Api } from 'teleproto';
 import { Raw } from 'teleproto/events';
 
 const participantChanges = [Api.UpdateChatParticipant, Api.UpdateChannelParticipant,
   Api.UpdateChatParticipantAdd, Api.UpdateChatParticipantDelete];
 
+/** @param {Api.TypeUpdate} update @param {string} userId */
 function affectsAccount(update, userId) {
   // These updates carry a chat ID only. The dialog list confirms actual membership.
   if (update instanceof Api.UpdateChannel || update instanceof Api.UpdateChat) return true;
-  if (participantChanges.some(Type => update instanceof Type)) return String(update.userId) === userId;
+  if ('userId' in update && participantChanges.some(Type => update instanceof Type)) return String(update.userId) === userId;
 
+  if (!('message' in update)) return false;
   const message = update.message;
   if (!(message instanceof Api.MessageService)) return false;
   const { action, fromId } = message;
@@ -19,8 +23,9 @@ function affectsAccount(update, userId) {
       action instanceof Api.MessageActionChatJoinedViaCommunity);
 }
 
+/** @param {TelegramConnection} client @param {string} userId @param {() => void} changed */
 export function listenForMembershipChanges(client, userId, changed) {
-  client.addEventHandler(update => {
+  client.addEventHandler(/** @param {Api.TypeUpdate} update */ update => {
     if (affectsAccount(update, userId)) changed();
   }, new Raw({ types: [Api.UpdateChannel, Api.UpdateChat, ...participantChanges,
     Api.UpdateNewMessage, Api.UpdateNewChannelMessage] }));

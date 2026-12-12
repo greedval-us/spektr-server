@@ -1,6 +1,11 @@
+// @ts-check
 import { logEvent } from '../../../shared/logger.ts';
 import { joinWorkerSchedule } from '../../../config/telegram.js';
 
+/**
+ * @param {{ targets: Pick<import('./queue-scheduler.ts').QueueScheduler, 'processNext'>,
+ *   pollMs?: number, batchSize?: number, dispatchGapMs?: number }} options
+ */
 export function createJoinWorker({
   targets, pollMs = joinWorkerSchedule.pollMs, batchSize = joinWorkerSchedule.batchSize,
   dispatchGapMs = joinWorkerSchedule.dispatchGapMs,
@@ -9,12 +14,15 @@ export function createJoinWorker({
   const limit = paced ? 1 : batchSize;
   let started = false;
   let stopped = false;
+  /** @type {NodeJS.Timeout | undefined} */
   let timer;
+  /** @type {Promise<void> | undefined} */
   let running;
   let requested = false;
   let nextDispatchAt = 0;
   let scheduledAt = Infinity;
 
+  /** @param {number} delay */
   function schedule(delay) {
     if (stopped) return;
     const now = Date.now();

@@ -1,14 +1,15 @@
+// @ts-check
+/** @import { Session, JoinWork } from '../../domain/target.ts' */
 import { targetStatus } from '../../../../contracts/targets.js';
+import { clearance } from '../../../../db/join-clearance.js';
 import { lockSql } from '../../../../db/lock-keys.js';
 import { joinWorkerSchedule } from '../../../../config/telegram.js';
 import { transaction } from '../../../../db/pool.js';
 import { reconcileReadyReimports } from './target-coverage.ts';
 
-export const clearance = `coalesce((
-  SELECT c.status = 'succeeded' OR c.joins_resumed_at IS NOT NULL
-  FROM telegram_cleanup_runs c WHERE c.account = a.account ORDER BY c.id DESC LIMIT 1
-), true)`;
+export { clearance };
 
+/** @param {import('../../../../db/session-locks.ts').SqlConnection} client @param {string} userId @param {number} intervalSeconds */
 export async function reserveJoinAttempt(client, userId, intervalSeconds) {
   // Commit the next eligible time before the request can reach Telegram.
   const result = await client.query(`
@@ -19,6 +20,12 @@ export async function reserveJoinAttempt(client, userId, intervalSeconds) {
   return result.rowCount === 1;
 }
 
+/**
+ * @param {import('pg').Pool} pool
+ * @param {() => Session[]} connectedSessions
+ * @param {(sessions: Session[]) => boolean} isReadyForAssignment
+ * @returns {Promise<JoinWork | null>}
+ */
 export async function reserveNextTarget(pool, connectedSessions, isReadyForAssignment) {
   if (!connectedSessions().length) return null;
   return transaction(pool, async client => {
@@ -78,7 +85,8 @@ export async function reserveNextTarget(pool, connectedSessions, isReadyForAssig
     // 'assigned' precedes any Telegram call. An expired, unstarted reservation
     // can move if its session went offline or was paused by its operator.
     const checkApproval = status === targetStatus.awaitingApproval;
-    const accountName = checkApproval || accounts.includes(account) ? account : accounts[0] ?? readers[0].account;
+    const accountName = checkApproval || accounts.includes(account) ? account : accounts[0] ?? readers[0]?.account;
+    if (!accountName) return null;
     // Lease the check only. The selected reader may discover that another
     // account already owns the chat, or that membership is still unknown.
     await client.query(`

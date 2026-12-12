@@ -2,11 +2,13 @@ import { logEvent } from '../shared/logger.ts';
 import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { isValidAccountName } from '../contracts/telegram.js';
 import { compileRules } from '../modules/rules/domain/index.js';
+import { hasFileError } from './file-errors.ts';
 import { networkDefaults, readPort } from './network.js';
 import { joinAttemptIntervalSeconds, telegramConfig } from './telegram.js';
 
 export const ruleRefreshIntervalMs = 30_000;
 
+/** @param {NodeJS.ProcessEnv} env @param {'JOIN_ATTEMPT_INTERVAL_SECONDS' | 'RULE_REFRESH_INTERVAL_MS'} name @param {number} fallback */
 function interval(env, name, fallback) {
   const raw = env[name];
   if (raw == null || raw === '') return fallback;
@@ -16,17 +18,20 @@ function interval(env, name, fallback) {
   return Number(raw);
 }
 
+/** @param {NodeJS.ProcessEnv} env */
 export function telegramCredentials(env) {
   const apiId = Number(env.TELEGRAM_API_ID);
+  const apiHash = env.TELEGRAM_API_HASH ?? '';
   if (!Number.isSafeInteger(apiId) || apiId <= 0 || apiId > 2147483647 ||
-      !/^[a-f0-9]{32}$/i.test(env.TELEGRAM_API_HASH ?? '')) {
+      !/^[a-f0-9]{32}$/i.test(apiHash)) {
     throw new Error('Укажите TELEGRAM_API_ID и TELEGRAM_API_HASH из my.telegram.org в .env');
   }
-  return { apiId, apiHash: env.TELEGRAM_API_HASH };
+  return { apiId, apiHash };
 }
 
 export { isValidAccountName };
 
+/** @param {unknown} name */
 export function validateAccountName(name) {
   if (!isValidAccountName(name)) {
     throw new Error(`Имя аккаунта должно содержать 1–${telegramConfig.maxAccountNameLength} символа a–z, 0–9, _ или - и подходить для имени файла`);
@@ -34,6 +39,7 @@ export function validateAccountName(name) {
   return name;
 }
 
+/** @param {NodeJS.ProcessEnv} env */
 export function sessionDirectory(env) {
   return env.SESSION_DIR || './sessions';
 }
@@ -41,9 +47,12 @@ export function sessionDirectory(env) {
 export const sessionSuffix = '.session';
 export const removingSessionSuffix = '.session.removing';
 
+/** @param {string} directory @param {'saved' | 'removing' | 'all'} [state] */
 export async function listAccountNames(directory, state = 'saved') {
   const files = await readdir(directory, { withFileTypes: true });
+  /** @type {Set<string>} */
   const saved = new Set();
+  /** @type {Set<string>} */
   const removing = new Set();
   for (const file of files) {
     if (!file.isFile()) continue;
@@ -62,6 +71,7 @@ export async function listAccountNames(directory, state = 'saved') {
   return [...saved].filter(name => !removing.has(name));
 }
 
+/** @param {NodeJS.ProcessEnv} env */
 export async function loadConfig(env) {
   const joinInterval = interval(env, 'JOIN_ATTEMPT_INTERVAL_SECONDS', joinAttemptIntervalSeconds);
   const refreshInterval = interval(env, 'RULE_REFRESH_INTERVAL_MS', ruleRefreshIntervalMs);
@@ -72,10 +82,11 @@ export async function loadConfig(env) {
   try {
     raw = await readFile(rulesFile, 'utf8');
   } catch (error) {
-    if (env.RULES_FILE || error.code !== 'ENOENT') throw error;
+    if (env.RULES_FILE || !hasFileError(error, 'ENOENT')) throw error;
     rulesFile = './config/rules.example.json';
     raw = await readFile(rulesFile, 'utf8');
   }
+  /** @type {unknown} */
   let rules;
   try {
     rules = JSON.parse(raw.replace(/^\uFEFF/, ''));
@@ -86,6 +97,7 @@ export async function loadConfig(env) {
   const directory = sessionDirectory(env);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const accounts = await listAccountNames(directory);
-  const credentials = env.TELEGRAM_API_ID || env.TELEGRAM_API_HASH ? telegramCredentials(env) : {};
+  const credentials = env.TELEGRAM_API_ID || env.TELEGRAM_API_HASH
+    ? telegramCredentials(env) : { apiId: undefined, apiHash: undefined };
   return { host, port, accounts, directory, matchRules, joinInterval, refreshInterval, ...credentials };
 }

@@ -38,3 +38,32 @@ export const loginReasons = Object.freeze({
 export const cleanupReasons = Object.freeze({
   interrupted: 'interrupted', remaining: 'remaining', sync: 'sync_failed', limited: 'rate_limited', unresolved: 'unresolved',
 });
+
+/** @param {unknown} ip */
+export function isLoopbackAddress(ip) {
+  if (typeof ip !== 'string') return false;
+  if (ip.startsWith('127.')) {
+    const octets = ip.split('.');
+    return octets.length === 4 && octets.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+  }
+  if (!ip.includes(':') || !/^[\da-f:.]+$/i.test(ip)) return false;
+  try {
+    return new URL(`http://[${ip}]`).hostname === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+export const cleanupStatuses = Object.freeze({
+  idle: 'idle', queued: 'queued', running: 'running', succeeded: 'succeeded', partial: 'partial', failed: 'failed',
+});
+
+/** @param {unknown} status @returns {status is keyof typeof cleanupStatuses} */
+export function isCleanupStatus(status) {
+  return typeof status === 'string' && Object.hasOwn(cleanupStatuses, status);
+}
+
+/** @param {unknown} status */
+export function isCleanupActive(status) {
+  return status === cleanupStatuses.queued || status === cleanupStatuses.running;
+}

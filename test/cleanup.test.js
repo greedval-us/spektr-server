@@ -189,3 +189,16 @@ test('cleanup skips changed dialog types and records a permanent failure without
   assert.deepEqual(t.records, [['1', 'failed'], ['-2', 'blocked'], ['3', 'blocked'], ['4', 'removed']]);
   assert.equal((await t.service.status(plan)).status, 'partial');
 });
+
+test('queued cleanups use the same recovery and preview guard as running cleanups', async () => {
+  let checks = 0;
+  const cleanup = createCleanupService({
+    monitor: { targetAccount: () => ({ userId: '1' }) },
+    store: {
+      status: async () => ({ status: 'queued' }),
+      recover: async account => { assert.equal(account, 'work'); checks++; },
+    },
+  });
+  await assert.rejects(cleanup.preview({ accountName: 'work' }), { code: 'ALREADY_EXISTS' });
+  assert.equal(checks, 1);
+});

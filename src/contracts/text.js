@@ -1,10 +1,12 @@
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
+/** @param {string} text */
 export function phraseKey(text) {
   return text.normalize('NFC').toLowerCase().normalize('NFC');
 }
 
 // A folded grapheme may be longer (İ) or shorter (е + ◌̈) than the original.
+/** @param {string} text */
 export function originalOffsets(text) {
   const starts = [];
   const ends = [];

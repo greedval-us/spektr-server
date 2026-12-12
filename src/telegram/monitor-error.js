@@ -1,4 +1,5 @@
 export class MonitorError extends Error {
+  /** @param {'ALREADY_EXISTS' | 'ABORTED' | 'UNAVAILABLE' | 'FAILED_PRECONDITION'} code @param {string} message */
   constructor(code, message) {
     super(message);
     this.code = code;

@@ -1,9 +1,15 @@
+// @ts-check
+/** @import { TelegramConnection } from '../../../../telegram/types.ts' */
+/** @import { CleanupDialog } from './types.ts' */
 import { telegramRpc } from '../../../../config/telegram.js';
 import { Api, utils } from 'teleproto';
-import { safeError } from '../../../../telegram/group-errors.js';
+import { rpcErrorName, safeError } from '../../../../telegram/group-errors.js';
 
+/** @param {TelegramConnection} client @param {() => void} requireActive */
 export function createDialogCleanup(client, requireActive) {
+  /** @param {() => void} [check] */
   async function list(check = () => {}) {
+    /** @type {Map<string, CleanupDialog>} */
     const rows = new Map();
     try {
       requireActive();
@@ -11,15 +17,18 @@ export function createDialogCleanup(client, requireActive) {
         check();
         requireActive();
         const { entity, inputEntity } = dialog;
+        if (!entity) throw new Error('Missing Telegram dialog entity.');
         const peerId = String(dialog.id);
         const channel = entity instanceof Api.Channel || entity instanceof Api.ChannelForbidden;
-        const kind = channel ? (entity.megagroup || entity.gigagroup ? 'supergroup' : 'channel')
+        const kind = channel ? (entity.megagroup || ('gigagroup' in entity && entity.gigagroup) ? 'supergroup' : 'channel')
           : BigInt(peerId) < 0n ? 'group' : 'private';
+        const top = dialog.dialog && 'topMessage' in dialog.dialog ? dialog.dialog.topMessage : undefined;
         rows.set(peerId, {
-          peerId, kind, inputEntity, owned: Boolean(entity.creator),
+          peerId, kind, inputEntity, owned: Boolean('creator' in entity && entity.creator),
           unsupported: !(entity instanceof Api.User || entity instanceof Api.Channel || entity instanceof Api.Chat),
-          left: Boolean(entity.left || entity.deactivated || entity.migratedTo),
-          topId: dialog.dialog?.topMessage ?? dialog.message?.id ?? 0,
+          left: Boolean(('left' in entity && entity.left) || ('deactivated' in entity && entity.deactivated) ||
+            ('migratedTo' in entity && entity.migratedTo)),
+          topId: top ?? dialog.message?.id ?? 0,
         });
       }
       requireActive();
@@ -29,6 +38,10 @@ export function createDialogCleanup(client, requireActive) {
     }
   }
 
+  /**
+   * @param {CleanupDialog} dialog @param {number} topId @param {() => void} [check]
+   * @returns {Promise<'blocked' | 'left' | 'removed'>}
+   */
   async function remove(dialog, topId, check = () => {}) {
     if (dialog.owned || dialog.unsupported) return 'blocked';
     const peer = dialog.inputEntity;
@@ -36,6 +49,7 @@ export function createDialogCleanup(client, requireActive) {
       check();
       requireActive();
     }
+    /** @template {Api.AnyRequest} R @param {R} request @returns {Promise<R["__response"]>} */
     function invoke(request) {
       checkDispatch();
       // The account lock can be lost while a previous request occupies the queue.
@@ -49,6 +63,7 @@ export function createDialogCleanup(client, requireActive) {
         return 'left';
       }
       if (dialog.kind === 'group' && !dialog.left) {
+        if (!('chatId' in peer)) return 'blocked';
         await invoke(new Api.messages.DeleteChatUser({
           chatId: peer.chatId, userId: new Api.InputUserSelf(), revokeHistory: false,
         }));
@@ -61,7 +76,7 @@ export function createDialogCleanup(client, requireActive) {
       } while (result.offset > 0);
       return dialog.kind === 'private' ? 'removed' : 'left';
     } catch (error) {
-      if (error?.errorMessage === 'USER_CREATOR') return 'blocked';
+      if (rpcErrorName(error) === 'USER_CREATOR') return 'blocked';
       throw safeError(error);
     }
   }

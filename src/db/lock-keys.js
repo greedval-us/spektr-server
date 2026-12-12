@@ -2,11 +2,15 @@
 // SQL fragments below contain only fixed identifiers. Values remain query parameters.
 const account = ':spektr-account:';
 const target = ':spektr-target:';
+/** @param {string} expression */
 const hash = expression => `hashtextextended(current_schema() || ${expression}, 0)`;
 
 export const lockKeys = Object.freeze({
+  /** @param {string} name */
   account: name => account + name,
+  /** @param {string} id */
   target: id => target + id,
+  /** @param {string} id */
   sharedChat: id => ':spektr-shared-chat:' + id,
   privateJoin: ':spektr-private-join',
 });

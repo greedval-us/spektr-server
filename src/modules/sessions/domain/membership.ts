@@ -1,13 +1,14 @@
+import type { Membership } from '../../../shared/membership.ts';
 import { membershipFilters } from '../../../config/membership-filters.js';
 import { captureLimits, telegramPages } from '../../../config/telegram.js';
 import { failure } from '../../../errors.js';
 import { positiveId, requireAccountName } from '../../../request-validation.js';
 import { isNegativeId } from '../../../validation.js';
 
-export type Membership = { chatId: string; title: string; username: string; kind: 'group' | 'channel' };
+export type { Membership };
 export type MembershipQuery = {
   accountName: string;
-  userId?: string;
+  userId?: string | undefined;
   beforeId?: string;
   limit?: number;
   search?: string;

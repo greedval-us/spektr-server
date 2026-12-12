@@ -1,8 +1,9 @@
 import { writeFrame } from './stream.js';
 import { grpcLimits } from '../config/network.js';
-import { failure } from '../errors.js';
-import { rpcError } from './rpc.js';
+import { errorCode, failure } from '../errors.js';
+import { rpcError } from './rpc.ts';
 
+/** @typedef {(value: MatchFeedPage) => Buffer} Serializer */
 // Repeated fields are encoded independently, including the length of each
 // observation. Count complete entries only, reserving the exact cursor size.
 /**
@@ -13,14 +14,16 @@ import { rpcError } from './rpc.js';
  */
 export function boundedPage(page, serialize, budget = grpcLimits.maxFeedPageBytes) {
   const { items = [], collections, collectionsVersion } = page;
-  let bytes = serialize({ collections, collectionsVersion }).length;
+  let bytes = serialize({ ...(collections && { collections }), ...(collectionsVersion !== undefined && { collectionsVersion }) }).length;
   if (bytes > budget) throw failure('OUT_OF_RANGE');
   for (const [index, item] of items.entries()) {
     bytes += serialize({ items: [item] }).length;
     const nextBeforeId = index + 1 === items.length ? page.nextBeforeId : item.id;
-    if (bytes + serialize({ nextBeforeId }).length > budget) {
+    if (bytes + serialize(nextBeforeId === undefined ? {} : { nextBeforeId }).length > budget) {
       if (!index) throw failure('OUT_OF_RANGE');
-      return { ...page, items: items.slice(0, index), nextBeforeId: items[index - 1].id };
+      const cursor = items[index - 1]?.id;
+      if (!cursor) throw failure('OUT_OF_RANGE');
+      return { ...page, items: items.slice(0, index), nextBeforeId: cursor };
     }
   }
   return page;
@@ -28,6 +31,9 @@ export function boundedPage(page, serialize, budget = grpcLimits.maxFeedPageByte
 
 // Measure each repeated value once. Counting a whole envelope per reason
 // also covers growth of the enclosing observation's length prefix.
+/** @template T
+ * @param {T[]} values @param {(items: T[]) => MatchFeedPage} frame
+ * @param {(value: T) => number} measure @param {Serializer} serialize */
 function* split(values, frame, measure, serialize) {
   const base = serialize(frame([])).length;
   if (base > grpcLimits.maxFeedPageBytes) throw failure('OUT_OF_RANGE');
@@ -48,6 +54,7 @@ function* split(values, frame, measure, serialize) {
   yield frame(part);
 }
 
+/** @param {MatchFeedPage} page @param {Serializer} serialize */
 function* frames({ items, collections }, serialize) {
   if (collections?.length) yield* split(collections, labels => ({ collections: labels }),
     label => serialize({ collections: [label] }).length, serialize);
@@ -56,12 +63,17 @@ function* frames({ items, collections }, serialize) {
     reason => serialize({ items: [{ reasons: [reason] }] }).length, serialize);
 }
 
+/** @param {import('./rpc.ts').Authorize} authorize
+ * @param {import('./session-handlers.ts').Handlers['matchFeed']} feed @param {Serializer} serialize
+ * @returns {import('./session-handlers.ts').ServiceHandlers['streamMatch']} */
 export function streamMatch(authorize, feed, serialize) {
   return async call => {
     try {
       const viewer = await authorize(call);
       if (call.cancelled) return;
+      /** @type {string | undefined} */
       let collectionsVersion;
+      /** @param {MatchFeedPage} batch */
       async function send(batch) {
         if (batch.collectionsVersion) collectionsVersion = batch.collectionsVersion;
         for (const frame of frames(batch, serialize)) await writeFrame(call, frame);
@@ -74,10 +86,10 @@ export function streamMatch(authorize, feed, serialize) {
         nextBeforeId = page.nextBeforeId;
       }
       // Only a complete stream may publish a new client-side label cache.
-      await writeFrame(call, { nextBeforeId, collectionsVersion });
+      await writeFrame(call, { nextBeforeId, ...(collectionsVersion && { collectionsVersion }) });
       call.end();
     } catch (error) {
-      if (!call.cancelled) call.emit('error', rpcError(error?.code));
+      if (!call.cancelled) call.emit('error', rpcError(errorCode(error)));
     }
   };
 }

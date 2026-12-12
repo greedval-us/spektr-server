@@ -1,3 +1,4 @@
+/** @import { AccountContext, ActiveEntry, Invoke } from './types.ts' */
 import { targetRpc } from '../config/telegram.js';
 import { createDialogCleanup } from '../modules/sessions/infrastructure/telegram/cleanup.js';
 import { readMembershipDetails } from '../modules/sessions/infrastructure/telegram/membership-details.js';
@@ -5,16 +6,19 @@ import { leaveGroup } from '../modules/targets/infrastructure/telegram/leave-gro
 import { createTargetMembership } from '../modules/targets/infrastructure/telegram/targets.js';
 import { readDialogMemberships } from './dialog-membership.js';
 
+/** @param {ActiveEntry} entry @param {AccountContext} context */
 export function createAccountAdapter(entry, { signal, requireActive, active, onMembershipChange }) {
   const { client, name, userId } = entry;
-  function invoke(request) {
+  /** @type {Invoke} */
+  const invoke = request => {
     requireActive();
-    return client.invoke(request, undefined, signal ? { ...targetRpc, signal } : targetRpc);
-  }
+    return client.invoke(request, undefined, signal ? { ...targetRpc, abortSignal: signal } : targetRpc);
+  };
   const membership = createTargetMembership(invoke);
   return {
     userId, inspect: membership.inspect,
     wakeReader() { if (active(entry)) entry.reader?.wake(); },
+    /** @param {import('../modules/targets/domain/target.ts').TargetReference} target @param {() => Promise<boolean>} [beforeJoin] */
     async join(target, beforeJoin) {
       const result = await membership.join(target, beforeJoin);
       if (result.status === 'joined' && active(entry)) {
@@ -24,7 +28,9 @@ export function createAccountAdapter(entry, { signal, requireActive, active, onM
       return result;
     },
     cleanup: createDialogCleanup(client, requireActive),
+    /** @param {string} chatId @param {() => Promise<boolean | void>} [beforeLeave] */
     leaveGroup: (chatId, beforeLeave) => leaveGroup(client, requireActive, invoke, chatId, beforeLeave),
+    /** @param {string} chatId */
     getMembershipDetails: chatId => readMembershipDetails(client, invoke, chatId),
     listMemberships: () => readDialogMemberships(client, requireActive),
   };

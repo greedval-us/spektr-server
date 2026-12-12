@@ -1,5 +1,7 @@
+// @ts-check
 // Called under the snapshot publication lock. Unlike an imported reference,
 // a needs_invite row has an exact peer ID and can only be covered by this scan.
+/** @param {import('pg').PoolClient} client @param {string} accountName @param {string} userId */
 export async function coverLinklessTargets(client, accountName, userId) {
   const { rows } = await client.query(`
     SELECT t.id, t.chat_id FROM telegram_join_targets t

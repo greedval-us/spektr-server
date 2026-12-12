@@ -1,18 +1,24 @@
+// @ts-check
+/** @import { AccountUpdateOptions, UpdateLifecycle } from './types.ts' */
+/** @import { MessageEntry } from '../../../matches/infrastructure/telegram/types.ts' */
 import { logEvent } from '../../../../shared/logger.ts';
 import { Api } from 'teleproto';
 import { NewMessage, Raw } from 'teleproto/events';
 import { unreadSchedule } from '../../../../config/telegram.js';
+import { invalidSession } from '../../../../telegram/monitor-error.js';
 import { createDiscussionUpdates } from '../../../matches/infrastructure/telegram/discussion-updates.js';
 import { createMessageHandler } from '../../../matches/infrastructure/telegram/incoming-messages.js';
 import { listenForMembershipChanges } from './membership-updates.js';
 import { createUnreadHistory } from '../../../matches/infrastructure/telegram/unread-history.js';
 import { startUnreadReader } from '../../../matches/infrastructure/telegram/unread-reader.js';
 
+/** @param {AccountUpdateOptions} options @param {UpdateLifecycle} lifecycle */
 export function createAccountUpdates({ onMessage, unreadWaits, discussionStore, recordError, onMembershipChange,
   shouldRead = () => true, canReadChat = () => true, unreadTiming = unreadSchedule }, { active, isStopping, close }) {
   const messages = createMessageHandler({ onMessage, shouldRead, canReadChat, isStopping });
 
   // Subscribe before the handshake so early messages wait for identity verification.
+  /** @param {MessageEntry} entry */
   function listen(entry) {
     const { client, name } = entry;
     client.onError = async error => {
@@ -27,15 +33,18 @@ export function createAccountUpdates({ onMessage, unreadWaits, discussionStore, 
     };
     client.addEventHandler(event => messages.receive(entry, event), new NewMessage({}));
     if (discussionStore) {
-      entry.discussions = createDiscussionUpdates();
-      client.addEventHandler(update => {
-        if (shouldRead() && entry.discussions.postUpdated(update.message)) entry.reader?.wake();
+      const discussions = createDiscussionUpdates();
+      entry.discussions = discussions;
+      client.addEventHandler(/** @param {Api.UpdateEditChannelMessage} update */ update => {
+        if (shouldRead() && discussions.postUpdated(update.message)) entry.reader?.wake();
       }, new Raw({ types: [Api.UpdateEditChannelMessage] }));
     }
   }
 
+  /** @param {MessageEntry} entry */
   function start(entry) {
     const { client, name, userId, discussions } = entry;
+    if (!userId) throw invalidSession();
     if (onMembershipChange) {
       listenForMembershipChanges(client, userId, () => {
         if (active(entry)) onMembershipChange({ accountName: name, userId });

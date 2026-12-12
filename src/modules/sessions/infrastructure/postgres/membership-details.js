@@ -2,17 +2,25 @@ import { isValidAccountName } from '../../../../config/index.js';
 import { failure } from '../../../../errors.js';
 import { isNegativeId } from '../../../../validation.js';
 
+/** @import { Membership } from '../../domain/membership.ts' */
+/** @typedef {Omit<import('../../ports/memberships.ts').MembershipDetails, 'membership'>} ChatDetails */
+/** @typedef {{chat_id: string, title: string, username: string, kind: Membership['kind'], details: ChatDetails | null, updated_at: Date}} CardRow */
+
+/** @param {CardRow | undefined} row */
 function card(row) {
   if (!row) throw failure('NOT_FOUND', 'Membership not found.');
   const { chat_id: chatId, title, username, kind, details, updated_at: updatedAt } = row;
   return { membership: { chatId, title, username, kind }, ...details, updatedAt: updatedAt.toISOString() };
 }
 
+/** @param {import('pg').Pool} pool */
 export function createMembershipDetailsStore(pool) {
+  /** @param {string} accountName @param {string} chatId @param {string} [userId] */
   async function read(accountName, chatId, userId) {
     if (!isValidAccountName(accountName) || !isNegativeId(chatId)) {
       throw failure('INVALID_ARGUMENT', 'Invalid membership.');
     }
+    /** @type {import('pg').QueryResult<CardRow>} */
     const result = await pool.query(`
       SELECT m.chat_id, m.title, m.username, m.kind,
         CASE WHEN m.details_user_id = s.telegram_user_id THEN m.details END AS details,
@@ -23,8 +31,10 @@ export function createMembershipDetailsStore(pool) {
     return card(result.rows[0]);
   }
 
+  /** @param {string} accountName @param {string} userId @param {ChatDetails & {membership: Membership}} input */
   async function save(accountName, userId, { membership, ...details }) {
     const { chatId, title, username, kind } = membership;
+    /** @type {import('pg').QueryResult<CardRow>} */
     const result = await pool.query(`
       UPDATE telegram_memberships m
       SET title = $4, username = $5, kind = $6, details = $7, details_user_id = s.telegram_user_id,

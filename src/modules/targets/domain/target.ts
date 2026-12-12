@@ -38,12 +38,18 @@ const knownCodes = [
   'ABORTED', 'ALREADY_EXISTS', 'CANCELLED', 'DEADLINE_EXCEEDED', 'FAILED_PRECONDITION',
   'INVALID_ARGUMENT', 'NOT_FOUND', 'PERMISSION_DENIED', 'RESOURCE_EXHAUSTED', 'UNAVAILABLE',
 ] as const;
-export type OperationError = { code: typeof knownCodes[number]; retryable?: boolean | undefined; retryAfterSeconds?: number | undefined };
+export type OperationError = {
+  code: typeof knownCodes[number];
+  retryable?: boolean | undefined;
+  retryAfterSeconds?: number | undefined;
+  accountAtCapacity?: boolean | undefined;
+};
 export const operationCodes: ReadonlySet<string> = new Set(knownCodes);
 
 export function isOperationError(value: unknown): value is OperationError {
   return value !== null && typeof value === 'object' && 'code' in value &&
     typeof value.code === 'string' && operationCodes.has(value.code) &&
+    (!('accountAtCapacity' in value) || value.accountAtCapacity === undefined || typeof value.accountAtCapacity === 'boolean') &&
     (!('retryable' in value) || value.retryable === undefined || typeof value.retryable === 'boolean') &&
     (!('retryAfterSeconds' in value) || value.retryAfterSeconds === undefined ||
       (typeof value.retryAfterSeconds === 'number' && Number.isFinite(value.retryAfterSeconds)));

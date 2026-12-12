@@ -75,6 +75,8 @@ test('user forwards, send-as forwards, wrong peers and incomplete roots cannot e
     root({ savedFromPeer: other }),
     root({ savedFromMsgId: undefined }),
     root({ savedFromMsgId: 0 }),
+    root({ savedFromMsgId: 2147483648 }),
+    root({ savedFromMsgId: '12' }),
     root({ imported: true }),
     root({}, { id: 57 }),
     root({}, { peerId: other }),

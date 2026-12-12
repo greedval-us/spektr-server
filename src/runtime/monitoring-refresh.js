@@ -1,8 +1,11 @@
 import { logEvent } from '../shared/logger.ts';
 import { ruleRefreshIntervalMs } from '../config/index.js';
 
+/** @param {() => Promise<unknown>} refreshRules @param {() => Promise<unknown>} refreshPolicies @param {number} [interval] */
 export function createMonitoringRefresh(refreshRules, refreshPolicies, interval = ruleRefreshIntervalMs) {
+  /** @type {NodeJS.Timeout | undefined} */
   let timer;
+  /** @type {Promise<void> | undefined} */
   let pending;
 
   async function reload() {
