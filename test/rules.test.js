@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { compileRules } from '../src/rules/index.js';
+import { compileRules } from '../src/modules/rules/domain/index.js';
 
 test('suffixes, overlaps, mixed case and whole Russian stems preserve catalog order and evidence', () => {
   const raw = ['he', 'she', 'hers', 'искра', '👩‍💻', 'café', 'искра'].map((value, i) =>

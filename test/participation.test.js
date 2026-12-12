@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
-import { listSessionInfo, setSessionParticipation } from '../src/db/participation.js';
+import { listSessionInfo, setSessionParticipation } from '../src/modules/sessions/infrastructure/postgres/participation.js';
 
 test('a stale participation change cannot apply to another account under the same name', async () => {
   const monitor = { connectedSessions: () => [{ accountName: 'reader', userId: '41' }] };

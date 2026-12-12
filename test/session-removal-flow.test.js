@@ -11,12 +11,12 @@ import loader from '@grpc/proto-loader';
 import { listAccountNames } from '../src/config/index.js';
 import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
-import { listSessionInfo } from '../src/db/participation.js';
-import { SessionCatalog } from '../src/sessions/files.js';
-import { removeSessionData } from '../src/db/remove-session.js';
+import { listSessionInfo } from '../src/modules/sessions/infrastructure/postgres/participation.js';
+import { SessionCatalog } from '../src/modules/sessions/infrastructure/files.js';
+import { removeSessionData } from '../src/modules/sessions/infrastructure/postgres/remove-session.js';
 import { createTargetService } from '../src/db/targets.js';
 import { startGrpcServer } from '../src/grpc/server.js';
-import { createSessionService } from '../src/sessions/service.js';
+import { createSessionService } from '../src/modules/sessions/index.ts';
 
 const proto = fileURLToPath(new URL('../proto/spektr/v1/telegram_sessions.proto', import.meta.url));
 const { TelegramSessions } = grpc.loadPackageDefinition(loader.loadSync(proto)).spektr.v1;

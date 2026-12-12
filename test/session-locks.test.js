@@ -3,8 +3,9 @@ import { EventEmitter, once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { createPool } from '../src/db/pool.js';
 import test from 'node:test';
-import { withSessionLocks } from '../src/db/session-locks.js';
-import { processTargetRemoval } from '../src/targets/removal-service.js';
+import { withSessionLocks } from '../src/modules/sessions/infrastructure/postgres/session-locks.js';
+import { transactionOnClient } from '../src/db/transaction-on-client.ts';
+import { processTargetRemoval } from '../src/modules/targets/infrastructure/queue-maintenance.ts';
 
 function fixture() {
   const released = [];
@@ -18,6 +19,23 @@ function fixture() {
   });
   return { client, queries, released, pool: { connect: async () => client } };
 }
+
+test('a rollback failure retains the cause and discards the connection together with its locks', async () => {
+  const { pool, client, released } = fixture();
+  const commands = [];
+  const cause = new Error('assignment failed');
+  client.query = async sql => {
+    commands.push(sql.split(' ')[0]);
+    if (sql === 'ROLLBACK') throw new Error('rollback failed');
+    return { rows: [{ locked: true }] };
+  };
+  await assert.rejects(withSessionLocks(pool, async (db, lock) => {
+    await lock('reader');
+    return transactionOnClient(db, async () => { throw cause; });
+  }), error => error === cause);
+  assert.deepEqual(commands, ['SELECT', 'BEGIN', 'ROLLBACK']);
+  assert.deepEqual(released, [true]);
+});
 
 test('a lost PostgreSQL connection interrupts a pending operation and forbids further queries', async () => {
   const { pool, client, queries, released } = fixture();

@@ -1,0 +1,35 @@
+export const APPROVAL_CODE_BYTES = 4;
+export const APPROVAL_CODE_PATTERN = new RegExp(`^[A-F0-9]{${APPROVAL_CODE_BYTES * 2}}$`);
+export const ENROLLMENT_PROOF_BYTES = 32;
+export const ENROLLMENT_PROOF_PATTERN = new RegExp(`^[a-f0-9]{${ENROLLMENT_PROOF_BYTES * 2}}$`);
+
+export const networkDefaults = Object.freeze({
+  host: '127.0.0.1', httpPort: 3000, grpcPort: 50051,
+});
+export const transportLimits = Object.freeze({
+  maxRequestBytes: 8 * 1024,
+  maxFeedPageBytes: 4 * 1024 * 1024,
+  loginTimeoutMs: 5 * 60_000,
+});
+
+export const rpcMetadata = Object.freeze({
+  ruleId: 'spektr-rule-id',
+  ruleVersion: 'spektr-rule-version',
+  participation: 'spektr-participation-reason',
+  retryAfter: 'spektr-retry-after-seconds',
+  login: 'spektr-login-reason',
+});
+
+export const participationReasons = Object.freeze([
+  'cleanup_running', 'session_offline', 'identity_conflict', 'session_busy', 'telegram_wait', 'telegram_restricted',
+]);
+
+export const loginReasons = Object.freeze({
+  invalid_answer: 'UNAUTHENTICATED',
+  expired_code: 'DEADLINE_EXCEEDED',
+  unregistered: 'FAILED_PRECONDITION',
+});
+
+export const cleanupReasons = Object.freeze({
+  interrupted: 'interrupted', remaining: 'remaining', sync: 'sync_failed', limited: 'rate_limited', unresolved: 'unresolved',
+});

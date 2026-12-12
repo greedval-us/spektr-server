@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { nextJoinAction, joinClaimed } from '../src/targets/claimed-join.js';
+import { nextJoinAction, joinClaimed } from '../src/modules/targets/application/claimed-join.ts';
 
 test('selects the claimed target action from status, identity and inspection', () => {
   for (const status of ['failed', 'joined', 'already_member', 'left', 'needs_invite']) {

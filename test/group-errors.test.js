@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { effectiveFloodWaitSeconds } from '../src/telegram/flood-wait.js';
-import { floodWait, safeError } from '../src/telegram/group-errors.js';
+import { floodWait, safeError } from '../src/modules/targets/infrastructure/telegram/group-errors.js';
 
 test('FloodWait preserves valid raw seconds and converts exceptional waits to enforceable pauses', () => {
   for (const [error, raw, pause] of [

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { discoverInviteOwner } from '../src/telegram/invite-coverage.js';
+import { discoverInviteOwner } from '../src/modules/targets/infrastructure/telegram/invite-coverage.js';
 
 const reference = { kind: 'invite_hash', value: 'FixtureHash', chatId: '' };
 const candidate = { accountName: 'worker', userId: '1' };

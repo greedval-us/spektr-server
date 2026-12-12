@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { planTransfer } from '../src/sessions/chat-transfer.js';
+import { planTransfer } from '../src/modules/sessions/application/chat-transfer.js';
 
 const chat = { chat_id: '-10', username: 'current', fromSnapshot: true };
 const privateLink = { target_kind: 'invite_hash', target_value: 'original', status: 'left', chat_id: '-10' };

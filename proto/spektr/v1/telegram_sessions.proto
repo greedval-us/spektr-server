@@ -19,6 +19,10 @@ service TelegramSessions {
   // Concatenate repeated fields in order, publish only after a successful end.
   rpc StreamRules(RulePageRequest) returns (stream RulePage);
   rpc SaveRule(SaveRuleRequest) returns (EmptyRequest);
+  // A full-size edit has the same body budget as a create. Send the original
+  // id and version only in spektr-rule-id and spektr-rule-version metadata.
+  // Both are required. Never retry an unsupported ReplaceRule as a create.
+  rpc ReplaceRule(SaveRuleRequest) returns (EmptyRequest);
   rpc ImportRules(ImportRulesRequest) returns (ImportRulesReply);
   rpc DeleteRule(RuleKey) returns (EmptyRequest);
   rpc SaveCollection(RuleCollection) returns (EmptyRequest);
@@ -42,7 +46,7 @@ service TelegramSessions {
   rpc ListSessionTargets(ListSessionTargetsRequest) returns (TargetList);
   rpc ListSessionMemberships(ListSessionMembershipsRequest) returns (MembershipPage);
   rpc GetSessionMembership(SessionMembershipRequest) returns (MembershipDetails);
-  rpc ListCaptureScenarios(EmptyRequest) returns (CaptureCatalog);
+  rpc ListCaptureScenarios(CaptureCatalogRequest) returns (CaptureCatalog);
   rpc StreamCaptureScenarios(EmptyRequest) returns (stream CaptureCatalog);
   rpc SaveCaptureScenario(SaveCaptureScenarioRequest) returns (CaptureScenario);
   rpc DeleteCaptureScenario(CaptureScenarioKey) returns (EmptyRequest);
@@ -145,6 +149,7 @@ message CleanupProgress {
   string reason = 10;
   uint32 retry_after_seconds = 11;
   bool verified = 12;
+  string reason_code = 13;
 }
 
 message SessionInfo {
@@ -313,6 +318,11 @@ message CaptureScenario {
 message CaptureCatalog {
   repeated CaptureScenario scenarios = 1;
   repeated RuleCollection collections = 2;
+}
+
+// Older clients send an empty request and retain their original unary budget.
+message CaptureCatalogRequest {
+  bool supports_paging = 1;
 }
 
 message ChatCaptureSelection {

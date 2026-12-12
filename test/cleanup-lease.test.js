@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
-import { createCleanupStore } from '../src/db/cleanup.js';
-import { executeCleanup } from '../src/sessions/cleanup-execution.js';
+import { createCleanupStore } from '../src/modules/sessions/infrastructure/postgres/cleanup.js';
+import { executeCleanup } from '../src/modules/sessions/application/cleanup-execution.js';
 
 function fixture(intercept = () => {}) {
   const queries = [];

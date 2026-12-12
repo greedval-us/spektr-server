@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Api, TelegramClient, utils } from 'teleproto';
-import { readDialogMemberships } from '../src/telegram/targets.js';
+import { readDialogMemberships } from '../src/modules/targets/infrastructure/telegram/targets.js';
 
 test('reads all dialog pages including archived groups and channels with no public username', async () => {
   const group = new Api.Chat({ id: 21n, title: 'Existing group' });

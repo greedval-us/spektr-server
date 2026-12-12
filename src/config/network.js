@@ -1,12 +1,9 @@
-export const networkDefaults = Object.freeze({
-  host: '127.0.0.1',
-  httpPort: 3000,
-  grpcPort: 50051,
-});
+import { transportLimits } from '../contracts/transport.js';
+export { networkDefaults } from '../contracts/transport.js';
 
 export const grpcLimits = Object.freeze({
-  maxRequestBytes: 8 * 1024,
-  maxFeedPageBytes: 4 * 1024 * 1024,
+  maxRequestBytes: transportLimits.maxRequestBytes,
+  maxFeedPageBytes: transportLimits.maxFeedPageBytes,
   shutdownGraceMs: 2_000,
 });
 

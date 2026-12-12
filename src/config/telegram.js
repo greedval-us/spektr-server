@@ -1,3 +1,4 @@
+import { transportLimits } from '../contracts/transport.js';
 import { sessionLimits } from '../contracts/limits.js';
 export { telegramPages, matchKinds, maxMatchViewIds, maxTargetBatchEntries, maxReferenceCodeUnits,
   captureLimits, ruleCatalogLimits } from '../contracts/limits.js';
@@ -5,7 +6,7 @@ export { telegramPages, matchKinds, maxMatchViewIds, maxTargetBatchEntries, maxR
 export const telegramConfig = Object.freeze({
   connectionRetries: 3,
   maxConcurrentRestores: 2,
-  loginTimeoutMs: 5 * 60_000,
+  loginTimeoutMs: transportLimits.loginTimeoutMs,
   loginLeaseGraceSeconds: 30,
   defaultFloodWaitSeconds: 60,
   ...sessionLimits,

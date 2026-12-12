@@ -1,3 +1,3 @@
 // Retain the original entry point for existing consumers.
-export { createTargetService } from '../targets/service.js';
-export { parseTargetReference } from '../telegram/target-reference.js';
+export { createTargetService } from '../modules/targets/index.ts';
+export { parseTargetReference } from '../modules/targets/domain/reference.ts';

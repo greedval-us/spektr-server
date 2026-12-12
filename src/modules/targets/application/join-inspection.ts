@@ -1,0 +1,50 @@
+import { targetStatus } from '../../../contracts/targets.js';
+import { failure } from '../../../errors.js';
+import { isOperationError, targetReference, type Inspection, type Membership, type Session,
+  type TargetRow } from '../domain/target.ts';
+import type { TelegramAccount, TelegramGateway } from '../ports/accounts.ts';
+import type { LockedTarget } from '../ports/repository.ts';
+
+export async function inspectTarget(store: LockedTarget, row: TargetRow, account: TelegramAccount): Promise<Inspection> {
+  const reference = targetReference(row);
+  // Keep the invitation lock through submission so two aliases cannot pass the same check.
+  await store.lockInspection(reference.kind);
+  try {
+    const current = await account.inspect(reference);
+    if (reference.chatId && current.chatId && reference.chatId !== current.chatId) throw failure('FAILED_PRECONDITION');
+    return current;
+  } catch (error) {
+    if (isOperationError(error)) await store.recordError(row, error);
+    throw error;
+  }
+}
+
+export async function resolveMembership(store: LockedTarget, row: TargetRow, current: Inspection,
+  gateway: TelegramGateway, candidate: Session, sessions: Session[]): Promise<Membership> {
+  const reference = targetReference(row);
+  const chatId = current.chatId || reference.chatId;
+  if (reference.kind !== 'invite_hash' || chatId) {
+    return { chatId, owner: current.status === targetStatus.joined ? candidate : null };
+  }
+
+  async function lockOwner(session: Session) {
+    await store.lockAccount(session.accountName);
+    const account = gateway.account(session.accountName, store.signal);
+    if (account.userId !== session.userId) throw failure('ABORTED');
+  }
+  let resolved;
+  try {
+    resolved = await gateway.discoverOwner(reference, candidate, sessions, store.signal, {
+      canInspect: session => store.mayInspect(session),
+      onRateLimit: async (session, error) => {
+        await lockOwner(session);
+        await store.noteLimit(session, error);
+      },
+    });
+  } catch (error) {
+    if (isOperationError(error) && error.code === 'UNAVAILABLE') await store.recordError(row, error);
+    throw error;
+  }
+  if (resolved.owner) await lockOwner(resolved.owner);
+  return resolved;
+}

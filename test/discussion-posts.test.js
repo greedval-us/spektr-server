@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Api, utils } from 'teleproto';
-import { scanDiscussionPosts } from '../src/telegram/discussion-posts.js';
+import { scanDiscussionPosts } from '../src/modules/matches/infrastructure/telegram/discussion-posts.js';
 
 const channel = new Api.Channel({ id: 112n, accessHash: 15n, broadcast: true, date: 50 });
 const group = new Api.Channel({ id: 116n, megagroup: true, accessHash: 48n, left: true });
@@ -23,8 +23,8 @@ test('ignores protected posts and roots and advances past disappearing comments'
       checked.push(rpc.msgId);
       return { messages: [Object.assign(comment(30, 35), { noforwards: rpc.msgId === 2 })], chats: [group] };
     },
-    store: { open: async () => ({ cursor: 10, startedAt: 0 }), rotation: async () => 0,
-      threadCursor: async () => 10, advanceThread: async ({ cursor }) => cursors.push(cursor) },
+    store: { open: async () => ({ cursor: 10, startedAt: 0, offsetId: 0 }),
+      threadCursors: async () => new Map(), advanceThread: async ({ cursor }) => cursors.push(cursor) },
     processMessage: async (message, origin) => saved.push([message.id, origin.postId]),
   };
   await scanDiscussionPosts(options);
@@ -39,9 +39,9 @@ test('a private group timeline falls back to threads of recent, older and update
   const receipts = [];
   let offset = 32;
   const store = {
-    open: async () => ({ cursor: 0, startedAt: 100 }), rotation: async () => offset,
+    open: async () => ({ cursor: 0, startedAt: 100, offsetId: offset }),
     setRotation: async ({ offsetId }) => { offset = offsetId; },
-    threadCursor: async ({ postId }) => cursors.get(postId) ?? 0,
+    threadCursors: async () => new Map(cursors),
     advanceThread: async ({ postId, cursor }) => cursors.set(postId, cursor),
   };
   const client = { async getMessages(peer, opts) {
@@ -81,8 +81,8 @@ test('stopping during a read receipt leaves the thread checkpoint and rotation i
   const options = {
     channel, groupId, userId: '77', isActive: () => active, request: run => run(),
     store: {
-      open: async () => ({ startedAt: 50, cursor: 90 }), rotation: async () => 10,
-      threadCursor: async () => 90, advanceThread: row => writes.push(row), setRotation: row => writes.push(row),
+      open: async () => ({ startedAt: 50, cursor: 90, offsetId: 10 }),
+      threadCursors: async () => new Map(), advanceThread: row => writes.push(row), setRotation: row => writes.push(row),
     },
     client: { getMessages: async (_peer, query) => query.replyTo ? [comment(100, 60)] : [post(7)] },
     invoke: async rpc => {
@@ -96,4 +96,37 @@ test('stopping during a read receipt leaves the thread checkpoint and rotation i
   await scanDiscussionPosts(options);
   assert.equal(active, false);
   assert.deepEqual(writes, []);
+});
+
+test('one batched cursor read covers hints and both windows, and a busy recent thread does not block rotation', async () => {
+  const windows = from => Array.from({ length: 8 }, (_, i) => post(from - i));
+  const loads = [];
+  const rotations = [];
+  const store = {
+    open: async () => ({ cursor: 0, startedAt: 0, offsetId: 60 }),
+    threadCursors: async ({ channelId, postIds }) => {
+      assert.equal(channelId, utils.getPeerId(channel));
+      loads.push(postIds);
+      return new Map(postIds.filter(id => id !== 95).map(id => [id, 110]));
+    },
+    advanceThread: async ({ postId }) => assert.equal(postId, 95),
+    setRotation: async ({ offsetId }) => rotations.push(offsetId),
+  };
+  const more = await scanDiscussionPosts({
+    store, channel, groupId, userId: '77', isActive: () => true,
+    getHintedPosts: () => [post(95), post(2)], request: run => run(),
+    client: { getMessages: async (_peer, query) => {
+      if (query.replyTo) {
+        assert.equal(query.replyTo, 95);
+        return query.offsetDate ? [] : Array.from({ length: 100 }, (_, i) => comment(i + 1, 60));
+      }
+      return windows(query.offsetId ? 59 : 99);
+    } },
+    invoke: async () => ({ messages: [comment(1, 35)], chats: [] }),
+    processMessage: async () => {},
+  });
+  assert.equal(more, true);
+  assert.equal(loads.length, 1);
+  assert.equal(loads[0].length, 17);
+  assert.deepEqual(rotations, [52]);
 });

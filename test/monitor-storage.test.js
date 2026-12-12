@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { Api, TelegramClient, utils } from 'teleproto';
-import { createMessageCollector } from '../src/collector.js';
+import { createMessageCollector } from '../src/modules/matches/application/collector.js';
 import { createPool, migrate, saveMatches } from '../src/db/index.js';
-import { createRuleCatalog } from '../src/db/rule-catalog.js';
-import { loadStoredRules } from '../src/db/rules.js';
-import { createUnreadWaitStore } from '../src/db/unread-waits.js';
-import { createDiscussionStore } from '../src/db/discussion-store.js';
+import { createRuleCatalog } from '../src/modules/rules/infrastructure/postgres/rule-catalog.js';
+import { loadStoredRules } from '../src/modules/rules/infrastructure/postgres/rules.js';
+import { createUnreadWaitStore } from '../src/modules/matches/infrastructure/postgres/unread-waits.js';
+import { createDiscussionStore } from '../src/modules/matches/infrastructure/postgres/discussion-store.js';
 import { createTelegramMonitor } from '../src/telegram/client.js';
 
 test('live and unread delivery commit one observation with both reasons before Telegram read acknowledgement', {

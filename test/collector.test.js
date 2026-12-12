@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createMessageCollector } from '../src/collector.js';
-import { compileRules } from '../src/rules/index.js';
+import { createMessageCollector } from '../src/modules/matches/application/collector.js';
+import { compileRules } from '../src/modules/rules/domain/index.js';
 
 test('unchanged revisions skip rule loads and a failed compilation never acknowledges a revision', async () => {
   let revision = null;

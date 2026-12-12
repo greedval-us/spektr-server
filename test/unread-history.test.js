@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Api, Logger, TelegramClient, utils } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
-import { createCapturePolicy } from '../src/capture/policy.js';
-import { createMessageCollector } from '../src/collector.js';
-import { createDiscussionUpdates } from '../src/telegram/discussion-updates.js';
-import { createMessageHandler } from '../src/telegram/incoming-messages.js';
-import { createUnreadHistory } from '../src/telegram/unread-history.js';
+import { createCapturePolicy } from '../src/modules/capture/domain/policy.js';
+import { createMessageCollector } from '../src/modules/matches/application/collector.js';
+import { createDiscussionUpdates } from '../src/modules/matches/infrastructure/telegram/discussion-updates.js';
+import { createMessageHandler } from '../src/modules/matches/infrastructure/telegram/incoming-messages.js';
+import { createUnreadHistory } from '../src/modules/matches/infrastructure/telegram/unread-history.js';
 import { createRequestScheduler } from '../src/telegram/request-scheduler.js';
 
 const self = new Api.User({ id: 923n, self: true });

@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { Api, TelegramClient } from 'teleproto';
 import { removingSessionSuffix } from '../src/config/index.js';
-import { createSessionService } from '../src/sessions/service.js';
-import { sessionFiles } from '../src/sessions/files.js';
+import { createSessionService } from '../src/modules/sessions/index.ts';
+import { sessionFiles } from '../src/modules/sessions/infrastructure/files.js';
 import { createTelegramMonitor } from '../src/telegram/client.js';
 
 function serializedKey(byte) {

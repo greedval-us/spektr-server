@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { removalOutcome, removalFailure } from '../src/targets/removal-policy.js';
-import { executeRemoval } from '../src/targets/removal-service.js';
+import { removalOutcome, removalFailure } from '../src/modules/targets/domain/removal-policy.ts';
+import { executeRemoval } from '../src/modules/targets/application/removal.ts';
 
 test('absence is final only after pending approval has been ruled out', () => {
   assert.equal(removalOutcome('absent', false).status, 'removed');

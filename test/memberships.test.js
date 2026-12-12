@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
-import { createMembershipDetailsStore } from '../src/db/membership-details.js';
+import { createMembershipDetailsStore } from '../src/modules/sessions/infrastructure/postgres/membership-details.js';
 
 test('membership pages reject invalid accounts, cursors, user IDs and sizes before querying', async () => {
   const store = createMembershipStore({});

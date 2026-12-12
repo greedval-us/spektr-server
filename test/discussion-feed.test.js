@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Api, Logger, TelegramClient, utils } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
-import { scanDiscussionFeed } from '../src/telegram/discussion-feed.js';
+import { scanDiscussionFeed } from '../src/modules/matches/infrastructure/telegram/discussion-feed.js';
 
 const channel = new Api.Channel({ id: 1999999001n, accessHash: 10n, broadcast: true, hasLink: true, date: 20 });
 const group = new Api.Channel({ id: 1999999002n, accessHash: 11n, megagroup: true, left: true });
@@ -27,7 +27,7 @@ function fixture(history, intercept) {
   const client = new TelegramClient(new StringSession(''), 123, 'x'.repeat(32), { floodSleepThreshold: 0, baseLogger: new Logger('none') });
   const calls = [];
   const saved = [];
-  const state = { cursor: 0, startedAt: 100 };
+  const state = { cursor: 0, startedAt: 100, offsetId: 0 };
   const chats = [channel, group];
   let paced = false;
   client.invoke = async rpc => {
@@ -60,7 +60,6 @@ function fixture(history, intercept) {
     processMessage: async (message, origin) => saved.push({ id: message.id, sender: message.sender?.firstName, origin }),
     store: {
       open: async k => { assert.deepEqual(k, key); return { ...state }; },
-      rotation: async k => { assert.deepEqual(k, key); return 0; },
       advance: async ({ cursor, ...k }) => { assert.deepEqual(k, key); assert.ok(cursor > state.cursor); state.cursor = cursor; },
     },
   };
@@ -159,8 +158,10 @@ test('reads an available post thread when Telegram withholds the linked group ti
     }
   });
   const advances = [];
-  await f.scan({ store: { open: async () => f.state, rotation: async () => 0,
-    threadCursor: async () => 0, advanceThread: async value => { advances.push(value); } } });
+  let opens = 0;
+  await f.scan({ store: { open: async () => { ++opens; return f.state; },
+    threadCursors: async () => new Map(), advanceThread: async value => { advances.push(value); } } });
+  assert.equal(opens, 1, 'the group fallback reuses the open cursor and rotation');
   assert.deepEqual(f.saved.map(({ id, origin }) => [id, origin]), [[100, {
     channelId: key.channelId, discussionChatId: key.groupId, postId: '15', rootId: '5',
   }]]);

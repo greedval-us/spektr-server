@@ -10,12 +10,23 @@
     "start": "node --env-file-if-exists=.env src/main.js",
     "login": "node --env-file-if-exists=.env src/cli/login.js",
     "check:files": "node scripts/check-files.js",
-    "test": "node --test"
+    "test": "node --test",
+    "generate:types": "proto-loader-gen-types --grpcLib=@grpc/grpc-js --oneofs --importFileExtension=.js -O .cache/grpc proto/spektr/v1/telegram_sessions.proto proto/spektr/v1/client_access.proto",
+    "typecheck": "npm run generate:types && tsc --noEmit",
+    "lint": "eslint src --max-warnings=0",
+    "check": "npm run check:files && npm run typecheck && npm run lint && npm test"
   },
   "dependencies": {
     "@grpc/grpc-js": "1.14.7",
     "@grpc/proto-loader": "0.8.1",
     "pg": "8.23.1",
     "teleproto": "1.236.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "@types/pg": "8.23.1",
+    "eslint": "10.17.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.75.0"
   }
 }

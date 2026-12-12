@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { createCleanupStore } from '../src/db/cleanup.js';
+import { createCleanupStore } from '../src/modules/sessions/infrastructure/postgres/cleanup.js';
 import { createPool, migrate } from '../src/db/index.js';
-import { setSessionParticipation } from '../src/db/participation.js';
-import { createCleanupService } from '../src/sessions/cleanup.js';
+import { setSessionParticipation } from '../src/modules/sessions/infrastructure/postgres/participation.js';
+import { createCleanupService } from '../src/modules/sessions/application/cleanup.js';
 
 test('PostgreSQL locks the account, pauses and reconciles assignments, persists progress and recovers interrupted work', {
   skip: !process.env.TEST_DATABASE_URL && 'Set TEST_DATABASE_URL to run the cleanup storage test',

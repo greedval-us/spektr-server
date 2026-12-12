@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { Api, TelegramClient } from 'teleproto';
 import { createPool } from '../src/db/index.js';
-import { createSessionKeyLocks } from '../src/db/session-key-locks.js';
+import { createSessionKeyLocks } from '../src/modules/sessions/infrastructure/postgres/session-key-locks.js';
 import { createTelegramMonitor } from '../src/telegram/client.js';
 
 const options = { apiId: 10, apiHash: 'x'.repeat(32), onMessage() {} };

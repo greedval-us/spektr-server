@@ -3,8 +3,8 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
-import { TargetBatchImporter } from '../src/targets/batch-importer.js';
-import { createTargetService } from '../src/targets/service.js';
+import { TargetBatchImporter } from '../src/modules/targets/application/batch-importer.ts';
+import { createTargetService } from '../src/modules/targets/index.ts';
 
 test('a batch reorders results by canonical reference and never replays an unknown commit', async () => {
   const input = { references: ['@demo', 'bad!', 'https://t.me/DEMO', '+Abcd'] };

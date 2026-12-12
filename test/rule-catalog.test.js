@@ -3,9 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { createPool, migrate, saveMatches } from '../src/db/index.js';
-import { createRuleCatalog } from '../src/db/rule-catalog.js';
-import { loadStoredRules } from '../src/db/rules.js';
-import { compileRules } from '../src/rules/index.js';
+import { createRuleCatalog } from '../src/modules/rules/infrastructure/postgres/rule-catalog.js';
+import { loadStoredRules } from '../src/modules/rules/infrastructure/postgres/rules.js';
+import { compileRules } from '../src/modules/rules/domain/index.js';
 
 test('rejects invalid rule IDs, text, priorities and page limits before querying PostgreSQL', async () => {
   const catalog = createRuleCatalog({});

@@ -1,0 +1,53 @@
+import type { Pool } from 'pg';
+import { reserveNextTarget } from './infrastructure/postgres/join-queue.js';
+import { processTargetRemoval, reconcileSharedChat } from './infrastructure/queue-maintenance.ts';
+import { createTargetCommands } from './application/commands.ts';
+import { createTargetQueries } from './application/queries.ts';
+import { JoinCoordinator } from './application/join-coordinator.ts';
+import { QueueScheduler } from './application/queue-scheduler.ts';
+import { TargetBatchImporter } from './application/batch-importer.ts';
+import { PostgresTargets } from './infrastructure/postgres-targets.ts';
+import { telegramGateway, type TelegramMonitor } from './infrastructure/telegram-gateway.ts';
+import type { Session } from './domain/target.ts';
+import type { MembershipDirectory } from './ports/accounts.ts';
+
+interface TargetDependencies {
+  pool: Pool;
+  monitor: TelegramMonitor;
+  isReadyForAssignment?: MembershipDirectory['ready'];
+  listSavedSessions?: () => Promise<string[]>;
+  refreshSessionMemberships?: (session: Session) => void;
+  joinAttemptIntervalSeconds?: number;
+  onMembershipsChanged?: () => Promise<void>;
+}
+
+export function createTargetService({ pool, monitor, isReadyForAssignment = () => true, listSavedSessions,
+  refreshSessionMemberships, joinAttemptIntervalSeconds, onMembershipsChanged }: TargetDependencies) {
+  const directory: MembershipDirectory = {
+    online: fallback => monitor?.connectedSessions?.() ?? (fallback ? [fallback] : []),
+    ready: isReadyForAssignment,
+    ...(refreshSessionMemberships && { refresh: refreshSessionMemberships }),
+    async savedAndOnline(online) {
+      if (!listSavedSessions) return null;
+      return [...new Set([...await listSavedSessions(), ...online.map(session => session.accountName)])];
+    },
+  };
+  const repository = new PostgresTargets(pool, joinAttemptIntervalSeconds);
+  const commands = createTargetCommands(repository, directory);
+  const { join } = new JoinCoordinator(repository, telegramGateway(monitor), directory);
+  const batch = new TargetBatchImporter({
+    add: commands.add,
+    insertPending: repository.insertPending,
+    refresh: force => directory.ready(directory.online(), force),
+  });
+  const scheduler = new QueueScheduler({
+    connectedSessions: directory.online,
+    ...(refreshSessionMemberships && { refreshSessionMemberships }),
+    ...(onMembershipsChanged && { onMembershipsChanged }),
+    processRemoval: () => processTargetRemoval(pool, monitor),
+    reconcileShared: online => reconcileSharedChat(pool, monitor, online),
+    reserve: () => reserveNextTarget(pool, directory.online, directory.ready),
+    join,
+  });
+  return { ...commands, ...createTargetQueries(repository), addBatch: batch.run, join, processNext: scheduler.processNext };
+}

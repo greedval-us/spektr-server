@@ -4,7 +4,8 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import grpc from '@grpc/grpc-js';
 import loader from '@grpc/proto-loader';
-import { createRuleCatalog } from '../src/db/rule-catalog.js';
+import { createRuleCatalog } from '../src/modules/rules/infrastructure/postgres/rule-catalog.js';
+import { rpcMetadata } from '../src/contracts/transport.js';
 import { startGrpcServer } from '../src/grpc/server.js';
 
 const protoFile = fileURLToPath(new URL('../proto/spektr/v1/telegram_sessions.proto', import.meta.url));
@@ -25,6 +26,21 @@ test('login wait metadata transports the Telegram delay without raw details', as
   assert.equal(error.code, grpc.status.RESOURCE_EXHAUSTED);
   assert.deepEqual(error.metadata.get('spektr-retry-after-seconds'), ['432']);
   assert.doesNotMatch(error.details, /private/);
+});
+
+test('only allowlisted Telegram failures have a public reason, device denial does not', async t => {
+  const client = await serve(t, { create() {
+    throw Object.assign(new Error('private'), { code: 'UNAUTHENTICATED', loginReason: 'invalid_answer' });
+  } });
+  for (const [headers, reasons] of [[metadata, ['invalid_answer']], [new grpc.Metadata(), []]]) {
+    const stream = client.createSession(headers, options());
+    const reply = once(stream, 'error');
+    stream.write(start);
+    const [error] = await reply;
+    assert.equal(error.code, grpc.status.UNAUTHENTICATED);
+    assert.deepEqual(error.metadata.get('spektr-login-reason'), reasons);
+    assert.doesNotMatch(error.details, /private/);
+  }
 });
 
 async function serve(t, handlers, clientAccess) {
@@ -210,6 +226,33 @@ test('SaveRule accepts exactly 8192 encoded bytes and rejects the next byte befo
   await save(boundary);
   await assert.rejects(save(boundary + 'x'), { code: grpc.status.RESOURCE_EXHAUSTED });
   assert.equal(query.mock.callCount(), 1);
+});
+
+test('ReplaceRule authenticates and requires unambiguous edit metadata before writing', async t => {
+  const query = t.mock.fn(async () => ({ rowCount: 1 }));
+  const client = await serve(t, { ruleCatalog: createRuleCatalog({ query }) });
+  const body = { id: '', kind: 'phrase', value: 'x', priority: 0, collectionId: '', comment: 'ю'.repeat(4086) };
+  const id = '9007199254740993';
+  const version = '9223372036854775807';
+  const headers = metadata.clone();
+  headers.set(rpcMetadata.ruleId, id);
+  headers.set(rpcMetadata.ruleVersion, version);
+  const invoke = (data, auth = headers) => new Promise((resolve, reject) => client.replaceRule(data, auth, options(),
+    (error, reply) => error ? reject(error) : resolve(reply)));
+  await assert.rejects(invoke(body, new grpc.Metadata()), { code: grpc.status.UNAUTHENTICATED });
+  await assert.rejects(invoke(body, metadata), { code: grpc.status.INVALID_ARGUMENT });
+  await assert.rejects(invoke({ ...body, id, comment: '' }), { code: grpc.status.INVALID_ARGUMENT });
+  await assert.rejects(invoke({ ...body, version, comment: '' }), { code: grpc.status.INVALID_ARGUMENT });
+  const repeated = headers.clone();
+  repeated.add(rpcMetadata.ruleId, '1');
+  await assert.rejects(invoke(body, repeated), { code: grpc.status.INVALID_ARGUMENT });
+  await assert.rejects(invoke({ ...body, comment: body.comment + 'x' }), { code: grpc.status.RESOURCE_EXHAUSTED });
+  assert.equal(query.mock.callCount(), 0);
+  await invoke(body);
+  assert.equal(query.mock.callCount(), 1);
+  const [sql, params] = query.mock.calls[0].arguments;
+  assert.match(sql, /UPDATE monitored_phrases/);
+  assert.deepEqual(params.slice(0, 2), [id, version]);
 });
 
 test('rule import authenticates, bounds each batch and reports committed rows in input order', async t => {

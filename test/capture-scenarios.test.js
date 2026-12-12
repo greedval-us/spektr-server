@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { createCapturePolicy } from '../src/capture/policy.js';
-import { createCaptureService } from '../src/capture/service.js';
-import { createMessageCollector } from '../src/collector.js';
+import { createCapturePolicy } from '../src/modules/capture/domain/policy.js';
+import { createCaptureService } from '../src/modules/capture/index.ts';
+import { createMessageCollector } from '../src/modules/matches/application/collector.js';
 import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
-import { createRuleCatalog } from '../src/db/rule-catalog.js';
+import { createRuleCatalog } from '../src/modules/rules/infrastructure/postgres/rule-catalog.js';
 
 const identity = { accountName: 'reader', userId: '9007199254740993' };
 const chat = { chatId: '-9007199254740997', title: 'Группа_100%', username: 'GroupNews', kind: 'group' };

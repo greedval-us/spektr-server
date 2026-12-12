@@ -6,9 +6,9 @@ import { RPCMessageToError } from 'teleproto/errors';
 import { createTelegramMonitor } from '../src/telegram/client.js';
 import { createRequestScheduler } from '../src/telegram/request-scheduler.js';
 import { createPool, migrate } from '../src/db/index.js';
-import { createUnreadWaitStore } from '../src/db/unread-waits.js';
-import { listSessionInfo, setSessionParticipation } from '../src/db/participation.js';
-import { reserveNextTarget } from '../src/db/join-queue.js';
+import { createUnreadWaitStore } from '../src/modules/matches/infrastructure/postgres/unread-waits.js';
+import { listSessionInfo, setSessionParticipation } from '../src/modules/sessions/infrastructure/postgres/participation.js';
+import { reserveNextTarget } from '../src/modules/targets/infrastructure/postgres/join-queue.js';
 
 for (const [errorMessage, errorCode, expectedReason] of [
   ['FROZEN_METHOD_INVALID', 420, 'account_frozen'], ['PEER_FLOOD', 400, 'restricted'],

@@ -7,7 +7,7 @@ import test from 'node:test';
 import { TelegramClient } from 'teleproto';
 import { FloodWaitError } from 'teleproto/errors';
 import { createPool, migrate } from '../src/db/index.js';
-import { createGuardedLogin } from '../src/telegram/login-guard.js';
+import { createGuardedLogin } from '../src/modules/sessions/infrastructure/telegram/login-guard.js';
 
 test('concurrent logins share a phone lease and subsequent processes respect the recorded Telegram wait', {
   skip: !process.env.TEST_DATABASE_URL && 'Set TEST_DATABASE_URL to run with PostgreSQL',

@@ -1,10 +1,10 @@
 import { listAccountNames } from '../config/index.js';
-import { listSessionInfo, setSessionParticipation } from '../db/participation.js';
-import { removeSessionData } from '../db/remove-session.js';
-import { createSessionErrorReader } from '../db/session-errors.js';
-import { createSessionService } from '../sessions/service.js';
-import { SessionCatalog } from '../sessions/files.js';
-import { createGuardedLogin } from '../telegram/login-guard.js';
+import { listSessionInfo, setSessionParticipation } from '../modules/sessions/infrastructure/postgres/participation.js';
+import { removeSessionData } from '../modules/sessions/infrastructure/postgres/remove-session.js';
+import { createSessionErrorReader } from '../modules/sessions/infrastructure/postgres/session-errors.js';
+import { createSessionService } from '../modules/sessions/index.ts';
+import { SessionCatalog } from '../modules/sessions/infrastructure/files.js';
+import { createGuardedLogin } from '../modules/sessions/infrastructure/telegram/login-guard.js';
 
 export function createSessionRuntime(pool, { directory, apiId, apiHash, monitor, memberships, cleanup, capture, recordError, worker }) {
   const sessions = createSessionService({

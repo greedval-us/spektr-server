@@ -4,7 +4,7 @@ import test from 'node:test';
 import grpc from '@grpc/grpc-js';
 import loader from '@grpc/proto-loader';
 import { startGrpcServer } from '../src/grpc/server.js';
-import { TargetBatchImporter } from '../src/targets/batch-importer.js';
+import { TargetBatchImporter } from '../src/modules/targets/application/batch-importer.ts';
 import { maxTargetBatchEntries } from '../src/config/telegram.js';
 
 const proto = fileURLToPath(new URL('../proto/spektr/v1/telegram_sessions.proto', import.meta.url));

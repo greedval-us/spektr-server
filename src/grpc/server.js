@@ -1,3 +1,4 @@
+import { cleanupReply } from './cleanup.ts';
 import { fileURLToPath } from 'node:url';
 import grpc from '@grpc/grpc-js';
 import loader from '@grpc/proto-loader';
@@ -56,8 +57,8 @@ export async function startGrpcServer({ host, port, token, handlers, credentials
     listSessions: secured(() => handlers.listSessions()),
     listSessionErrors: secured(request => handlers.listSessionErrors(request)),
     previewSessionCleanup: secured(request => handlers.cleanup.preview(request)),
-    cleanSession: secured(request => handlers.cleanup.start(request)),
-    getSessionCleanup: secured(request => handlers.cleanup.status(request)),
+    cleanSession: secured(async request => cleanupReply(await handlers.cleanup.start(request))),
+    getSessionCleanup: secured(async request => cleanupReply(await handlers.cleanup.status(request))),
     setParticipation: secured(() => { throw failure('FAILED_PRECONDITION'); }),
     setParticipationChecked: secured(request => {
       positiveId(request.expectedUserId);

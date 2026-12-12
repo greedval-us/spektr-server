@@ -1,9 +1,66 @@
+import { isOperationError } from '../src/modules/targets/domain/target.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
-import { createTargetQueue } from '../src/targets/target-queue.js';
+import { createTargetQueue } from '../src/modules/targets/application/queue-scheduler.ts';
+import { executeRemoval } from '../src/modules/targets/application/removal.ts';
+import { joinWorkerSchedule } from '../src/config/telegram.js';
+
+test('optional error properties can be omitted or undefined, malformed retry data is rejected', () => {
+  const expired = { code: 'NOT_FOUND', retryable: false };
+  assert.ok(isOperationError(expired));
+  assert.ok(isOperationError({ ...expired, retryAfterSeconds: undefined }));
+  assert.ok(isOperationError({ code: 'UNAVAILABLE', retryable: undefined }));
+  for (const retryAfterSeconds of ['10', null, NaN, Infinity]) {
+    assert.equal(isOperationError({ ...expired, retryAfterSeconds }), false);
+  }
+  assert.equal(isOperationError({ ...expired, retryable: 'false' }), false);
+});
 
 const sessions = [{ accountName: 'first', userId: '1' }, { accountName: 'second', userId: '2' }];
+
+test('retrying removals cannot starve work on another account', async () => {
+  let now = 0;
+  const due = Array(7).fill(now);
+  const events = [];
+  const processNext = createTargetQueue({
+    connectedSessions: () => sessions,
+    async processRemoval() {
+      const index = due.findIndex(deadline => deadline <= now);
+      if (index < 0) return false;
+      events.push('remove');
+      await executeRemoval({ account: 'first', telegram_user_id: '1', chat_id: '-' + (index + 1) },
+        { reschedule: async ({ delay }) => { due[index] = now + delay * 1000; } },
+        () => ({ userId: '1', async leaveGroup() { throw Object.assign(new Error(), { code: 'UNAVAILABLE' }); } }));
+      return true;
+    },
+    reconcileShared: async () => false,
+    reserve: async () => ({ id: '42', accountName: 'second', readOnly: true }),
+    join: async work => events.push(work.accountName),
+  });
+  for (let tick = 0; tick < 60; tick++) {
+    assert.equal(await processNext(), true);
+    now += joinWorkerSchedule.dispatchGapMs;
+  }
+  assert.deepEqual(events, Array(30).fill(['remove', 'second']).flat());
+});
+
+test('each busy queue gets one turn even when the previous operation failed', async () => {
+  const events = [];
+  const error = new Error('lookup failed');
+  const processNext = createTargetQueue({
+    connectedSessions: () => sessions,
+    async processRemoval() { events.push('remove'); throw error; },
+    async reconcileShared() { events.push('shared'); return true; },
+    async onMembershipsChanged() { events.push('published'); },
+    reserve: async () => ({ id: '42', accountName: 'second' }),
+    join: async () => events.push('join'),
+  });
+  await assert.rejects(processNext(), error);
+  assert.equal(await processNext(), true);
+  assert.equal(await processNext(), true);
+  assert.deepEqual(events, ['remove', 'shared', 'published', 'join']);
+});
 
 test('target removal and shared chat cleanup refresh memberships before another join is reserved', async () => {
   const events = [];

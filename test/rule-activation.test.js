@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
-import { createMessageCollector } from '../src/collector.js';
-import { createRuleCatalog } from '../src/db/rule-catalog.js';
+import { createMessageCollector } from '../src/modules/matches/application/collector.js';
+import { createRuleCatalog } from '../src/modules/rules/infrastructure/postgres/rule-catalog.js';
 import { createServices } from '../src/runtime/services.js';
 
 function transactionalPool(query) {

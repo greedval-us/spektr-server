@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { createMembershipService } from '../src/session-memberships.js';
-import { createTargetService } from '../src/targets/service.js';
+import { createMembershipService } from '../src/modules/sessions/memberships.js';
+import { createTargetService } from '../src/modules/targets/index.ts';
 
 function fixture() {
   const accountName = 'reader';
@@ -36,6 +36,17 @@ function fixture() {
   return { state, service, monitor, list: (refresh = false) => service.list({ accountName, refresh }),
     connect: () => service.connected({ accountName, userId: state.userId }) };
 }
+
+test('a membership scan never publishes dialogs from a different transport identity', async t => {
+  const { state, service, monitor, connect } = fixture();
+  t.after(() => service.stop());
+  monitor.targetAccount = () => ({ userId: '52', listMemberships: async () => [{ chatId: '-13' }] });
+  connect();
+  await setImmediate();
+  assert.equal(state.page, null);
+  assert.equal(state.wakes, 0);
+  assert.equal(service.isReadyForAssignment(monitor.connectedSessions()), false);
+});
 
 test('a single session discovers manual joins and departures with an empty queue and no UI', async t => {
   const { state, service, monitor, connect } = fixture();

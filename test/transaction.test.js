@@ -43,6 +43,30 @@ test('a connection ending without an error cannot commit a stale result', async 
   assert.deepEqual(releases, [true]);
 });
 
+test('losing the client while committing rejects the result and skips further SQL', async () => {
+  const { pool, client, queries, releases } = fixture();
+  const lost = new Error('commit not confirmed');
+  client.query = async sql => {
+    queries.push(sql);
+    if (sql === 'COMMIT') client.emit('error', lost);
+  };
+  await assert.rejects(transaction(pool, async () => 42), error => error === lost);
+  assert.deepEqual(queries, ['BEGIN', 'COMMIT']);
+  assert.deepEqual(releases, [true]);
+});
+
+test('a failed rollback discards the pooled client and preserves the operation error', async () => {
+  const { pool, client, queries, releases } = fixture();
+  const failure = new Error('action failed');
+  client.query = async sql => {
+    queries.push(sql);
+    if (sql === 'ROLLBACK') throw new Error('rollback failed');
+  };
+  await assert.rejects(transaction(pool, async () => { throw failure; }), error => error === failure);
+  assert.deepEqual(queries, ['BEGIN', 'ROLLBACK']);
+  assert.deepEqual(releases, [true]);
+});
+
 test('a healthy transaction commits or rolls back and leaves no listeners on the next checkout', async () => {
   const { pool, client, queries, releases } = fixture();
   const failure = new Error('invalid operation');
