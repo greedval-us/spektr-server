@@ -49,10 +49,11 @@ export function createSessionKeyLocks(pool) {
     }
     const state = connection;
     if (state.keys.has(key)) return null;
+    /** @type {import('pg').QueryResult<{locked: boolean}>} */
     const { rows } = await query(state,
       `SELECT pg_try_advisory_lock(${lockSql.session}) AS locked`, key);
     if (state !== connection) throw new Error('Session lock connection lost.');
-    if (!rows[0].locked) {
+    if (!rows[0]?.locked) {
       if (!state.keys.size) releaseConnection(state);
       return null;
     }

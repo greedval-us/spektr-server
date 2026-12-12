@@ -1,6 +1,7 @@
 /** @import { AccountConnection, MonitorOptions, RuntimeEntry } from './types.ts' */
 /** @import { SessionEntry } from '../modules/sessions/domain/session.ts' */
 import { logEvent } from '../shared/logger.ts';
+import { errorCode } from '../errors.js';
 import { Logger, TelegramClient } from 'teleproto';
 import { LogLevel } from 'teleproto/extensions/Logger';
 import { telegramConfig, telegramRpc } from '../config/telegram.js';
@@ -103,7 +104,7 @@ export async function startTelegram({ accounts, ...options }) {
   results.forEach((result, index) => {
     const account = accounts[index];
     if (account && result.status === 'rejected') {
-      logEvent('telegram.skipped', { accountName: account.name, code: result.reason?.code });
+      logEvent('telegram.skipped', { accountName: account.name, code: errorCode(result.reason) });
     }
   });
   if (accounts.length && results.every(result => result.status === 'rejected')) {

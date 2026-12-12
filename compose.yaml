@@ -23,6 +23,8 @@ services:
       TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
       JOIN_ATTEMPT_INTERVAL_SECONDS: ${JOIN_ATTEMPT_INTERVAL_SECONDS:-}
       RULE_REFRESH_INTERVAL_MS: ${RULE_REFRESH_INTERVAL_MS:-}
+      SESSION_SCAN_CONCURRENCY: ${SESSION_SCAN_CONCURRENCY:-}
+      SHARED_CHAT_RETRY_MS: ${SHARED_CHAT_RETRY_MS:-}
     volumes:
       - ./config:/app/config:ro
       - telegram-sessions:/app/sessions

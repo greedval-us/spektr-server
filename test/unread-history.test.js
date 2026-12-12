@@ -312,6 +312,23 @@ test('a deleted user at the end of a page does not block unread groups on this o
   assert.deepEqual(f.reads, [[utils.getPeerId(channel), 21], [utils.getPeerId(group), 11]]);
 });
 
+test('a pinned-only page restarts without pins and repeated dialog offsets end the sweep', async () => {
+  const messages = [msg(channel, 21, 600), msg(group, 11, 250)];
+  const f = fixture({ rows: [], chats: [channel, group], messages, intercept(request) {
+    if (!(request instanceof Api.messages.GetDialogs)) return;
+    const page = f.calls.length;
+    assert.ok(page <= 4, 'repeated cursors must not cause another request');
+    assert.equal(request.excludePinned, page !== 1);
+    if (page === 2) assert.ok(request.offsetPeer instanceof Api.InputPeerEmpty);
+    if (page === 3) assert.equal(request.offsetDate, 600);
+    if (page === 4) assert.equal(request.offsetDate, 250);
+    const dialog = page % 2 ? row(group, 10, 11, { pinned: page === 1 }) : row(channel, 20, 21);
+    return new Api.messages.DialogsSlice({ dialogs: [dialog], messages, users: [], chats: [channel, group], count: 5 });
+  } });
+  await f.scan(f.options);
+  assert.deepEqual(f.reads, [[utils.getPeerId(group), 11], [utils.getPeerId(channel), 21]]);
+});
+
 test('seeks over years of pre-join history while preserving messages in the second of joining', async () => {
   const f = fixture({ chats: [channel], rows: [row(channel, 0, 1000)],
     messages: Array.from({ length: 1000 }, (_, i) => msg(channel, i + 1, i < 998 ? 1 : 500)) });

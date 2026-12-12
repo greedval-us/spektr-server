@@ -34,7 +34,7 @@ service TelegramSessions {
   // Name-only deletion is retained for compatibility and always fails closed.
   rpc DeleteSession(ConnectSessionRequest) returns (DeleteSessionResult) { option deprecated = true; }
   rpc DeleteSessionChecked(DeleteSessionRequest) returns (DeleteSessionResult);
-  rpc ListSessions(EmptyRequest) returns (SessionList);
+  rpc ListSessions(SessionListRequest) returns (SessionList);
   rpc ListSessionErrors(ListSessionErrorsRequest) returns (SessionErrorPage);
   rpc AddTarget(AddTargetRequest) returns (JoinTargetInfo);
   rpc AddTargets(AddTargetsRequest) returns (AddTargetsReply);
@@ -54,7 +54,8 @@ service TelegramSessions {
   rpc SetChatCapture(ChatCaptureRequest) returns (EmptyRequest);
   rpc SetParticipation(ParticipationRequest) returns (SessionInfo) { option deprecated = true; }
   rpc SetParticipationChecked(ParticipationRequest) returns (SessionInfo);
-  rpc PreviewSessionCleanup(ConnectSessionRequest) returns (CleanupPreview);
+  rpc PreviewSessionCleanup(ConnectSessionRequest) returns (CleanupPreview) { option deprecated = true; }
+  rpc PreviewSessionCleanupChecked(CleanupPreviewRequest) returns (CleanupPreview);
   rpc CleanSession(CleanSessionRequest) returns (CleanupProgress);
   rpc GetSessionCleanup(CleanupStatusRequest) returns (CleanupProgress);
 }
@@ -124,6 +125,12 @@ message CleanSessionRequest {
 message CleanupStatusRequest {
   string account_name = 1;
   string job_id = 2;
+  optional string expected_user_id = 3;
+}
+
+message CleanupPreviewRequest {
+  string account_name = 1;
+  string expected_user_id = 2;
 }
 
 message CleanupPreview {
@@ -134,6 +141,7 @@ message CleanupPreview {
   uint32 channels = 5;
   uint32 private_chats = 6;
   uint32 owned = 7;
+  string user_id = 8;
 }
 
 message CleanupProgress {
@@ -163,8 +171,15 @@ message SessionInfo {
   optional string revision = 6;
 }
 
+message SessionListRequest {
+  // Omit for legacy full reads, send an empty string to request the first version.
+  optional string known_version = 1;
+}
+
 message SessionList {
   repeated SessionInfo sessions = 1;
+  // When equal to known_version, reuse that snapshot, even if it was empty.
+  optional string version = 2;
 }
 
 message ListSessionErrorsRequest {

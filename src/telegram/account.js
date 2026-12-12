@@ -4,7 +4,7 @@ import { createDialogCleanup } from '../modules/sessions/infrastructure/telegram
 import { readMembershipDetails } from '../modules/sessions/infrastructure/telegram/membership-details.js';
 import { leaveGroup } from '../modules/targets/infrastructure/telegram/leave-group.js';
 import { createTargetMembership } from '../modules/targets/infrastructure/telegram/targets.js';
-import { readDialogMemberships } from './dialog-membership.js';
+import { hasDialogMembership, readDialogMemberships } from './dialog-membership.js';
 
 /** @param {ActiveEntry} entry @param {AccountContext} context */
 export function createAccountAdapter(entry, { signal, requireActive, active, onMembershipChange }) {
@@ -32,6 +32,8 @@ export function createAccountAdapter(entry, { signal, requireActive, active, onM
     leaveGroup: (chatId, beforeLeave) => leaveGroup(client, requireActive, invoke, chatId, beforeLeave),
     /** @param {string} chatId */
     getMembershipDetails: chatId => readMembershipDetails(client, invoke, chatId),
+    /** @param {string} chatId */
+    hasMembership: chatId => hasDialogMembership(client, requireActive, chatId),
     listMemberships: () => readDialogMemberships(client, requireActive),
   };
 }

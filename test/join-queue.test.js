@@ -187,7 +187,7 @@ databaseTest('idle distribution reconciles shared chats, keeps creators and assi
   const scanBeforeExit = await store.identify('alpha', '17');
   const monitor = { connectedSessions: () => sessions, targetAccount(name) {
     return { userId: sessions.find(s => s.accountName === name).userId,
-      listMemberships: async () => groups.filter(g => live[name].has(g.chatId)),
+      hasMembership: async chatId => live[name].has(chatId),
       async leaveGroup(id, confirm) {
         if (!live[name].has(id)) return 'absent';
         if (name === 'beta' && id === '-71') return 'owner';
@@ -219,7 +219,8 @@ databaseTest('an offline keeper or failed Telegram verification preserves both s
   let online = [members[1]], attempts = 0, exits = 0;
   const monitor = { connectedSessions: () => online, targetAccount(name) {
     return { userId: members.find(s => s.accountName === name).userId,
-      async listMemberships() {
+      async hasMembership(id) {
+        assert.equal(id, chat.chatId);
         attempts++;
         throw Object.assign(new Error('Wait'), { code: 'RESOURCE_EXHAUSTED', retryable: true, retryAfterSeconds: 300 });
       },
@@ -229,10 +230,15 @@ databaseTest('an offline keeper or failed Telegram verification preserves both s
         return 'left';
       } };
   } };
-  const queue = createTargetService({ pool, monitor });
+  const sharedChatRetryMs = 175_432;
+  const queue = createTargetService({ pool, monitor, sharedChatRetryMs });
   assert.equal(await queue.processNext(), false);
   online = members;
+  const { rows: [{ started }] } = await pool.query('SELECT now() AS started');
   await assert.rejects(queue.processNext(), { code: 'RESOURCE_EXHAUSTED' });
+  assert.equal((await pool.query(`SELECT account FROM telegram_memberships
+    WHERE conflict_retry_at - $2 * interval '1 millisecond' BETWEEN $1::timestamptz AND now()`,
+  [started, sharedChatRetryMs])).rowCount, 2);
   assert.equal(await queue.processNext(), false);
   assert.equal(attempts, 1);
   assert.equal(exits, 0);
@@ -255,7 +261,7 @@ databaseTest('a changed keeper during an absent member check cannot take over a 
     connectedSessions: () => members,
     targetAccount(name) {
       if (name === 'second') return { userId: '12', leaveGroup: async () => 'absent' };
-      return { userId: keeperId, async listMemberships() { keeperId = '99'; return [chat]; } };
+      return { userId: keeperId, async hasMembership(id) { keeperId = '99'; return id === chat.chatId; } };
     },
   };
   await createTargetService({ pool, monitor }).processNext();

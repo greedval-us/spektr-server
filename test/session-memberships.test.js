@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { createMembershipService } from '../src/modules/sessions/memberships.js';
+import { MembershipSync } from '../src/modules/sessions/application/membership-sync.ts';
 import { createTargetService } from '../src/modules/targets/index.ts';
 
 function fixture() {
@@ -265,6 +266,48 @@ test('cleanup cannot bypass a flood wait when refreshing memberships', async () 
   state.time += 120_000;
   assert.equal(await service.refreshAfterCleanup('reader', state.userId), true);
   await service.stop();
+});
+
+test('a cancelled change timer cannot supersede the cleanup refresh or publish after stop', async () => {
+  const gate = Promise.withResolvers();
+  let timer;
+  let reads = 0, published = 0, cancellations = 0;
+  const sync = new MembershipSync({
+    userId: '51', accountName: 'reader', isOnline: () => true, now: () => 0,
+    monitor: { targetAccount: () => ({ userId: '51', listMemberships() { reads++; return gate.promise; } }) },
+    store: { async identify() {}, async replace() { published++; return true; } },
+    schedule(delay, run) { timer = run; return () => { cancellations++; }; },
+  });
+  sync.notify();
+  const refresh = sync.refreshAfterCleanup();
+  await setImmediate();
+  assert.equal(cancellations, 1);
+  timer();
+  assert.equal(sync.ensureFresh(true), false);
+  await setImmediate();
+  assert.equal(reads, 1);
+  const stopped = sync.stop();
+  assert.equal(sync.stop(), stopped);
+  gate.resolve([]);
+  assert.equal(await refresh, false);
+  await stopped;
+  assert.equal(published, 0);
+  assert.equal(sync.ensureFresh(), false);
+});
+
+test('stopped membership state never reports a fresh assignment after publishing', async () => {
+  const sync = new MembershipSync({
+    userId: '51', accountName: 'reader', isOnline: () => true, now: () => 0,
+    monitor: { targetAccount: () => ({ userId: '51', listMemberships: async () => [] }) },
+    store: { async identify() {}, async replace() { return true; } },
+    schedule() { assert.fail('stopped sessions must not schedule timers'); },
+  });
+  assert.equal(sync.ensureFresh(), false);
+  await setImmediate();
+  assert.equal(sync.ensureFresh(), true);
+  await sync.stop();
+  assert.equal(sync.ensureFresh(), false);
+  sync.notify();
 });
 
 test('assignment waits for every current identity and retries stale or failed snapshots only when due', async () => {

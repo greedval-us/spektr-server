@@ -3,6 +3,7 @@
 // a needs_invite row has an exact peer ID and can only be covered by this scan.
 /** @param {import('pg').PoolClient} client @param {string} accountName @param {string} userId */
 export async function coverLinklessTargets(client, accountName, userId) {
+  /** @type {import('pg').QueryResult<{id: string, chat_id: string}>} */
   const { rows } = await client.query(`
     SELECT t.id, t.chat_id FROM telegram_join_targets t
     JOIN telegram_memberships m ON m.chat_id = t.chat_id AND m.account = $1

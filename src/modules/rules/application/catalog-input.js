@@ -1,4 +1,5 @@
 // @ts-check
+import { isCatalogText, canonicalName } from '../../../contracts/text.js';
 import { failure } from '../../../errors.js';
 import { positiveId } from '../../../request-validation.js';
 import { isRulePriority } from '../../../validation.js';
@@ -11,13 +12,13 @@ export function optionalId(id) {
 
 /** @param {unknown} value */
 function text(value) {
-  if (typeof value !== 'string' || value.includes('\0') || !value.isWellFormed()) throw failure('INVALID_ARGUMENT');
+  if (!isCatalogText(value)) throw failure('INVALID_ARGUMENT');
   return value;
 }
 
 /** @param {unknown} value */
 export function catalogName(value) {
-  const trimmed = text(value).trim().normalize('NFC');
+  const trimmed = canonicalName(text(value));
   if (!trimmed) throw failure('INVALID_ARGUMENT');
   return trimmed;
 }

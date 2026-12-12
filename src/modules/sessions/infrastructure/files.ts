@@ -4,7 +4,8 @@ import type { SessionIdentity } from '../domain/session.ts';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { lstat, readFile, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { listAccountNames, removingSessionSuffix, sessionSuffix } from '../../../config/index.js';
+import { telegramConfig } from '../../../config/telegram.js';
+import { listSessionFiles, removingSessionSuffix, sessionSuffix } from '../../../config/index.js';
 import { writeNewSecret } from '../../../config/secrets.js';
 import { failure } from '../../../errors.js';
 
@@ -50,12 +51,14 @@ async function snapshot(path: string, accountName: string, previous?: Revision):
 export class SessionCatalog {
   readonly #directory: string;
   readonly #listInfo: ListInfo;
+  readonly #scanConcurrency: number;
   readonly #pending = new Map<string, Promise<{ sessions: SessionInfo[] }>>();
   #offline = new Map<string, Revision>();
 
-  constructor(directory: string, listInfo: ListInfo) {
+  constructor(directory: string, listInfo: ListInfo, scanConcurrency: number = telegramConfig.maxConcurrentSessionReads) {
     this.#directory = directory;
     this.#listInfo = listInfo;
+    this.#scanConcurrency = scanConcurrency;
   }
 
   list(online: SessionIdentity[]) {
@@ -73,17 +76,25 @@ export class SessionCatalog {
   }
 
   async #read(online: SessionIdentity[]) {
-    const names = await listAccountNames(this.#directory, 'all');
+    const { saved, removing } = await listSessionFiles(this.#directory);
+    const names = [...new Set([...saved, ...removing])];
     const connected = new Set(online.map(item => item.accountName));
     const next = new Map<string, Revision>();
     const previous = this.#offline;
-    await Promise.all(names.map(async name => {
-      if (connected.has(name)) return;
-      const cached = previous.get(name);
-      const saved = await snapshot(join(this.#directory, name + removingSessionSuffix), name, cached)
-        ?? await snapshot(join(this.#directory, name + sessionSuffix), name, cached);
-      if (saved) next.set(name, { stamp: saved.stamp, revision: saved.revision });
-    }));
+    const remaining = names.values();
+    const scan = async () => {
+      for (const name of remaining) {
+        if (connected.has(name)) continue;
+        const pending = removing.has(name);
+        const read = (suffix: string) => snapshot(join(this.#directory, name + suffix), name, previous.get(name));
+        // A rename between readdir and lstat can move the session to the other path.
+        const file = await read(pending ? removingSessionSuffix : sessionSuffix)
+          ?? await read(pending ? sessionSuffix : removingSessionSuffix);
+        if (file) next.set(name, { stamp: file.stamp, revision: file.revision });
+      }
+    };
+    const workers = Math.min(names.length, this.#scanConcurrency);
+    await Promise.all(Array.from({ length: workers }, scan));
     this.#offline = next;
     const existing = names.filter(name => connected.has(name) || next.has(name));
     const rows = await this.#listInfo(existing, online);

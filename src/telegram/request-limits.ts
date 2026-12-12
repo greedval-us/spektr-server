@@ -1,5 +1,5 @@
 import { logEvent } from '../shared/logger.ts';
-import type { UnreadWaitStore } from '../modules/matches/ports/history.ts';
+import type { Restriction, UnreadWaitStore } from '../modules/matches/ports/history.ts';
 import { effectiveFloodWaitSeconds } from './flood-wait.js';
 import { floodWait, GroupOperationError, safeError } from './group-errors.js';
 import { deniedReason, rememberRestriction, restrictionFor, shouldRefreshRestrictions, type Restrictions } from './method-policy.ts';
@@ -68,7 +68,7 @@ export function createRequestLimits(waits: UnreadWaitStore) {
     async function applyFailure(method: string, error: unknown): Promise<{ failure: unknown; retryAt?: string }> {
       const restriction = restrictionFor(method, error);
       if (restriction) {
-        const pending: Restrictions = unpersisted.get(userId) ?? new Map();
+        const pending = unpersisted.get(userId) ?? new Map<string, Restriction['reason']>();
         rememberRestriction(pending, restriction.method, restriction.reason);
         unpersisted.set(userId, pending);
         if (!await persistRestrictions()) {

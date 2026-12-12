@@ -25,19 +25,23 @@ export default [
     },
   },
   {
-    files: [
-      'src/modules/targets/infrastructure/postgres-targets.ts',
-      'src/modules/targets/infrastructure/postgres/{target-*,target-removals/request}.ts',
-      'src/modules/targets/{application/batch-importer,domain/removal-policy}.ts',
-      'src/modules/capture/{application/cache,domain/policy}.ts',
-      'src/modules/rules/{domain/russian-words,infrastructure/postgres/rule-page}.ts',
-      'src/modules/sessions/infrastructure/session-registry.ts',
-      'src/grpc/session-handlers.ts',
+    files: ['src/**/*.{js,cjs,ts}'],
+    // TypeScript resolves these compatibility re-exports to the same-name .ts sources.
+    ignores: [
+      'src/modules/sessions/{memberships,application/cleanup,application/cleanup-execution,infrastructure/files}.js',
+      'src/modules/sessions/infrastructure/postgres/remove-session.js',
+      'src/modules/targets/infrastructure/postgres/{join-queue,target-removals/reconciliation}.js',
     ],
-    languageOptions: { parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname } },
+    languageOptions: {
+      parser: ts.parser,
+      parserOptions: { project: true, tsconfigRootDir: import.meta.dirname },
+    },
+    plugins: { '@typescript-eslint': ts.plugin },
     rules: {
       '@typescript-eslint/no-unsafe-assignment': 'error',
       '@typescript-eslint/no-unsafe-return': 'error',
+      '@typescript-eslint/no-unsafe-member-access': 'error',
+      '@typescript-eslint/no-floating-promises': 'error',
     },
   },
   {

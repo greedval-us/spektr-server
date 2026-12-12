@@ -23,11 +23,13 @@ import { createTargetHandlers } from './target-handlers.ts';
 import { createSessionRuntime } from './sessions.js';
 import { createMonitoringRefresh } from './monitoring-refresh.js';
 
+/** @typedef {Awaited<ReturnType<typeof import('../config/index.js').loadConfig>>} ServerConfig */
+
 /** @param {import('pg').Pool} pool
- * @param {Pick<Awaited<ReturnType<typeof import('../config/index.js').loadConfig>>,
- * 'directory' | 'apiId' | 'apiHash' | 'matchRules' | 'joinInterval' | 'refreshInterval'>} config */
+ * @param {Pick<ServerConfig, 'directory' | 'apiId' | 'apiHash' | 'matchRules' | 'joinInterval' | 'refreshInterval'> &
+ * Partial<Pick<ServerConfig, 'sessionScanConcurrency' | 'sharedChatRetryMs'>>} config */
 export function createServices(pool, { directory, apiId, apiHash, matchRules,
-  joinInterval = joinAttemptIntervalSeconds, refreshInterval }) {
+  joinInterval = joinAttemptIntervalSeconds, refreshInterval, sessionScanConcurrency, sharedChatRetryMs }) {
   const recordError = createTelegramErrorRecorder(pool);
   const capture = createCaptureService(pool);
   const collector = createMessageCollector({
@@ -50,6 +52,7 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
   });
   const targets = createTargetService({
     joinAttemptIntervalSeconds: joinInterval,
+    sharedChatRetryMs,
     onMembershipsChanged: capture.refresh,
     refreshSessionMemberships: memberships.connected,
     pool, monitor, isReadyForAssignment: memberships.isReadyForAssignment,
@@ -59,7 +62,7 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
   const cleanupStore = createCleanupStore(pool);
   const cleanup = createCleanupService({ monitor, store: cleanupStore, refreshMemberships: memberships.refreshAfterCleanup });
   const { sessions, listSessions, listSessionErrors } = createSessionRuntime(pool, {
-    directory, apiId, apiHash, monitor, memberships, cleanup, capture, recordError, worker,
+    directory, apiId, apiHash, sessionScanConcurrency, monitor, memberships, cleanup, capture, recordError, worker,
   });
   const handlers = {
     ...sessions,

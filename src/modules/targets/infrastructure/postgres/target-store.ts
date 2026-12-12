@@ -6,7 +6,7 @@ import { lockKeys } from '../../../../db/lock-keys.js';
 import { telegramPages } from '../../../../config/telegram.js';
 import { failure } from '../../../../errors.js';
 import { positiveId } from '../../../../request-validation.js';
-import { clearance } from './join-queue.js';
+import { clearance } from '../../../../db/join-clearance.js';
 import { transaction } from '../../../../db/pool.js';
 import { transactionOnClient } from '../../../../db/transaction-on-client.ts';
 import { withSessionLocks, type SqlConnection as Connection, type LockedConnection } from '../../../../db/session-locks.ts';

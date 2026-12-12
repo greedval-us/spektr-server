@@ -13,29 +13,31 @@ import { RuleIndexManager } from '../../rules/application/rule-index-manager.ts'
  */
 export function createMessageCollector({ saveMessage, capture, ...source }) {
   const index = new RuleIndexManager(source);
-  /** @type {Promise<void> | undefined} */
+  /** @type {{update: Promise<void>, settled: Promise<void>} | undefined} */
   let applying;
 
   return {
     hasRules: () => Boolean(applying) || index.ruleCount > 0,
     refreshRules: index.refresh,
     /** @param {RuleAdditions} [changes] */
-    async rulesChanged(changes) {
+    rulesChanged(changes) {
       const update = index.refresh(changes);
-      applying = update;
-      try {
-        await update;
-      } catch {
-        // The database already committed. A failed refresh must not invite a duplicate write.
+      if (applying?.update === update) return applying.settled;
+      // The write already committed. Share its handled result with waiting deliveries
+      // so a failed reload leaves the previous snapshot usable by every caller.
+      const settled = update.catch(() => {
         logEvent('rules.refresh.failed');
-      } finally {
-        if (applying === update) applying = undefined;
-      }
+      }).finally(() => {
+        if (applying?.update === update) applying = undefined;
+      });
+      applying = { update, settled };
+      return settled;
     },
 
     /** @param {IncomingMessage} message */
     async receive(message) {
-      while (applying) await applying;
+      // Another commit may have started while we waited, including after a failure.
+      while (applying) await applying.settled;
       const matchRules = index.active;
       if (!matchRules) return;
       const matches = capture ? capture.match(message, matchRules) : matchRules(message);

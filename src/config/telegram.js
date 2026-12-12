@@ -6,6 +6,7 @@ export { telegramPages, matchKinds, maxMatchViewIds, maxTargetBatchEntries, maxR
 export const telegramConfig = Object.freeze({
   connectionRetries: 3,
   maxConcurrentRestores: 2,
+  maxConcurrentSessionReads: 16,
   loginTimeoutMs: transportLimits.loginTimeoutMs,
   loginLeaseGraceSeconds: 30,
   defaultFloodWaitSeconds: 60,
@@ -43,6 +44,7 @@ export const removalRetry = Object.freeze({
 
 export const joinWorkerSchedule = Object.freeze({
   reservationSeconds: 60,
+  sharedChatRetryMs: 60_000,
   pollMs: 5_000,
   busyPollMs: 1_000,
   dispatchGapMs: 10_000,

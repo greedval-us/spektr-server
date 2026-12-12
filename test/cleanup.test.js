@@ -114,7 +114,7 @@ function setup() {
 
 test('confirmation is bound to the previewed account, membership snapshot and expiry; repeats share one job', async () => {
   const t = setup();
-  const plan = await t.service.preview({ accountName: 'work' });
+  const plan = await t.service.preview({ accountName: 'work', expectedUserId: '13' });
   assert.equal(plan.total, 2);
   assert.equal(plan.owned, 1);
   await assert.rejects(t.service.start({ ...plan, accountName: 'other' }), { code: 'FAILED_PRECONDITION' });
@@ -131,17 +131,17 @@ test('confirmation is bound to the previewed account, membership snapshot and ex
   assert.deepEqual(t.records, [['1','removed'], ['-2','blocked']]);
   assert.deepEqual(result.live.map(d => d.peerId), ['-2','3']);
   assert.equal(t.refreshed(), 1);
-  const expired = await t.service.preview({ accountName: 'work' });
+  const expired = await t.service.preview({ accountName: 'work', expectedUserId: '13' });
   t.expire();
   await assert.rejects(t.service.start(expired), { code: 'FAILED_PRECONDITION' });
-  const next = await t.service.preview({ accountName: 'work' });
+  const next = await t.service.preview({ accountName: 'work', expectedUserId: '13' });
   t.changeUser();
   await assert.rejects(t.service.start(next), { code: 'FAILED_PRECONDITION' });
 });
 
 test('Telegram flood wait stops immediately and reports the remaining wait instead of a clean result', async () => {
   const t = setup();
-  const plan = await t.service.preview({ accountName: 'work' });
+  const plan = await t.service.preview({ accountName: 'work', expectedUserId: '13' });
   t.cleanup.remove = async () => { throw Object.assign(new Error('private RPC data'), { code: 'RESOURCE_EXHAUSTED', retryAfterSeconds: 88 }); };
   await t.service.start(plan);
   await t.finished;
@@ -158,12 +158,12 @@ test('Telegram flood wait stops immediately and reports the remaining wait inste
   const legacy = { reason: 'Обновите список групп.' };
   assert.deepEqual(cleanupReply(legacy), legacy);
   assert.deepEqual(t.records, []);
-  await assert.rejects(t.service.preview({ accountName: 'work' }), { code: 'RESOURCE_EXHAUSTED' });
+  await assert.rejects(t.service.preview({ accountName: 'work', expectedUserId: '13' }), { code: 'RESOURCE_EXHAUSTED' });
 });
 
 test('cleanup uses the shared Telegram delay when the server omits the wait duration', async () => {
   const t = setup();
-  const plan = await t.service.preview({ accountName: 'work' });
+  const plan = await t.service.preview({ accountName: 'work', expectedUserId: '13' });
   t.cleanup.remove = async () => { throw Object.assign(new Error(), { code: 'RESOURCE_EXHAUSTED' }); };
   await t.service.start(plan);
   await t.finished;
@@ -175,7 +175,7 @@ test('cleanup skips changed dialog types and records a permanent failure without
   const t = setup();
   t.source.set('3', { peerId: '3', kind: 'private', topId: 8 });
   t.source.set('4', { peerId: '4', kind: 'private', topId: 9 });
-  const plan = await t.service.preview({ accountName: 'work' });
+  const plan = await t.service.preview({ accountName: 'work', expectedUserId: '13' });
   t.source.set('3', { peerId: '3', kind: 'group', topId: 8 });
   t.source.delete('4');
   const attempted = [];
@@ -199,6 +199,31 @@ test('queued cleanups use the same recovery and preview guard as running cleanup
       recover: async account => { assert.equal(account, 'work'); checks++; },
     },
   });
-  await assert.rejects(cleanup.preview({ accountName: 'work' }), { code: 'ALREADY_EXISTS' });
+  await assert.rejects(cleanup.preview({ accountName: 'work', expectedUserId: '1' }), { code: 'ALREADY_EXISTS' });
   assert.equal(checks, 1);
+});
+
+test('cleanup rejects a reused name before reading dialogs, including while a preview is pending', async () => {
+  const t = setup();
+  const selected = { accountName: 'work', expectedUserId: '13' };
+  const pending = t.service.preview(selected);
+  await assert.rejects(t.service.preview({ ...selected, expectedUserId: '11' }), { code: 'ABORTED' });
+  assert.equal((await pending).userId, '13');
+  t.changeUser();
+  t.cleanup.list = assert.fail;
+  await assert.rejects(t.service.preview(selected), { code: 'ABORTED' });
+  await assert.rejects(t.service.preview({ accountName: 'work' }), { code: 'INVALID_ARGUMENT' });
+  assert.equal(t.leases(), 0);
+});
+
+test('cleanup status rejects replacement accounts even when the session changes while reading', async () => {
+  const t = setup();
+  const request = { accountName: 'work', expectedUserId: '13' };
+  assert.equal((await t.service.status(request)).status, 'idle');
+  const pending = t.service.status(request);
+  t.changeUser();
+  await assert.rejects(pending, { code: 'ABORTED' });
+  await assert.rejects(t.service.status(request), { code: 'ABORTED' });
+  await assert.rejects(t.service.status({ ...request, expectedUserId: '' }), { code: 'INVALID_ARGUMENT' });
+  assert.equal((await t.service.status({ accountName: 'work' })).status, 'idle');
 });

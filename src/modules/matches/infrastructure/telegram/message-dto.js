@@ -21,7 +21,10 @@ function isoDate(seconds) {
   return seconds == null ? null : new Date(seconds * 1000).toISOString();
 }
 
-/** @param {Api.TypePeer | null | undefined} peer @param {Api.Message['chat'] | Api.Message['sender']} entity */
+/**
+ * @param {Api.TypePeer | null | undefined} peer @param {Api.Message['chat'] | Api.Message['sender']} entity
+ * @returns {'user' | 'group' | 'supergroup' | 'channel' | 'channel_or_supergroup' | null}
+ */
 function peerKind(peer, entity) {
   if (peer instanceof Api.PeerUser) return 'user';
   if (peer instanceof Api.PeerChat) return 'group';
@@ -89,30 +92,50 @@ function captureForward(forward) {
   };
 }
 
+// Use only the entities attached to the update. The async getters can fetch from Telegram.
+/** @param {Api.Message} message @param {string} chatId */
+function captureChat({ chat, peerId }, chatId) {
+  return {
+    id: chatId,
+    kind: peerKind(peerId, chat),
+    title: chat && 'title' in chat ? chat.title ?? null : null,
+    username: username(chat),
+  };
+}
+
+/** @param {Api.Message} message @param {string | null} senderId */
+function captureSender({ sender, fromId, post, peerId }, senderId) {
+  const peer = fromId ?? (post ? peerId : null);
+  const kind = peerKind(peer, sender);
+  if (!kind) return null;
+  return {
+    id: kind === 'user' ? senderId : markedPeerId(peer),
+    kind,
+    firstName: sender && 'firstName' in sender ? sender.firstName ?? null : null,
+    lastName: sender && 'lastName' in sender ? sender.lastName ?? null : null,
+    title: sender && 'title' in sender ? sender.title ?? null : null,
+    username: username(sender),
+    isBot: sender instanceof Api.User ? Boolean(sender.bot) : null,
+  };
+}
+
+/** @param {Api.Message['reactions']} reactions */
+function captureReactions(reactions) {
+  return reactions?.results?.map(({ reaction, count }) => ({
+    type: tlType(reaction.className, 'Reaction'),
+    emoji: 'emoticon' in reaction ? reaction.emoticon ?? null : null,
+    documentId: 'documentId' in reaction ? decimal(reaction.documentId) : null,
+    count,
+  })) ?? null;
+}
+
 /** @param {Api.Message} message @param {string} chatId @param {string | null} senderId */
 export function captureMessageDetails(message, chatId, senderId) {
-  // These getters read entities attached to the update. Their async counterparts can fetch from Telegram.
-  const { chat, sender } = message;
-  const senderPeer = message.fromId ?? (message.post ? message.peerId : null);
-  const senderKind = peerKind(senderPeer, sender);
   const reply = captureReply(message.replyTo);
   return {
-    version: 1,
-    chat: {
-      id: chatId,
-      kind: peerKind(message.peerId, chat),
-      title: chat && 'title' in chat ? chat.title ?? null : null,
-      username: username(chat),
-    },
-    sender: senderKind ? {
-      id: senderKind === 'user' ? senderId : markedPeerId(senderPeer),
-      kind: senderKind,
-      firstName: sender && 'firstName' in sender ? sender.firstName ?? null : null,
-      lastName: sender && 'lastName' in sender ? sender.lastName ?? null : null,
-      title: sender && 'title' in sender ? sender.title ?? null : null,
-      username: username(sender),
-      isBot: sender instanceof Api.User ? Boolean(sender.bot) : null,
-    } : null,
+    version: /** @type {const} */ (1),
+    chat: captureChat(message, chatId),
+    sender: captureSender(message, senderId),
     postAuthor: message.postAuthor ?? null,
     editedAt: isoDate(message.editDate),
     topicId: reply?.forumTopic ? reply.topMessageId ?? reply.messageId : null,
@@ -124,12 +147,7 @@ export function captureMessageDetails(message, chatId, senderId) {
     viaBotId: decimal(message.viaBotId),
     views: message.views ?? null,
     forwards: message.forwards ?? null,
-    reactions: message.reactions?.results?.map(({ reaction, count }) => ({
-      type: tlType(reaction.className, 'Reaction'),
-      emoji: 'emoticon' in reaction ? reaction.emoticon ?? null : null,
-      documentId: 'documentId' in reaction ? decimal(reaction.documentId) : null,
-      count,
-    })) ?? null,
+    reactions: captureReactions(message.reactions),
     replyCount: message.replies?.replies ?? null,
     ttlSeconds: message.ttlPeriod ?? null,
     outgoing: Boolean(message.out),

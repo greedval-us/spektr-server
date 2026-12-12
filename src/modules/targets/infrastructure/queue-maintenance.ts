@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import { telegramConfig } from '../../../config/telegram.js';
+import { joinWorkerSchedule } from '../../../config/telegram.js';
 import { withNextRemoval } from './postgres/target-removals.js';
 import { withNextSharedChat } from './postgres/shared-chats.ts';
 import { executeRemoval } from '../application/removal.ts';
@@ -15,9 +15,10 @@ export async function processTargetRemoval(pool: Pool, monitor: TelegramMonitor)
     executeRemoval(job, store, name => monitor.targetAccount(name, signal)));
 }
 
-export async function reconcileSharedChat(pool: Pool, monitor: TelegramMonitor, online: Session[]) {
+export async function reconcileSharedChat(pool: Pool, monitor: TelegramMonitor, online: Session[],
+  retryMs: number = joinWorkerSchedule.sharedChatRetryMs) {
   try {
-    return await withNextSharedChat(pool, online, telegramConfig.membershipFreshnessMs,
+    return await withNextSharedChat(pool, online, retryMs,
       (job: SharedChat, store: SharedChatStore, signal: AbortSignal) =>
         resolveSharedChat(job, store, name => monitor.targetAccount(name, signal)));
   } catch (error) {

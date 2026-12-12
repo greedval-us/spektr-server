@@ -9,6 +9,7 @@ import { createGuardedLogin } from '../modules/sessions/infrastructure/telegram/
 /** @param {import('pg').Pool} pool
  * @param {{
  *   directory: string, apiId: number | undefined, apiHash: string | undefined,
+ *   sessionScanConcurrency?: number | undefined,
  *   monitor: import('../telegram/types.ts').TelegramMonitor,
  *   memberships: ReturnType<typeof import('../modules/sessions/memberships.js').createMembershipService>,
  *   cleanup: ReturnType<typeof import('../modules/sessions/application/cleanup.js').createCleanupService>,
@@ -16,7 +17,8 @@ import { createGuardedLogin } from '../modules/sessions/infrastructure/telegram/
  *   recordError: ReturnType<typeof import('../modules/sessions/infrastructure/postgres/telegram-errors.js').createTelegramErrorRecorder>,
  *   worker: Pick<ReturnType<typeof import('../modules/targets/application/join-worker.js').createJoinWorker>, 'wake'>
  * }} options */
-export function createSessionRuntime(pool, { directory, apiId, apiHash, monitor, memberships, cleanup, capture, recordError, worker }) {
+export function createSessionRuntime(pool, { directory, apiId, apiHash, sessionScanConcurrency,
+  monitor, memberships, cleanup, capture, recordError, worker }) {
   const sessions = createSessionService({
     withRemovalLock: monitor.withRemovalLock,
     directory, ...(apiId && apiHash ? { apiId, apiHash } : {}),
@@ -44,7 +46,8 @@ export function createSessionRuntime(pool, { directory, apiId, apiHash, monitor,
       return connected;
     },
   });
-  const sessionCatalog = new SessionCatalog(directory, (names, online) => listSessionInfo(pool, names, online));
+  const sessionCatalog = new SessionCatalog(directory, (names, online) => listSessionInfo(pool, names, online),
+    sessionScanConcurrency);
   return {
     sessions,
     listSessionErrors: createSessionErrorReader(pool, {

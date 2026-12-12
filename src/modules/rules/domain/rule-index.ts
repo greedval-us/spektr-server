@@ -79,6 +79,7 @@ export class RuleIndex {
     let offsets;
     const matches = [];
     for (const [{ rule }, range] of [...hits].sort(this.#order)) {
+      if (rule.priority < minPriority) continue;
       if (collectionId != null && rule.collectionId !== collectionId) continue;
       if (allowsRule && !allowsRule(rule)) continue;
       let matchedText = rule.value;

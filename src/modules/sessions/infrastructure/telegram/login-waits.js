@@ -64,9 +64,10 @@ export class LoginWaitStore {
       WHERE telegram_login_guards.next_at <= clock_timestamp()`, [key, attempt, leaseSeconds]);
     if (!rowCount) {
       /** @type {{rows: {attempt_id:string | null, seconds:string}[]}} */
-      const { rows: [state] } = await this.#query(`
+      const { rows } = await this.#query(`
         SELECT attempt_id, ceil(extract(epoch FROM next_at - clock_timestamp())) AS seconds
         FROM telegram_login_guards WHERE phone_key = $1`, [key]);
+      const state = rows[0];
       return { wait: state?.attempt_id === null ? Number(state.seconds) : 0 };
     }
     return { attempt };

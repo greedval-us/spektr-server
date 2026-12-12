@@ -1,9 +1,9 @@
 import { failure } from '../../../errors.js';
 import { isOperationError, type Session } from '../domain/target.ts';
-import type { DepartureAccount } from '../ports/accounts.ts';
+import type { SharedChatAccount } from '../ports/accounts.ts';
 import type { SharedChat, SharedChatStore } from '../ports/maintenance.ts';
 
-type AccountLookup = (name: string) => DepartureAccount;
+type AccountLookup = (name: string) => SharedChatAccount;
 
 function checkedAccounts(targetAccount: AccountLookup, store: SharedChatStore) {
   function current(member: Session) {
@@ -12,7 +12,7 @@ function checkedAccounts(targetAccount: AccountLookup, store: SharedChatStore) {
     return session;
   }
 
-  async function run<T>(member: Session, action: (account: DepartureAccount) => Promise<T>): Promise<T> {
+  async function run<T>(member: Session, action: (account: SharedChatAccount) => Promise<T>): Promise<T> {
     try {
       return await action(current(member));
     } catch (error) {
@@ -30,11 +30,11 @@ export async function resolveSharedChat({ chatId, pair }: SharedChat, store: Sha
   const accounts = checkedAccounts(targetAccount, store);
 
   async function verifyKeeper(keeper: Session, extra: Session) {
-    const groups = await accounts.run(keeper, session => session.listMemberships());
+    const member = await accounts.run(keeper, session => session.hasMembership(chatId));
     // Either session may have been replaced during the Telegram request.
     accounts.current(keeper);
     accounts.current(extra);
-    return groups.some(group => group.chatId === chatId);
+    return member;
   }
 
   async function leave(keeper: Session, extra: Session) {

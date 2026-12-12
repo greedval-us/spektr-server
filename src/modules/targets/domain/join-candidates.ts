@@ -1,0 +1,47 @@
+import { targetStatus } from '../../../contracts/targets.js';
+import type { JoinWork, TargetRow } from './target.ts';
+
+export type EligibleAccount = {
+  accountName: string;
+  acceptsJoins: boolean;
+  atCapacity: boolean;
+  restricted: boolean;
+  paced: boolean;
+};
+type QueueStatus = typeof targetStatus;
+export type DueTarget = Pick<TargetRow, 'id' | 'account'> & {
+  status: QueueStatus['pending' | 'assigned' | 'joining' | 'awaitingApproval'];
+};
+
+// Keep the load order supplied by the repository. Pacing a writer must not
+// silently turn a paused reader into a substitute writer.
+export class JoinCandidates {
+  readonly approvalAccounts: readonly string[];
+  readonly joinAccounts: readonly string[];
+  readonly #reader: string | undefined;
+
+  constructor(eligible: readonly EligibleAccount[]) {
+    this.approvalAccounts = eligible.map(a => a.accountName);
+    const readers = eligible.filter(a => !a.atCapacity && !a.restricted);
+    const writers = readers.filter(a => a.acceptsJoins);
+    this.joinAccounts = writers.filter(a => !a.paced).map(a => a.accountName);
+    this.#reader = writers.length ? undefined : readers[0]?.accountName;
+  }
+
+  get canCheckNewTargets() {
+    return this.joinAccounts.length > 0 || this.#reader !== undefined;
+  }
+
+  assign({ id, account, status }: DueTarget): JoinWork | null {
+    if (status === targetStatus.awaitingApproval) {
+      if (!account || !this.approvalAccounts.includes(account)) return null;
+      return { id, accountName: account, previousAccount: account, readOnly: true };
+    }
+    // Only an unstarted assignment can move to another session.
+    const retained = account !== null && this.joinAccounts.includes(account);
+    if (status === targetStatus.joining && !retained) return null;
+    const accountName = retained ? account : this.joinAccounts[0] ?? this.#reader;
+    if (!accountName) return null;
+    return { id, accountName, previousAccount: account, readOnly: this.joinAccounts.length === 0 };
+  }
+}

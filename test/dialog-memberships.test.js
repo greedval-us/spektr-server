@@ -1,7 +1,44 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Api, TelegramClient, utils } from 'teleproto';
-import { readDialogMemberships } from '../src/telegram/dialog-membership.js';
+import { hasDialogMembership, readDialogMemberships } from '../src/telegram/dialog-membership.js';
+
+test('a single membership check stops the iterator at the first verified chat', async () => {
+  let closed = false;
+  const client = {
+    async *iterDialogs(options) {
+      assert.deepEqual(options, { ignoreMigrated: true, includeCommunities: true });
+      try {
+        yield { entity: new Api.User({ id: 21n }) };
+        yield { entity: new Api.Chat({ id: 21n }) };
+        assert.fail('a verified match does not require another page');
+      } finally {
+        closed = true;
+      }
+    },
+  };
+  assert.equal(await hasDialogMembership(client, () => {}, '-21'), true);
+  assert.equal(closed, true);
+});
+
+test('absence requires a complete scan and propagates a wait or a lost account', async () => {
+  let wait = false;
+  const client = {
+    async *iterDialogs() {
+      yield { entity: new Api.Chat({ id: 21n, left: true }) };
+      yield { entity: new Api.Channel({ id: 21n }) };
+      if (wait) throw Object.assign(new Error(), { errorMessage: 'FLOOD_WAIT_300' });
+    },
+  };
+  assert.equal(await hasDialogMembership(client, () => {}, '-21'), false);
+  wait = true;
+  await assert.rejects(hasDialogMembership(client, () => {}, '-21'), { code: 'RESOURCE_EXHAUSTED', retryAfterSeconds: 300 });
+  let active = true;
+  await assert.rejects(hasDialogMembership(client, () => {
+    if (!active) throw new Error('disconnected');
+    active = false;
+  }, '-10021'), { code: 'UNAVAILABLE' });
+});
 
 test('reads all dialog pages including archived groups and channels with no public username', async () => {
   const group = new Api.Chat({ id: 21n, title: 'Existing group' });
