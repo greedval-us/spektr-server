@@ -24,7 +24,8 @@ export function startUnreadReader({ userId, waits, scan, isActive, processMessag
       }
       running = run().finally(() => {
         running = undefined;
-        arm(Math.max(earliest, Date.now() + (wakeRequested ? schedule.minimumSweepGapMs : schedule.sweepMs)));
+        // Successful scans already include the minimum gap. Errors have their own retry deadline.
+        arm(wakeRequested ? earliest : Math.max(earliest, Date.now() + schedule.sweepMs));
         wakeRequested = false;
       });
     }, Math.min(2_147_483_647, Math.max(0, at - Date.now())));

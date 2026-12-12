@@ -27,11 +27,27 @@ function waitError(seconds) {
 export function createRequestLimits(waits) {
   // Pending writes follow the Telegram identity across connections to this monitor.
   const unpersisted = new Map();
+  const pendingWaits = new Map();
 
   return function forAccount(userId) {
     let blockedUntil = 0;
     let restored = false;
     const restrictions = new Map();
+
+    async function persistWait() {
+      const until = pendingWaits.get(userId);
+      if (!until) return;
+      blockedUntil = Math.max(blockedUntil, until);
+      const seconds = Math.ceil((until - Date.now()) / 1000);
+      try {
+        const stored = seconds > 0 ? await waits.postpone(userId, seconds) : undefined;
+        if (stored) blockedUntil = Math.max(blockedUntil, Date.now() + stored.remainingMs);
+        if (pendingWaits.get(userId) === until) pendingWaits.delete(userId);
+        return stored?.retryAt;
+      } catch {
+        console.warn('Не удалось сохранить паузу Telegram. Повторим запись при следующем запросе.');
+      }
+    }
 
     async function persistRestrictions() {
       const pending = unpersisted.get(userId);
@@ -48,10 +64,11 @@ export function createRequestLimits(waits) {
     }
 
     async function check(method) {
+      if (pendingWaits.has(userId)) await persistWait();
       await persistRestrictions();
       if (!restored) {
         const remaining = await waits.remaining(userId);
-        blockedUntil = Date.now() + remaining;
+        blockedUntil = Math.max(blockedUntil, Date.now() + remaining);
       }
       if (!restored || joinMethods.has(method) || cleanupMethods.has(method)) {
         // Another session of this identity can observe a restriction while we are online.
@@ -80,18 +97,9 @@ export function createRequestLimits(waits) {
       const flood = floodWait(error);
       if (!flood) return { failure: error };
       const seconds = effectiveFloodWaitSeconds(flood);
-      blockedUntil = Date.now() + seconds * 1000;
-      let retryAt = new Date(blockedUntil).toISOString();
-      try {
-        const stored = await waits.postpone(userId, seconds);
-        if (stored) {
-          retryAt = stored.retryAt;
-          // Use the database's remaining duration to respect an existing longer wait across different clocks.
-          blockedUntil = Math.max(blockedUntil, Date.now() + stored.remainingMs);
-        }
-      } catch {
-        console.warn('Не удалось сохранить паузу Telegram. Она действует до перезапуска сервера.');
-      }
+      const until = Math.max(pendingWaits.get(userId) ?? 0, Date.now() + seconds * 1000);
+      pendingWaits.set(userId, until);
+      const retryAt = await persistWait() ?? new Date(blockedUntil).toISOString();
       return { failure: waitError(seconds), retryAt };
     }
 

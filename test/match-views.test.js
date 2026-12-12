@@ -94,6 +94,43 @@ test('counts unseen captures per viewer and marks only delivered capture IDs', {
     assert.deepEqual(await views.mark(reader, { ids: oldIds }), { count: '1' });
     assert.deepEqual((await pool.query('SELECT 1 FROM match_views WHERE captured_message_id = ANY($1::bigint[])', [oldIds])).rows, []);
     assert.deepEqual(await feed.list({ search: 'sensitive' }), { items: [], collections: [], nextBeforeId: '' });
+    await t.test('a newly restricted source invalidates previously counted replies across readers', async () => {
+      const otherProcess = createMatchViews(pool);
+      assert.deepEqual(await otherProcess.count(reader), { count: '1' });
+      const visible = { ...message, account: 'archive', chatId: '-10099', messageId: '50',
+        details: { reply: { messageId: '49' } } };
+      await saveMatches(pool, visible, reasons);
+      assert.deepEqual(await views.count(reader), { count: '2' });
+      await pool.query(`INSERT INTO captured_messages(account,chat_id,message_id,body,sent_at,message_details)
+        VALUES ('archive', -10099, 49, 'protected', now(), '{"ttlSeconds":10}')`);
+      assert.deepEqual(await views.count(reader), { count: '1' });
+      await pool.query(`UPDATE captured_messages SET message_details = '{}' WHERE message_id = 49`);
+      assert.deepEqual(await views.count(reader), { count: '2' });
+      assert.deepEqual(await otherProcess.count(reader), { count: '2' });
+      const id = (await feed.list({}, reader)).items[0].id;
+      assert.deepEqual(await otherProcess.mark(reader, { ids: [id, id] }), { count: '1' });
+      assert.deepEqual(await views.count(reader), { count: '1' });
+      assert.deepEqual(await views.count(otherReader), { count: '1' });
+    });
+    await t.test('a late first match under the cached watermark and a marked suffix both count exactly once', async () => {
+      await pool.query(`INSERT INTO message_matches(captured_message_id,kind,value,priority)
+        VALUES ($1, 'phrase', 'late match', 1)`, [unmatched.id]);
+      assert.deepEqual(await views.count(reader), { count: '2' });
+      await saveMatches(pool, { ...message, messageId: '51' }, reasons);
+      const newest = (await feed.list({}, reader)).items[0].id;
+      assert.deepEqual(await views.mark(reader, { ids: [newest, unmatched.id] }), { count: '1' });
+      assert.deepEqual(await views.count(reader), { count: '1' });
+      assert.deepEqual(await views.count(otherReader), { count: '3' });
+    });
+    await t.test('moving a reason beyond the cached watermark invalidates the old prefix and advances the tail', async () => {
+      const { rows: [destination] } = await pool.query(`
+        INSERT INTO captured_messages(account, chat_id, message_id, body, sent_at)
+        VALUES ('first', -8, 90, 'New destination', now()) RETURNING id`);
+      await pool.query('UPDATE message_matches SET captured_message_id = $1 WHERE captured_message_id = $2',
+        [destination.id, unmatched.id]);
+      assert.deepEqual(await views.count(reader), { count: '2' });
+      assert.deepEqual(await views.count(otherReader), { count: '3' });
+    });
   } finally {
     await pool.end();
     await admin.query(`DROP SCHEMA ${schema} CASCADE`);

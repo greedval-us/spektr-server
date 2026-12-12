@@ -9,7 +9,7 @@ const scenarios = `
 export async function listCaptureScenarios(pool) {
   const { rows: [catalog] } = await pool.query(`
     SELECT coalesce((SELECT json_agg(s ORDER BY s.name, s.id) FROM (${scenarios}) s), '[]') AS scenarios,
-      coalesce((SELECT json_agg(json_build_object('id', id::text, 'name', name) ORDER BY name, id)
+      coalesce((SELECT json_agg(json_build_object('id', id::text, 'name', name, 'version', version::text) ORDER BY name, id)
         FROM rule_collections), '[]') AS collections`);
   return catalog;
 }
@@ -42,7 +42,9 @@ export async function removeScenario(db, { id, version }) {
     if (!result.rowCount) return staleRevision(db, id);
     return { result: {}, accounts: [] };
   } catch (error) {
-    if (error.code === '23503') throw failure('FAILED_PRECONDITION');
+    if (['23503', '23001'].includes(error.code) && error.constraint === 'chat_capture_settings_scenario_id_fkey') {
+      throw failure('FAILED_PRECONDITION');
+    }
     throw error;
   }
 }

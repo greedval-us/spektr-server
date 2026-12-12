@@ -2,6 +2,25 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compileRules } from '../src/rules/index.js';
 
+test('suffixes, overlaps, mixed case and whole Russian stems preserve catalog order and evidence', () => {
+  const raw = ['he', 'she', 'hers', 'искра', '👩‍💻', 'café', 'искра'].map((value, i) =>
+    ({ kind: 'phrase', value, priority: i, ruleId: String(i + 1), collectionId: i < 6 ? '1' : '2' }));
+  const match = compileRules(raw, { combineDuplicates: true });
+  const message = { text: 'İ 👩‍💻 uSHErs Cafe\u0301 Искрами искра' };
+  assert.deepEqual(match(message).map(m => m.matchedText), ['HE', 'SHE', 'HErs', 'Искрами', '👩‍💻', 'Cafe\u0301', 'Искрами']);
+  assert.deepEqual(match(message, () => true, '2').map(m => m.ruleId), ['7']);
+  assert.deepEqual(match(message, r => r.priority > 1, '1').map(m => m.ruleId), ['3', '4', '5', '6']);
+  assert.deepEqual(match({ text: 'суперискра Искрами' })[0].matchedText, 'искра');
+});
+
+test('unrelated rules are not visited by the capture predicate', () => {
+  const raw = Array.from({ length: 5000 }, (_, i) => ({ kind: 'sender', value: String(i + 1), priority: 1 }));
+  const match = compileRules([...raw, { kind: 'phrase', value: 'demo', priority: 2 }]);
+  const visited = [];
+  match({ text: 'other', senderId: '321' }, rule => visited.push(rule.value));
+  assert.deepEqual(visited, ['321']);
+});
+
 test('matches all literal substrings in configuration order and returns trimmed rules', () => {
   const match = compileRules([
     { kind: 'phrase', value: '  Café  ', priority: 0 },

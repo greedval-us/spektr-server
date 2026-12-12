@@ -147,15 +147,15 @@ test('unread count, visible IDs and feed use the same authenticated viewer for e
 
 test('catalog RPCs require access and preserve rule IDs and collection membership', async t => {
   const senderId = '9007199254740997';
-  const edit = { kind: 'sender', value: senderId, priority: 12, collectionId: '8', comment: 'Контакт' };
+  const edit = { id: senderId, version: '9007199254740999', kind: 'sender', value: senderId, priority: 12, collectionId: '8', comment: 'Контакт' };
   const ruleCatalog = {};
-  const page = { rules: [{ ...edit, id: senderId, enabled: true }], total: 1, collections: [{ id: '8', name: 'Город' }] };
+  const page = { rules: [{ ...edit, enabled: true }], total: 1, collections: [{ id: '8', name: 'Город', version: '7' }] };
   const calls = [
     ['listRules', { offset: 0, limit: 10, collectionId: '8' }, page],
     ['saveRule', edit, {}],
-    ['deleteRule', { kind: 'sender', id: senderId }, {}],
-    ['saveCollection', { id: '8', name: 'Город' }, {}],
-    ['deleteCollection', { id: '8' }, {}],
+    ['deleteRule', { kind: 'sender', id: senderId, version: edit.version }, {}],
+    ['saveCollection', page.collections[0], {}],
+    ['deleteCollection', { id: '8', version: '7' }, {}],
   ];
   for (const [name, expected, reply] of calls) {
     ruleCatalog[name] = t.mock.fn(async input => {
@@ -187,11 +187,12 @@ test('SaveRule accepts exactly 8192 encoded bytes and rejects the next byte befo
 
 test('rule import authenticates, bounds each batch and reports committed rows in input order', async t => {
   const inserted = new Set();
-  const query = t.mock.fn(async (_sql, [value]) => {
-    if (inserted.has(value)) throw Object.assign(new Error(), { code: '23505' });
-    if (value === '13') throw new Error('private storage detail');
-    inserted.add(value);
-    return { rowCount: 1 };
+  const query = t.mock.fn(async (_sql, [payload]) => {
+    const batch = JSON.parse(payload);
+    if (batch.some(rule => rule.value === '13')) throw new Error('private storage detail');
+    const previous = inserted.size;
+    for (const { value } of batch) inserted.add(value);
+    return { rows: [{ added: inserted.size - previous }] };
   });
   const client = await serve(t, { ruleCatalog: createRuleCatalog({ query }) });
   const send = (rules, headers = metadata) => new Promise((resolve, reject) => client.importRules(
@@ -211,7 +212,8 @@ test('rule import authenticates, bounds each batch and reports committed rows in
     assert.doesNotMatch(error.details, /private/);
     return true;
   });
-  assert.deepEqual([...inserted], [first.value, '8']);
+  assert.deepEqual([...inserted], [first.value]);
+  assert.equal(query.mock.callCount(), 3, 'do not replay a batch after an unknown storage failure');
 });
 
 test('deletion authenticates the client and returns the transfer summary', async t => {

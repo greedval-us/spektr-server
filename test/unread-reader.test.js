@@ -31,6 +31,20 @@ test('an early timer waits for the retry deadline without losing the scheduled s
   } finally { await reader.stop(); }
 });
 
+test('an ordinary failure uses the retry interval even when successful sweeps are spaced further apart', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  t.mock.method(console, 'warn', () => {});
+  const scan = t.mock.fn(async () => { throw new Error('temporarily unavailable'); });
+  const reader = startUnreadReader({ userId: '5', waits: { remaining: async () => 0 },
+    isActive: () => true, scan, schedule: { ...schedule, minimumSweepGapMs: 60_000 } });
+  t.after(reader.stop);
+  t.mock.timers.tick(0);
+  await flush();
+  t.mock.timers.tick(schedule.retryMs);
+  await flush();
+  assert.equal(scan.mock.callCount(), 2);
+});
+
 test('a paused reader preserves the inbox and resumes on a later wake', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   let enabled = false;

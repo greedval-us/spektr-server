@@ -8,18 +8,23 @@ message RulePageRequest {
   string collection_id = 3;
 }
 
+// Leave id and version empty on create. Edits and deletes must include
+// the exact version shown to the operator. ABORTED requires a fresh read.
 message RuleCollection {
   string id = 1;
   string name = 2;
+  string version = 3;
 }
 
 message CollectionKey {
   string id = 1;
+  string version = 2;
 }
 
 message RuleKey {
   string id = 1;
   string kind = 2;
+  string version = 3;
 }
 
 message SaveRuleRequest {
@@ -29,6 +34,7 @@ message SaveRuleRequest {
   int32 priority = 4;
   string comment = 5;
   string collection_id = 6;
+  string version = 7;
 }
 
 // Create up to 100 rules in order. The normal RPC byte limit also applies.
@@ -53,6 +59,7 @@ message CatalogRule {
   string comment = 5;
   string collection_id = 6;
   bool enabled = 7;
+  string version = 8;
 }
 
 message RulePage {

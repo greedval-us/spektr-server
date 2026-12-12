@@ -1,3 +1,4 @@
+import { createPhraseIndex } from './phrase-index.js';
 import { isPositiveId, isRulePriority, MAX_RULE_PRIORITY } from '../validation.js';
 
 const fields = new Set(['kind', 'value', 'priority']);
@@ -30,26 +31,40 @@ function originalOffsets(source) {
   return { starts, ends };
 }
 
-function phraseSearch(source) {
-  const body = phraseKey(source);
-  const positional = body.length === source.length && body === source.toLowerCase();
-  let offsets;
-  let words;
-  return (key, stem) => {
-    let start = body.indexOf(key);
-    let length = key.length;
-    if (stem) {
-      words ??= [...body.matchAll(/(?<![\p{L}\p{N}\p{M}_])[а-яё]{4,}(?![\p{L}\p{N}\p{M}_])/gu)];
-      const word = words.find(match => match[0].startsWith(stem));
-      if (word && (start < 0 || word.index <= start)) {
-        start = word.index;
-        length = word[0].length;
+function createIndex(entries) {
+  const senders = Map.groupBy(entries.filter(entry => entry.rule.kind === 'sender'), entry => entry.key);
+  const phrases = entries.filter(entry => entry.rule.kind === 'phrase');
+  const search = phrases.length && createPhraseIndex(phrases);
+  const highest = new Map();
+  for (const { rule } of phrases) {
+    highest.set(rule.collectionId, Math.max(highest.get(rule.collectionId) ?? -1, rule.priority));
+  }
+  return (message, allowsRule, collectionId, minPriority = 0) => {
+    const readText = search && (collectionId == null || highest.get(collectionId) >= minPriority);
+    const source = readText ? message.text || message.caption || '' : '';
+    const body = phraseKey(source);
+    let offsets;
+    const hits = body ? search(body) : new Map();
+    for (const entry of senders.get(message.senderId) ?? []) hits.set(entry, null);
+    if (!hits.size) return [];
+    const positional = body.length === source.length && body === source.toLowerCase();
+    const matches = [];
+    for (const [entry, range] of [...hits].sort(([a], [b]) => a.order - b.order)) {
+      const { rule } = entry;
+      if (collectionId != null && rule.collectionId !== collectionId) continue;
+      if (allowsRule && !allowsRule(rule)) continue;
+      let matchedText = message.senderId;
+      if (range) {
+        const { start, end } = range;
+        if (positional) matchedText = source.slice(start, end);
+        else {
+          offsets ??= originalOffsets(source);
+          matchedText = source.slice(offsets.starts[start], offsets.ends[end - 1]);
+        }
       }
+      matches.push({ ...rule, matchedText });
     }
-    if (start < 0) return null;
-    if (positional) return source.slice(start, start + length);
-    offsets ??= originalOffsets(source);
-    return source.slice(offsets.starts[start], offsets.ends[start + length - 1]);
+    return matches;
   };
 }
 
@@ -101,7 +116,7 @@ function compileEntries(rawRules, combineDuplicates) {
       continue;
     }
     if (anonymous) seen[kind].set(key, rule);
-    compiled.push({ key, rule, stem: kind === 'phrase' ? russianStem(key) : null });
+    compiled.push({ order: index, key, rule, stem: kind === 'phrase' ? russianStem(key) : null });
   }
   return compiled;
 }
@@ -113,18 +128,5 @@ function compileEntries(rawRules, combineDuplicates) {
  */
 export function compileRules(rawRules, { combineDuplicates = false } = {}) {
   const compiled = compileEntries(rawRules, combineDuplicates);
-  function matchRules(message, allowsRule) {
-    let findPhrase;
-    const matches = [];
-    for (const { key, rule, stem } of compiled) {
-      if (allowsRule && !allowsRule(rule)) continue;
-      if (rule.kind === 'phrase') findPhrase ??= phraseSearch(message.text || message.caption || '');
-      const matchedText = rule.kind === 'phrase' ? findPhrase(key, stem) : message.senderId;
-      if (rule.kind === 'sender' ? matchedText === key : matchedText !== null) {
-        matches.push({ ...rule, matchedText });
-      }
-    }
-    return matches;
-  }
-  return Object.assign(matchRules, { ruleCount: compiled.length });
+  return Object.assign(createIndex(compiled), { ruleCount: compiled.length });
 }

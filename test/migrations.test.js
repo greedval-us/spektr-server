@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createPool, migrate } from '../src/db/index.js';
-import { loadStoredRules } from '../src/db/rules.js';
+import { loadStoredRules, readRuleRevision } from '../src/db/rules.js';
 import { compileRules } from '../src/rules/index.js';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
@@ -22,6 +22,7 @@ test('PostgreSQL creates the monitoring schema in an empty database', {
     await migrate(pool);
     await migrate(pool);
     assert.equal(await loadStoredRules(pool), null);
+    assert.equal(await readRuleRevision(pool), null);
 
     const logs = await pool.query(`
       INSERT INTO server_logs (level, event, message, account)
@@ -139,9 +140,16 @@ test('PostgreSQL creates the monitoring schema in an empty database', {
     });
 
     await t.test('disabled database rules suppress the file fallback', async () => {
+      const before = await readRuleRevision(pool);
       const fallback = [{ kind: 'phrase', value: 'Перекрыто движение', priority: 20 }];
       await pool.query('UPDATE monitored_phrases SET enabled = false');
+      const disabled = await readRuleRevision(pool);
+      assert.notEqual(disabled, before);
       await pool.query('DELETE FROM monitored_telegram_users');
+      const deleted = await readRuleRevision(pool);
+      assert.notEqual(deleted, disabled);
+      await pool.query("INSERT INTO rule_collections (name, name_key) VALUES ('Sample', 'sample')");
+      assert.notEqual(await readRuleRevision(pool), deleted);
       assert.deepEqual(await loadStoredRules(pool), []);
 
       await pool.query('DELETE FROM monitored_phrases');

@@ -8,6 +8,57 @@ import { createTargetService } from '../src/db/targets.js';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
+test('large independent transfers use a bounded query count while respecting active workers', {
+  skip: !databaseUrl && 'Set TEST_DATABASE_URL to run the batched session transfer test',
+}, async t => {
+  const schema = 'spektr_batch_' + randomUUID().replaceAll('-', '');
+  const admin = createPool(databaseUrl);
+  t.after(() => admin.end());
+  await admin.query('CREATE SCHEMA ' + schema);
+  const url = new URL(databaseUrl);
+  url.searchParams.set('options', '-c search_path=' + schema);
+  const pool = createPool(url.toString());
+  try {
+    await migrate(pool);
+    const chats = Array.from({ length: 500 }, (_, i) => ({
+      chatId: String(-1 - i), title: 'Group ' + i, username: i % 2 ? '' : 'public' + i, kind: 'group',
+    }));
+    await pool.query("INSERT INTO telegram_accounts(account, telegram_user_id) VALUES ('retired', 1)");
+    await createMembershipStore(pool).replace('retired', '1', chats);
+    const { rows: [first] } = await pool.query(`
+      INSERT INTO telegram_join_targets(account, target_kind, target_value, chat_id, status)
+      SELECT 'retired', 'username', username, chat_id, 'joined'
+      FROM telegram_memberships WHERE username <> '' RETURNING id`);
+    const worker = await pool.connect();
+    try {
+      await worker.query("SELECT pg_advisory_lock(hashtextextended(current_schema() || ':spektr-target:' || $1, 0))", [first.id]);
+      await assert.rejects(removeSessionData(pool, 'retired', []), { code: 'ABORTED' });
+      assert.equal((await pool.query("SELECT 1 FROM telegram_memberships WHERE account='retired'")).rowCount, 500);
+    } finally {
+      await worker.query('SELECT pg_advisory_unlock_all()');
+      worker.release();
+    }
+    const client = await pool.connect();
+    const queries = t.mock.method(client, 'query');
+    try {
+      const result = await removeSessionData({ connect: async () => client }, 'retired', []);
+      assert.deepEqual(result, { queuedCount: 250, coveredCount: 0, needsInviteCount: 250 });
+      assert.ok(queries.mock.callCount() < 30, 'the number of queries must not grow per transferred chat');
+    } finally {
+      queries.mock.restore();
+    }
+    const transferred = await pool.query(`
+      SELECT chat_id, title, status, target_value FROM telegram_join_targets WHERE account IS NULL ORDER BY chat_id DESC`);
+    assert.deepEqual(transferred.rows, chats.map(chat => ({
+      chat_id: chat.chatId, title: chat.title, status: chat.username ? 'pending' : 'needs_invite',
+      target_value: chat.username || chat.chatId,
+    })));
+  } finally {
+    await pool.end();
+    await admin.query('DROP SCHEMA ' + schema + ' CASCADE');
+  }
+});
+
 test('deleting a session transfers each outstanding chat or reference exactly once', {
   skip: !databaseUrl && 'Set TEST_DATABASE_URL to run the session removal test',
 }, async () => {

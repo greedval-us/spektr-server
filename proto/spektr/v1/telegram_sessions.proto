@@ -6,6 +6,8 @@ import "rules.proto";
 import "matches.proto";
 
 service TelegramSessions {
+  // Check access without enumerating stored sessions or their chats.
+  rpc Ping(EmptyRequest) returns (EmptyRequest);
   rpc ListMatches(MatchFeedRequest) returns (MatchFeedPage);
   rpc GetMatchUnreadCount(EmptyRequest) returns (MatchUnreadCount);
   rpc MarkMatchesViewed(MatchViewRequest) returns (MatchUnreadCount);
@@ -23,6 +25,7 @@ service TelegramSessions {
   rpc ListSessions(EmptyRequest) returns (SessionList);
   rpc ListSessionErrors(ListSessionErrorsRequest) returns (SessionErrorPage);
   rpc AddTarget(AddTargetRequest) returns (JoinTargetInfo);
+  rpc AddTargets(AddTargetsRequest) returns (AddTargetsReply);
   rpc DeleteTarget(DeleteTargetRequest) returns (DeleteTargetResult);
   rpc RetryTarget(TargetIdRequest) returns (JoinTargetInfo);
   rpc ListTargets(ListTargetsRequest) returns (TargetList);
@@ -165,6 +168,20 @@ message AddTargetRequest {
   // At most 256 UTF-16 code units, measured before trimming.
   string reference = 1;
   bool refresh_memberships = 2;
+}
+
+// At most 100 references per request, subject to the normal RPC byte limit.
+message AddTargetsRequest {
+  repeated string references = 1;
+  // Request a fresh snapshot for the first valid reference of the whole import.
+  bool refresh_memberships = 2;
+}
+
+message AddTargetsReply {
+  // In request order. An empty ID denotes an invalid reference.
+  repeated string target_ids = 1;
+  // On interruption, only completed rows precede the failing reference.
+  string error_code = 2;
 }
 
 message ListTargetsRequest {

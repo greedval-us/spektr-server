@@ -1,4 +1,5 @@
 import { transaction } from './pool.js';
+import { lockTransferTargets, transferIndependentChats } from './chat-transfer.js';
 import { coverTarget, reopenDepartedTarget } from './target-coverage.js';
 import { chatsForTransfer, isCovered, isScheduled, planTransfer } from '../sessions/chat-transfer.js';
 import { failure } from '../errors.js';
@@ -17,19 +18,6 @@ async function recordCoverage(client, row, chatId, sessionNames) {
   const observed = await coverTarget(client, row, { chatId, sessionNames });
   if (observed) return 'coveredCount';
   return row.status === 'needs_invite' ? 'needsInviteCount' : 'queuedCount';
-}
-
-async function lockTransferTargets(client, { chat_id: chatId, username }) {
-  const known = await client.query(`SELECT * FROM telegram_join_targets
-    WHERE chat_id = $1 OR (target_kind = 'username' AND target_value = $2)
-    ORDER BY id FOR UPDATE`, [chatId, username]);
-  // A worker may have released its row lock to talk to Telegram. It retains this
-  // advisory lock through the write of the result, including on another account.
-  const busy = await client.query(`SELECT 1 FROM unnest($1::bigint[]) ids(id)
-    WHERE NOT pg_try_advisory_xact_lock(hashtextextended(current_schema() || ':spektr-target:' || id::text, 0))
-    LIMIT 1`, [known.rows.map(row => row.id)]);
-  if (busy.rowCount) throw failure('ABORTED');
-  return known.rows;
 }
 
 async function prepareCandidates(client, chatId, known, sessionNames) {
@@ -92,7 +80,7 @@ async function applyTransfer(client, row, { chat_id: chatId, title }, linklessOw
 }
 
 async function transferChat(client, chat, sessionNames) {
-  const known = await lockTransferTargets(client, chat);
+  const known = await lockTransferTargets(client, [chat.chat_id], [chat.username]);
   const prepared = await prepareCandidates(client, chat.chat_id, known, sessionNames);
   if (prepared.covered) return 'coveredCount';
   const publicNameTaken = known.some(row => row.target_kind === 'username' && row.target_value === chat.username &&
@@ -143,7 +131,8 @@ export function removeSessionData(pool, accountName, remainingSessionNames = nul
       AND context->>'userId' IS NULL`, [accountName]);
 
     const counts = { queuedCount: 0, coveredCount: 0, needsInviteCount: 0 };
-    for (const chat of chats) counts[await transferChat(client, chat, sessionNames)]++;
+    const remaining = await transferIndependentChats(client, [...chats], counts);
+    for (const chat of remaining) counts[await transferChat(client, chat, sessionNames)]++;
     // A previously unresolved @username may already have been matched to its
     // chat above. Count and reconcile only the remaining independent references.
     const unresolved = await client.query('SELECT * FROM telegram_join_targets WHERE id = ANY($1::bigint[]) AND chat_id IS NULL',

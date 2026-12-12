@@ -1,9 +1,18 @@
 import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { compileRules } from '../rules/index.js';
 import { networkDefaults, readPort } from './network.js';
-import { telegramConfig } from './telegram.js';
+import { joinAttemptIntervalSeconds, telegramConfig } from './telegram.js';
 
 export const ruleRefreshIntervalMs = 30_000;
+
+function interval(env, name, fallback) {
+  const raw = env[name];
+  if (raw == null || raw === '') return fallback;
+  if (!/^[1-9]\d*$/.test(raw) || Number(raw) > 2_147_483_647) {
+    throw new Error(`${name} должен быть целым числом от 1 до 2147483647`);
+  }
+  return Number(raw);
+}
 
 export function telegramCredentials(env) {
   const apiId = Number(env.TELEGRAM_API_ID);
@@ -55,6 +64,8 @@ export async function listAccountNames(directory, state = 'saved') {
 }
 
 export async function loadConfig(env) {
+  const joinInterval = interval(env, 'JOIN_ATTEMPT_INTERVAL_SECONDS', joinAttemptIntervalSeconds);
+  const refreshInterval = interval(env, 'RULE_REFRESH_INTERVAL_MS', ruleRefreshIntervalMs);
   const port = readPort(env, 'PORT', networkDefaults.httpPort);
   const host = env.HOST || networkDefaults.host;
   let rulesFile = env.RULES_FILE || './config/rules.json';
@@ -77,5 +88,5 @@ export async function loadConfig(env) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const accounts = await listAccountNames(directory);
   const credentials = env.TELEGRAM_API_ID || env.TELEGRAM_API_HASH ? telegramCredentials(env) : {};
-  return { host, port, accounts, directory, matchRules, ...credentials };
+  return { host, port, accounts, directory, matchRules, joinInterval, refreshInterval, ...credentials };
 }

@@ -16,7 +16,9 @@ export function createCapturePolicy(rows) {
       if (chat?.paused || channel?.paused) return null;
       if (!chat && !channel) return matchRules(message);
       // A comment can be observed via both its group and the linked channel.
-      return matchRules(message, rule => allows(chat, rule) && allows(channel, rule));
+      if (chat && channel && chat.collectionId !== channel.collectionId) return [];
+      return matchRules(message, rule => allows(chat, rule) && allows(channel, rule),
+        chat?.collectionId ?? channel?.collectionId, Math.max(chat?.minPriority ?? 0, channel?.minPriority ?? 0));
     },
   };
 }

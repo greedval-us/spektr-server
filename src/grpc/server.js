@@ -4,6 +4,7 @@ import loader from '@grpc/proto-loader';
 import { grpcLimits } from '../config/network.js';
 import { telegramConfig } from '../config/telegram.js';
 import { createLoginStreams } from './session-login.js';
+import { addTargetBatch } from './target-import.js';
 import { participationError, requireAuthorization, unary, validField } from './rpc.js';
 
 function loadProtocol(filename, options) {
@@ -22,7 +23,7 @@ export async function startGrpcServer({ host, port, token, handlers, credentials
   function secured(invoke, formatError) {
     return unary(async call => {
       const viewer = await authorize(call);
-      return invoke(call.request, viewer);
+      return invoke(call.request, viewer, call);
     }, formatError);
   }
 
@@ -32,6 +33,7 @@ export async function startGrpcServer({ host, port, token, handlers, credentials
     });
   }
   server.addService(TelegramSessions.service, {
+    ping: secured(() => ({})),
     listMatches: secured((request, viewer) => handlers.matchFeed.list(request, viewer)),
     getMatchUnreadCount: secured((_request, viewer) => handlers.matchViews.count(viewer)),
     markMatchesViewed: secured(({ ids = [] }, viewer) => handlers.matchViews.mark(viewer, { ids })),
@@ -62,6 +64,8 @@ export async function startGrpcServer({ host, port, token, handlers, credentials
     getChatCapture: secured(request => handlers.capture.get(request)),
     setChatCapture: secured(request => handlers.capture.assign(request)),
     addTarget: secured(request => handlers.targets.add(request)),
+    addTargets: secured((request, _viewer, call) =>
+      addTargetBatch(request, handlers.targets.add, () => call.cancelled)),
     retryTarget: secured(request => handlers.targets.retry(request)),
     deleteTarget: secured(request => {
       const { id, expectedAccountName, expectedChatId } = request;

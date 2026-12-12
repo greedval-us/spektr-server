@@ -76,6 +76,35 @@ test('a generic flood records the locally enforced fallback deadline when persis
   assert.deepEqual(record.mock.calls.map(call => call.arguments), [[method, error, new Date(1_060_000).toISOString()]]);
 });
 
+test('a pending flood deadline survives reconnect and persists only the remaining wait', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100_000 });
+  t.mock.method(console, 'warn', () => {});
+  const writes = [];
+  const start = createRequestScheduler({
+    remaining: async () => 0,
+    async postpone(user, seconds) {
+      writes.push([user, seconds]);
+      if (writes.length <= 2) throw new Error('offline');
+    },
+  }, { globalGapMs: 0, accountGapMs: 0 });
+  const run = id => start(id, new AbortController().signal);
+  const send = t.mock.fn(async () => {});
+  const method = 'messages.GetHistory';
+  await assert.rejects(run('1')(async () => { throw { errorMessage: 'FLOOD_WAIT_60' }; }, undefined, method),
+    { code: 'RESOURCE_EXHAUSTED' });
+  await run('2')(send, undefined, method);
+  t.mock.timers.tick(12_000);
+  const restored = run('1');
+  await assert.rejects(restored(send, undefined, method), { retryAfterSeconds: 48 });
+  t.mock.timers.tick(5_000);
+  await assert.rejects(restored(send, undefined, method), { retryAfterSeconds: 43 });
+  assert.equal(send.mock.callCount(), 1);
+  assert.deepEqual(writes, [['1', 60], ['1', 48], ['1', 43]]);
+  t.mock.timers.tick(43_000);
+  await restored(send, undefined, method);
+  assert.equal(send.mock.callCount(), 2);
+});
+
 test('another active session observes persisted write restrictions, and a failed persistence is retried', async () => {
   let persisted = [], attempts = 0, sends = 0;
   const waits = {

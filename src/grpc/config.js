@@ -10,7 +10,10 @@ export async function grpcConfig(env, directory) {
   const cert = env.GRPC_TLS_CERT_FILE;
   const key = env.GRPC_TLS_KEY_FILE;
   if (env.GRPC_BIND_IP && !isIP(env.GRPC_BIND_IP)) throw new Error('GRPC_BIND_IP должен содержать IP-адрес сетевого интерфейса');
-  const address = env.GRPC_BIND_IP || host;
+  // Only Compose supplies a separate host-side publication address.
+  // For direct launches GRPC_BIND_IP in a shared .env must not mask the listener.
+  if (env.GRPC_PUBLISHED_IP && !isIP(env.GRPC_PUBLISHED_IP)) throw new Error('Некорректный адрес публикации gRPC');
+  const address = env.GRPC_PUBLISHED_IP || host;
   const local = isIP(address) === 4 ? address.startsWith('127.') : ['::1', 'localhost'].includes(address);
   if (!local && !cert) throw new Error('Для публикации gRPC в сети настройте GRPC_TLS_CERT_FILE и GRPC_TLS_KEY_FILE');
   if (Boolean(cert) !== Boolean(key)) {

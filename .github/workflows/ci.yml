@@ -14,13 +14,50 @@ defaults:
     shell: bash
 
 jobs:
+  contract:
+    name: Контракт клиента и сервера
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: .nvmrc
+      - name: Выбрать одноимённую ветку для парного PR или main
+        id: peer
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          ref=main
+          git check-ref-format "refs/heads/$BRANCH"
+          if git ls-remote --exit-code --heads https://github.com/greedval-us/spektr.git "refs/heads/$BRANCH" >/dev/null; then
+            ref="$BRANCH"
+          else
+            status=$?
+            if [ "$status" -ne 2 ]; then exit "$status"; fi
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: greedval-us/spektr
+          ref: ${{ steps.peer.outputs.ref }}
+          path: spektr
+          persist-credentials: false
+      - run: node spektr/scripts/checkServerContract.mjs .
+
   test:
-    name: Тесты с PostgreSQL 17
+    name: Тесты с PostgreSQL ${{ matrix.postgres }}
+    strategy:
+      matrix:
+        postgres: [17, 18]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
       postgres:
-        image: postgres:17-bookworm
+        image: postgres:${{ matrix.postgres }}-bookworm
         env:
           POSTGRES_DB: spektr_test
           POSTGRES_USER: spektr

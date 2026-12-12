@@ -1,6 +1,7 @@
+import { maxReferenceCodeUnits } from '../config/telegram.js';
+
 const publicName = /^[a-z][a-z0-9_]{0,31}$/i;
 const inviteHash = /^[a-z0-9_-]{1,128}$/i;
-const maxReferenceCodeUnits = 256;
 const numericReference = /^[\d-]+$/;
 const webLink = /^(?:https?:\/\/)?(?:t\.me|telegram\.(?:me|dog))\/([^?#]+?)\/?(\?[^#]*)?(?:#.*)?$/i;
 const joinLink = /^tg:(?:\/\/)?join\?([^#]+)(?:#.*)?$/i;

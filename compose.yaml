@@ -10,7 +10,7 @@ services:
       HOST: 0.0.0.0
       PORT: 3000
       GRPC_HOST: 0.0.0.0
-      GRPC_BIND_IP: ${GRPC_BIND_IP:-127.0.0.1}
+      GRPC_PUBLISHED_IP: ${GRPC_BIND_IP:-127.0.0.1}
       GRPC_PORT: 50051
       GRPC_TOKEN: ${GRPC_TOKEN:-}
       GRPC_TLS_CERT_FILE: ${GRPC_TLS_CERT_FILE:-}
@@ -21,6 +21,8 @@ services:
       PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
       TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      JOIN_ATTEMPT_INTERVAL_SECONDS: ${JOIN_ATTEMPT_INTERVAL_SECONDS:-}
+      RULE_REFRESH_INTERVAL_MS: ${RULE_REFRESH_INTERVAL_MS:-}
     volumes:
       - ./config:/app/config:ro
       - telegram-sessions:/app/sessions
