@@ -47,7 +47,7 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
     async list(search: string, offset: number) {
       if (search.length > 120 || search.includes('\0') || !Number.isSafeInteger(offset) || offset < 0) throw failure('INVALID_ARGUMENT');
       const rows = await store.list(search.trim());
-      let pending = 0, exhausted = 0, delayed = 0, errors = 0;
+      let incomplete = 0, pending = 0, exhausted = 0, delayed = 0, errors = 0;
       const sources = [];
       const enabled = hasRules();
       for (const [index, row] of rows.entries()) {
@@ -58,13 +58,15 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
           reading === 'current' && row.pending ? 'retrying' : reading;
         const commentsState = row.mode === 'messages' || state === 'paused' ? 'paused' :
           health?.commentsState(row.chatId) ?? '';
+        if (state !== 'paused' && (!['current', 'visitor'].includes(state) || row.conflict || row.exhausted || row.pending ||
+          (commentsState && commentsState !== 'paused' && commentsState !== 'current'))) incomplete++;
         pending += row.pending;
         exhausted += row.exhausted;
         if (['lagging','stale'].includes(state) || commentsState === 'lagging') delayed++;
         if (state === 'error' || commentsState === 'error') errors++;
         if (index >= offset && index < offset + 50) sources.push({ ...row, state, commentsState, checkedAt: health?.checkedAt(row.chatId) ?? '' });
       }
-      return { ...await revisions?.(), sources, total: rows.length, pending, exhausted, delayed, errors };
+      return { ...await revisions?.(), sources, incomplete, total: rows.length, pending, exhausted, delayed, errors };
     },
     async control(input: Command) {
       const { accountName, userId, chatId, action, revision } = input;

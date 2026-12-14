@@ -197,7 +197,9 @@ databaseTest('idle distribution reconciles shared chats, keeps creators and assi
         return 'left';
       } };
   } };
-  const queue = createTargetService({ pool, monitor });
+  await createTargetService({ pool, monitor }).processNext();
+  assert.deepEqual(exits, []);
+  const queue = createTargetService({ pool, monitor, sharedChatIds: groups.map(group => group.chatId) });
   for (let i = 0; i < 6; i++) await Promise.all([queue.processNext(), queue.processNext()]);
   assert.deepEqual(exits.sort(), [['alpha','-71'], ['alpha','-72']]);
   assert.deepEqual([...live.alpha], ['-73']);
@@ -231,7 +233,7 @@ databaseTest('an offline keeper or failed Telegram verification preserves both s
       } };
   } };
   const sharedChatRetryMs = 175_432;
-  const queue = createTargetService({ pool, monitor, sharedChatRetryMs });
+  const queue = createTargetService({ pool, monitor, sharedChatRetryMs, sharedChatIds: [chat.chatId] });
   assert.equal(await queue.processNext(), false);
   online = members;
   const { rows: [{ started }] } = await pool.query('SELECT now() AS started');
@@ -264,7 +266,7 @@ databaseTest('a changed keeper during an absent member check cannot take over a 
       return { userId: keeperId, async hasMembership(id) { keeperId = '99'; return id === chat.chatId; } };
     },
   };
-  await createTargetService({ pool, monitor }).processNext();
+  await createTargetService({ pool, monitor, sharedChatIds: [chat.chatId] }).processNext();
   assert.equal(keeperId, '99');
   assert.equal((await pool.query("SELECT account FROM telegram_join_targets WHERE target_value='alias'")).rows[0].account, 'second');
   assert.equal((await pool.query('SELECT * FROM telegram_memberships')).rowCount, 2);

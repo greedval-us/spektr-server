@@ -16,9 +16,9 @@ export async function processTargetRemoval(pool: Pool, monitor: TelegramMonitor)
 }
 
 export async function reconcileSharedChat(pool: Pool, monitor: TelegramMonitor, online: Session[],
-  retryMs: number = joinWorkerSchedule.sharedChatRetryMs) {
+  allowed: string[], retryMs: number = joinWorkerSchedule.sharedChatRetryMs) {
   try {
-    return await withNextSharedChat(pool, online, retryMs,
+    return await withNextSharedChat(pool, online, allowed, retryMs,
       (job: SharedChat, store: SharedChatStore, signal: AbortSignal) =>
         resolveSharedChat(job, store, name => monitor.targetAccount(name, signal)));
   } catch (error) {

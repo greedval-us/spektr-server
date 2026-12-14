@@ -87,6 +87,11 @@ message ActivityPage {
   string backup_state = 4;
   string backup_at = 5;
   bool backup_online = 6;
+  string backup_retry_at = 7;
+  string backup_free_percent = 8;
+  string database_free_percent = 9;
+  string database_size = 10;
+  bool backup_overdue = 11;
 }
 
 message MatchReason {

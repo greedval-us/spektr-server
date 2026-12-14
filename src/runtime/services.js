@@ -36,9 +36,9 @@ import { sessionStatus } from './session-status.ts';
 
 /** @param {import('pg').Pool} pool
  * @param {Pick<ServerConfig, 'directory' | 'apiId' | 'apiHash' | 'matchRules' | 'joinInterval' | 'refreshInterval'> &
- * Partial<Pick<ServerConfig, 'sessionScanConcurrency' | 'sharedChatRetryMs' | 'supervision'>>} config */
+ * Partial<Pick<ServerConfig, 'sessionScanConcurrency' | 'sharedChatIds' | 'sharedChatRetryMs' | 'supervision'>>} config */
 export function createServices(pool, { directory, apiId, apiHash, matchRules,
-  joinInterval = joinAttemptIntervalSeconds, refreshInterval, sessionScanConcurrency, sharedChatRetryMs,
+  joinInterval = joinAttemptIntervalSeconds, refreshInterval, sessionScanConcurrency, sharedChatIds = [], sharedChatRetryMs,
   supervision = supervisionConfig() }) {
   const supervisor = new SessionSupervisor(supervision);
   const recordError = createTelegramErrorRecorder(pool);
@@ -68,7 +68,7 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
   });
   const targets = createTargetService({
     joinAttemptIntervalSeconds: joinInterval,
-    sharedChatRetryMs,
+    sharedChatIds, sharedChatRetryMs,
     onMembershipsChanged: capture.refresh,
     refreshSessionMemberships: memberships.connected,
     pool, monitor, isReadyForAssignment: memberships.isReadyForAssignment,

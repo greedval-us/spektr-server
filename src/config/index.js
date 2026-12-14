@@ -10,7 +10,7 @@ import { joinAttemptIntervalSeconds, joinWorkerSchedule, telegramConfig } from '
 export const ruleRefreshIntervalMs = 30_000;
 
 /** @param {NodeJS.ProcessEnv} env
- * @param {'JOIN_ATTEMPT_INTERVAL_SECONDS' | 'RULE_REFRESH_INTERVAL_MS' | 'SESSION_SCAN_CONCURRENCY' | 'SHARED_CHAT_RETRY_MS'} name
+ * @param {'JOIN_ATTEMPT_INTERVAL_SECONDS' | 'RULE_REFRESH_INTERVAL_MS' | 'SESSION_SCAN_CONCURRENCY' | 'SHARED_CHAT_RETRY_MS' | 'WORKSPACE_RETENTION_DAYS'} name
  * @param {number} fallback
  * @param {number} [maximum] */
 function readPositiveInteger(env, name, fallback, maximum = 2_147_483_647) {
@@ -86,6 +86,12 @@ export async function loadConfig(env) {
   const joinInterval = readPositiveInteger(env, 'JOIN_ATTEMPT_INTERVAL_SECONDS', joinAttemptIntervalSeconds);
   const refreshInterval = readPositiveInteger(env, 'RULE_REFRESH_INTERVAL_MS', ruleRefreshIntervalMs);
   const sessionScanConcurrency = readPositiveInteger(env, 'SESSION_SCAN_CONCURRENCY', telegramConfig.maxConcurrentSessionReads, 128);
+  const retentionDays = env.WORKSPACE_RETENTION_DAYS
+    ? readPositiveInteger(env, 'WORKSPACE_RETENTION_DAYS', 90, 36500) : 0;
+  const sharedChatIds = [...new Set((env.SHARED_CHAT_EXIT_IDS || '').split(',').map(id => id.trim()).filter(Boolean))];
+  if (sharedChatIds.some(id => !/^-[1-9][0-9]{0,18}$/.test(id) || BigInt(id) < -(2n ** 63n))) {
+    throw new Error('SHARED_CHAT_EXIT_IDS: укажите отрицательные ID чатов через запятую');
+  }
   const sharedChatRetryMs = readPositiveInteger(env, 'SHARED_CHAT_RETRY_MS', joinWorkerSchedule.sharedChatRetryMs);
   const port = readPort(env, 'PORT', networkDefaults.httpPort);
   const host = env.HOST || networkDefaults.host;
@@ -112,5 +118,5 @@ export async function loadConfig(env) {
   const credentials = env.TELEGRAM_API_ID || env.TELEGRAM_API_HASH
     ? telegramCredentials(env) : { apiId: undefined, apiHash: undefined };
   return { host, port, accounts, directory, matchRules, joinInterval, refreshInterval,
-    sessionScanConcurrency, sharedChatRetryMs, supervision: supervisionConfig(env), ...credentials };
+    sessionScanConcurrency, retentionDays, sharedChatIds, sharedChatRetryMs, supervision: supervisionConfig(env), ...credentials };
 }

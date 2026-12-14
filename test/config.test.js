@@ -14,7 +14,14 @@ test('session scan concurrency and shared chat retry accept only bounded positiv
     const config = await loadConfig({ ...env, ...overrides });
     assert.equal(config.sessionScanConcurrency, 16);
     assert.equal(config.sharedChatRetryMs, 60_000);
+    assert.deepEqual(config.sharedChatIds, []);
+    assert.equal(config.retentionDays, 0);
   }
+  const policy = await loadConfig({ ...env, SHARED_CHAT_EXIT_IDS: '-11, -12,-11', WORKSPACE_RETENTION_DAYS: '90' });
+  assert.deepEqual(policy.sharedChatIds, ['-11', '-12']);
+  assert.equal(policy.retentionDays, 90);
+  await assert.rejects(loadConfig({ ...env, SHARED_CHAT_EXIT_IDS: '*' }), /SHARED_CHAT_EXIT_IDS/);
+  await assert.rejects(loadConfig({ ...env, WORKSPACE_RETENTION_DAYS: '-1' }), /WORKSPACE_RETENTION_DAYS/);
   for (const [scan, retry] of [[1, 1], [128, 2_147_483_647]]) {
     const config = await loadConfig({ ...env, SESSION_SCAN_CONCURRENCY: String(scan), SHARED_CHAT_RETRY_MS: String(retry) });
     assert.equal(config.sessionScanConcurrency, scan);

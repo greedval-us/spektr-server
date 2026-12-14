@@ -79,6 +79,8 @@ test('PostgreSQL creates the monitoring schema in an empty database', {
     assert.deepEqual(await history.deferred.due('102'), []);
     for (let i = 0; i < 8; i++) await history.deferred.settle('101', item, false);
     const report = await monitoring.list('Source', 0);
+    assert.equal(report.incomplete, 1);
+    assert.equal(report.sources[0].historyCursor, '');
     assert.equal(report.exhausted, 1);
     assert.equal(report.delayed, 1);
     assert.equal(report.sources[0].mode, 'comments');
@@ -103,6 +105,9 @@ test('PostgreSQL creates the monitoring schema in an empty database', {
     assert.equal(resumed.lastDiscussionId, '-1001234567890');
     assert.deepEqual(resumed.cursors, new Map([['-1001234567890:0', 45], ['-1001234567890:1', 12]]));
     assert.equal((await history.snapshot('reader-b', '102', 2000)).cursors.size, 0);
+    await history.advance('101', '-123', 0, 42);
+    await history.advance('101', '-123', 1, 90);
+    assert.equal((await monitoring.list('Source', 0)).sources[0].historyCursor, '42');
     const joined = await pool.query(`
       UPDATE telegram_join_targets SET account = 'reader', chat_id = -1001234567890, status = 'joined'
       WHERE target_kind = 'username'

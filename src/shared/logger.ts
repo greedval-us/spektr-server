@@ -8,6 +8,7 @@ type Definition = readonly [Level, string, ('account' | 'connection')?];
 // from a database, Telegram or an RPC client.
 const catalog = {
   'rules.refresh.failed': ['warn', 'Каталог сохранён, но правила не удалось обновить. Повторим попытку при следующей проверке.'],
+  'workspace.retention.failed': ['error', 'Не удалось очистить устаревшие записи журнала.'],
   'workspace.audit.failed': ['error', 'Не удалось записать действие в журнал.'],
   'monitoring.refresh.failed': ['warn', 'Не удалось обновить правила или сценарии сбора. Повторим попытку при следующей проверке.'],
   'targets.queue.failed': ['warn', 'Не удалось обработать очередь вступления. Сервер повторит проверку.'],

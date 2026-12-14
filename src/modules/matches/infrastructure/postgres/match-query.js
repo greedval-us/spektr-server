@@ -1,5 +1,5 @@
 // @ts-check
-import { chatTitle, sender, detectionTime, feedOrder } from './feed-order.ts';
+import { chatTitle, sender, feedOrder } from './feed-order.ts';
 import { reviewQuery } from './review-query.ts';
 import { matchKinds } from '../../../../config/telegram.js';
 import { channelPeer } from '../../domain/telegram-links.ts';
@@ -104,7 +104,7 @@ export function pageQuery(search, indexed = true, headerOnly = false, review = f
   ), ${selection}, details AS (
     SELECT c.*, ${kind},
       ${chatTitle} AS chat_title, ${sender} AS sender, page.position,
-      ${detectionTime('c.id')} AS detected_at${sortBy ? ', page.sort_key' : ''}
+      c.first_detected_at AS detected_at${sortBy ? ', page.sort_key' : ''}
     FROM selected JOIN captured_messages c USING (id) JOIN page USING (id)
   )
   SELECT version, (SELECT count(*) FROM page) > (SELECT count(*) FROM selected) AS has_more,
