@@ -1,8 +1,9 @@
 // @ts-check
-/** @import { RuleAdditions, RuleSource } from '../../rules/application/rule-index-manager.ts' */
+/** @import { RuleSource } from '../../rules/application/rule-index-manager.ts' */
 /** @import { MatchRules, RuleMatch } from '../../rules/domain/rule.ts' */
 /** @import { IncomingMessage } from '../domain/message.ts' */
 import { logEvent } from '../../../shared/logger.ts';
+import { RuleActivation } from '../../rules/application/rule-activation.ts';
 import { RuleIndexManager } from '../../rules/application/rule-index-manager.ts';
 
 /**
@@ -14,34 +15,20 @@ import { RuleIndexManager } from '../../rules/application/rule-index-manager.ts'
  */
 export function createMessageCollector({ saveMessage, capture, processed, ...source }) {
   const index = new RuleIndexManager(source);
-  /** @type {{update: Promise<void>, settled: Promise<void>} | undefined} */
-  let applying;
+  const activation = new RuleActivation(index, () => logEvent('rules.refresh.failed'));
 
   return {
     /** @param {import('../../rules/domain/rule.ts').MatchInput} input */
     preview: input => index.active?.(input) ?? [],
     activeRevision: () => index.revision,
-    hasRules: () => Boolean(applying) || index.ruleCount > 0,
-    refreshRules: index.refresh,
-    /** @param {RuleAdditions} [changes] */
-    rulesChanged(changes) {
-      const update = index.refresh(changes);
-      if (applying?.update === update) return applying.settled;
-      // The write already committed. Share its handled result with waiting deliveries
-      // so a failed reload leaves the previous snapshot usable by every caller.
-      const settled = update.catch(() => {
-        logEvent('rules.refresh.failed');
-      }).finally(() => {
-        if (applying?.update === update) applying = undefined;
-      });
-      applying = { update, settled };
-      return settled;
-    },
+    hasRules: () => activation.pending || index.ruleCount > 0,
+    refreshRules: activation.refresh,
+    rulesChanged: activation.committed,
 
     /** @param {IncomingMessage} message */
     async receive(message) {
       // Another commit may have started while we waited, including after a failure.
-      while (applying) await applying.settled;
+      while (activation.pending) await activation.wait();
       const matchRules = index.active;
       if (!matchRules) return;
       const matches = capture ? capture.match(message, matchRules) : matchRules(message);

@@ -1,5 +1,5 @@
 // @ts-check
-import { chatTitle, sender, feedOrder } from './feed-order.ts';
+import { chatTitle, sender, feedOrder, viewedCutoff } from './feed-order.ts';
 import { reviewQuery } from './review-query.ts';
 import { matchKinds } from '../../../../config/telegram.js';
 import { channelPeer } from '../../domain/telegram-links.ts';
@@ -12,7 +12,7 @@ const captureText = 'capture_search_text(s.body,s.account,s.chat_id,s.sender_id,
 const reasonText = 'reason_search_text(r.value,r.matched_text,r.collection_name,r.comment)';
 
 /** @param {string} search */
-function selectPage(search, condition = '', grouped = false) {
+function selectPage(search, condition = '', grouped = false, bounded = !grouped) {
   return `
     SELECT ${grouped ? 's.*' : 's.id'} FROM sources s
     WHERE ($2 = '' OR s.kind = $2) ${search} AND EXISTS (
@@ -20,18 +20,23 @@ function selectPage(search, condition = '', grouped = false) {
       WHERE r.captured_message_id = s.id AND ($3 = '' OR r.collection_name = $3)
         AND ($4::integer IS NULL OR r.priority >= $4) ${condition}
     )
-    ${grouped ? '' : 'ORDER BY s.id DESC LIMIT $6'}`;
+    ${bounded ? 'ORDER BY s.id DESC LIMIT $6' : ''}`;
 }
 
 /** @param {string} search @param {boolean} indexed */
-function candidates(search, indexed) {
-  if (!search) return selectPage("AND $1::text = ''");
+function candidates(search, indexed, all = false) {
+  if (!search) return selectPage("AND $1::text = ''", '', all);
   const pattern = 'LIKE lower($1 COLLATE pg_catalog.pg_c_utf8)';
   // A literal newline can span the boundary between a message and its reason.
   // With no usable trigram, keep the single newest-first traversal.
   if (!indexed || search.includes('\n') || !/[\p{L}\p{N}]{3}/u.test(search)) {
-    return selectPage('', `AND (${captureText} || chr(10) || ${reasonText}) ${pattern}`);
+    return selectPage('', `AND (${captureText} || chr(10) || ${reasonText}) ${pattern}`, all);
   }
+  // Restrict to indexed hits before grouping or sorting, without truncating either arm.
+  if (all) return `SELECT s.* FROM sources s JOIN (
+    (${selectPage('AND ' + captureText + ' ' + pattern, '', false, false)}) UNION
+    (${selectPage('', 'AND ' + reasonText + ' ' + pattern, false, false)})
+  ) hits USING (id)`;
   // Keep the order and limit in each arm so common phrases can stop early.
   return `SELECT id FROM (
       (${selectPage('AND ' + captureText + ' ' + pattern)}) UNION
@@ -69,14 +74,14 @@ export const declareReasons = 'DECLARE feed_reasons NO SCROLL CURSOR FOR ' + rea
 /** @param {string} search */
 export function pageQuery(search, indexed = true, headerOnly = false, review = false, grouping = '', sortBy = '', ascending = false) {
   const work = reviewQuery(headerOnly ? 9 : 10, grouping);
-  const match = search ? `AND (${captureText} || chr(10) || ${reasonText}) LIKE lower($1 COLLATE pg_catalog.pg_c_utf8)` : "AND $1::text = ''";
+  const filtered = candidates(search, indexed, true);
   const grouped = grouping ? `, grouped AS MATERIALIZED (
-    ${work.grouped} FROM (${selectPage('', match, true)}) s
+    ${work.grouped} FROM (${filtered}) s
     GROUP BY ${work.key}, CASE WHEN s.chat_id > -1000000000000 THEN s.account ELSE '' END
   )` : '';
   const custom = !!sortBy || ascending;
   const sorted = feedOrder(sortBy, ascending, grouping
-    ? 'sources s JOIN grouped USING (id)' : `(${selectPage('', match, true)}) s`);
+    ? 'sources s JOIN grouped USING (id)' : `(${filtered}) s`);
   const chosen = custom ? sorted.query : grouping ? 'SELECT id FROM grouped WHERE ($5::bigint IS NULL OR id < $5) ORDER BY id DESC LIMIT $6'
     : candidates(search, indexed);
   const selection = headerOnly ? 'selected AS (SELECT id FROM page WHERE position = 1)' : budgetedIds;
@@ -113,7 +118,7 @@ export function pageQuery(search, indexed = true, headerOnly = false, review = f
     CASE WHEN version IS DISTINCT FROM $8::text
     THEN ARRAY(SELECT name FROM collection_labels ORDER BY name) END AS collections,
     coalesce((SELECT json_agg(json_build_object(
-      ${sortBy ? "'sortKey', p.sort_key::text," : ''}
+      ${sortBy === 'viewed' ? `'sortKey', ((${viewedCutoff}) * 10 + p.sort_key)::text,` : sortBy ? "'sortKey', p.sort_key::text," : ''}
       'detectedAt', p.detected_at, 'senderId', coalesce(p.sender_id::text,''),
       'id', p.id::text, 'account', p.account, 'chatTitle', p.chat_title, 'sender', p.sender,
       'text', p.body, 'sentAt', p.sent_at, 'kind', p.kind, 'priority', p.priority,
