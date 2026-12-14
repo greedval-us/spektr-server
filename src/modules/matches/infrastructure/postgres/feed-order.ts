@@ -7,7 +7,7 @@ export const sender = `coalesce(nullif(concat_ws(' ', nullif(message_details#>>'
   message_details#>>'{sender,id}', sender_id::text, '')`;
 
 export function detectionTime(id: string) {
-  return `(SELECT min(a.created_at) FROM workspace_alerts a WHERE a.capture_id=${id} AND a.event='match')`;
+  return `(SELECT d.first_detected_at FROM captured_messages d WHERE d.id=${id})`;
 }
 
 function orderKey(field: string, ascending: boolean) {

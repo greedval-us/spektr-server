@@ -10,7 +10,7 @@ import { transactionOnClient } from '../../../../db/transaction-on-client.ts';
 type Resolve = (job: SharedChat, store: SharedChatStore, signal: AbortSignal) => Promise<void>;
 type Overlap = { chat_id: string; accounts: string[] };
 
-async function findOverlap(db: SqlConnection, online: Session[], chatId: string | null = null) {
+async function findOverlap(db: SqlConnection, online: Session[], allowed: string[], chatId: string | null = null) {
   const result = await db.query<Overlap>(`
     WITH members AS (
       SELECT m.chat_id,m.account,m.conflict_retry_at,
@@ -21,7 +21,7 @@ async function findOverlap(db: SqlConnection, online: Session[], chatId: string 
       FROM telegram_memberships m JOIN telegram_membership_snapshots s USING (account)
       JOIN telegram_accounts a ON a.account=s.account AND a.telegram_user_id=s.telegram_user_id
       JOIN unnest($1::text[], $2::bigint[]) live(name,uid) ON live.name=a.account AND live.uid=a.telegram_user_id
-      WHERE ($3::bigint IS NULL OR m.chat_id=$3) AND (a.join_blocked_until IS NULL OR a.join_blocked_until<=now())
+      WHERE m.chat_id=ANY($4::bigint[]) AND ($3::bigint IS NULL OR m.chat_id=$3) AND (a.join_blocked_until IS NULL OR a.join_blocked_until<=now())
         AND NOT EXISTS (SELECT 1 FROM telegram_target_removals r WHERE r.chat_id=m.chat_id AND r.status<>'removed')
         AND NOT EXISTS (SELECT 1 FROM telegram_join_targets t WHERE t.chat_id=m.chat_id AND t.account=m.account
           AND t.status='awaiting_approval')
@@ -29,7 +29,7 @@ async function findOverlap(db: SqlConnection, online: Session[], chatId: string 
     )
     SELECT chat_id,array_agg(account ORDER BY assigned DESC, covered DESC, account COLLATE "C") AS accounts
     FROM members GROUP BY chat_id HAVING count(*)>1 AND coalesce(max(conflict_retry_at)<=now(),true)
-    ORDER BY chat_id LIMIT 1`, [online.map(s => s.accountName), online.map(s => s.userId), chatId]);
+    ORDER BY chat_id LIMIT 1`, [online.map(s => s.accountName), online.map(s => s.userId), chatId, allowed]);
   return result.rows[0];
 }
 
@@ -60,8 +60,9 @@ function sharedChatStore(db: LockedConnection, chatId: string): SharedChatStore 
   };
 }
 
-export async function withNextSharedChat(pool: Pool, online: Session[], retryMs: number, run: Resolve) {
-  const candidate = await findOverlap(pool, online);
+export async function withNextSharedChat(pool: Pool, online: Session[], allowed: string[], retryMs: number, run: Resolve) {
+  if (!allowed.length) return false;
+  const candidate = await findOverlap(pool, online, allowed);
   if (!candidate) return false;
   return withSessionLocks(pool, async (db, lock) => {
     const chatId = candidate.chat_id;
@@ -69,7 +70,7 @@ export async function withNextSharedChat(pool: Pool, online: Session[], retryMs:
     await lock(lockKeys.sharedChat(chatId));
     await lock(lockKeys.privateJoin, true);
     for (const name of names) await lock(lockKeys.account(name));
-    const next = await findOverlap(db, online, chatId);
+    const next = await findOverlap(db, online, allowed, chatId);
     if (!next || names.some((name, i) => next.accounts[i] !== name)) return false;
     // Persist the retry window before any network call, including across restart.
     await db.query(`UPDATE telegram_memberships SET conflict_retry_at=now()+$2*interval '1 millisecond'

@@ -4,7 +4,10 @@ import { positiveId } from '../../request-validation.js';
 import { failure } from '../../errors.js';
 
 type Item = { id: string; time: string; event: string; actor?: string; subject?: string; captureId?: string };
-type Backup = { backupState: string; backupAt: string; backupOnline: boolean };
+type Backup = {
+  backupState: string; backupAt: string; backupOnline: boolean; backupRetryAt: string;
+  backupFreePercent: string; databaseFreePercent: string; databaseSize: string; backupOverdue: boolean;
+};
 type Settings = { preferences: WorkspaceSettings; revision: string };
 
 const matchingCapture = `c.id IS NOT NULL AND $2 AND c.priority >= $3
@@ -44,7 +47,7 @@ export class Activity {
   }
 
   async backup() {
-    const result = await this.#pool.query(`UPDATE backup_control SET state='requested'
+    const result = await this.#pool.query(`UPDATE backup_control SET state='requested',retry_at=NULL
       WHERE heartbeat > now()-interval '2 minutes' AND state IN ('idle','ready','failed')`);
     if (!result.rowCount) throw failure('FAILED_PRECONDITION');
     return {};
@@ -85,7 +88,12 @@ export class Activity {
     const { rows: audit } = await this.#pool.query<Item>(`SELECT id::text, created_at::text AS time, actor,event,subject
       FROM workspace_audit ORDER BY workspace_audit.id DESC LIMIT 100`);
     const { rows: [backup] } = await this.#pool.query<Backup>(`SELECT state AS "backupState",
-      coalesce(completed_at::text,'') AS "backupAt",coalesce(heartbeat>now()-interval '2 minutes',false) AS "backupOnline"
+      coalesce(completed_at::text,'') AS "backupAt",coalesce(heartbeat>now()-interval '2 minutes',false) AS "backupOnline",
+      coalesce(retry_at::text,'') AS "backupRetryAt",
+      CASE WHEN heartbeat>now()-interval '2 minutes' THEN coalesce(backup_free_percent::text,'') ELSE '' END AS "backupFreePercent",
+      CASE WHEN measured_at>now()-interval '2 minutes' THEN coalesce(database_free_percent::text,'') ELSE '' END AS "databaseFreePercent",
+      pg_size_pretty(pg_database_size(current_database())) AS "databaseSize",
+      coalesce(completed_at < now()-interval '25 hours',false) AS "backupOverdue"
       FROM backup_control`);
     return { settings, audit, alerts, ...backup };
   }

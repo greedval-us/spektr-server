@@ -26,8 +26,9 @@ export class PostgresSources implements SourceStore {
           AND v.started_at=(SELECT max(dc.started_at) FROM telegram_discussion_cursors dc
             WHERE dc.telegram_user_id=s.telegram_user_id AND dc.channel_id=m.chat_id)
           AND other.collection_id<>p.collection_id) AS conflict,
-      coalesce(p.name,'') AS scenario, counts.pending, counts.exhausted
+      coalesce(p.name,'') AS scenario, counts.pending, counts.exhausted, coalesce(h.cursor::text,'') AS "historyCursor"
       ${membership}
+      LEFT JOIN telegram_history_cursors h ON h.telegram_user_id=s.telegram_user_id AND h.chat_id=m.chat_id AND h.topic_id=0
       LEFT JOIN chat_capture_settings c ON c.account=m.account AND c.chat_id=m.chat_id AND c.telegram_user_id=s.telegram_user_id
       LEFT JOIN capture_scenarios p ON p.id=c.scenario_id
       CROSS JOIN LATERAL (

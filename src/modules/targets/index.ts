@@ -18,12 +18,13 @@ interface TargetDependencies {
   listSavedSessions?: () => Promise<string[]>;
   refreshSessionMemberships?: (session: Session) => void;
   joinAttemptIntervalSeconds?: number;
+  sharedChatIds?: string[];
   sharedChatRetryMs?: number | undefined;
   onMembershipsChanged?: () => Promise<void>;
 }
 
 export function createTargetService({ pool, monitor, isReadyForAssignment = () => true, listSavedSessions,
-  refreshSessionMemberships, joinAttemptIntervalSeconds, sharedChatRetryMs, onMembershipsChanged }: TargetDependencies) {
+  refreshSessionMemberships, joinAttemptIntervalSeconds, sharedChatIds = [], sharedChatRetryMs, onMembershipsChanged }: TargetDependencies) {
   const directory: MembershipDirectory = {
     online: fallback => monitor?.connectedSessions?.() ?? (fallback ? [fallback] : []),
     ready: isReadyForAssignment,
@@ -46,7 +47,7 @@ export function createTargetService({ pool, monitor, isReadyForAssignment = () =
     ...(refreshSessionMemberships && { refreshSessionMemberships }),
     ...(onMembershipsChanged && { onMembershipsChanged }),
     processRemoval: () => processTargetRemoval(pool, monitor),
-    reconcileShared: online => reconcileSharedChat(pool, monitor, online, sharedChatRetryMs),
+    reconcileShared: online => reconcileSharedChat(pool, monitor, online, sharedChatIds, sharedChatRetryMs),
     reserve: () => reserveNextTarget(pool, directory.online, directory.ready),
     join,
   });

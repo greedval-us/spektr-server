@@ -1,3 +1,4 @@
+import { WorkspaceRetention } from './modules/workspace/retention.ts';
 import { errorCode } from './errors.js';
 import { once } from 'node:events';
 import { listAccountNames, loadConfig } from './config/index.js';
@@ -14,6 +15,7 @@ async function main() {
   const { accounts, directory, host, port } = config;
   const rpcConfig = await grpcConfig(process.env, directory);
   const pool = createPool(process.env.DATABASE_URL || undefined);
+  const retention = new WorkspaceRetention(pool, config.retentionDays);
   const server = createHealthServer(pool);
   const { handlers, cleanupStore, sessions, worker, cleanup, monitor, memberships, refresh, supervisor } = createServices(pool, config);
   const shutdown = new AbortController();
@@ -26,6 +28,7 @@ async function main() {
   let stage = 'миграции PostgreSQL';
   try {
     await migrate(pool);
+    retention.start();
     await cleanupStore.recover();
     stage = 'завершение удаления сессий';
     const removals = await sessions.recoverRemovals();
@@ -50,6 +53,7 @@ async function main() {
     throw new Error(`Ошибка на этапе «${stage}»${code}`);
   } finally {
     stop();
+    const pruned = retention.stop();
     const supervised = supervisor.stop();
     const drained = refresh.stop();
     process.off('SIGINT', stop);
@@ -66,6 +70,7 @@ async function main() {
     } finally {
       await stoppedMemberships;
       await drained;
+      await pruned;
       await pool.end();
     }
   }

@@ -226,6 +226,7 @@ message SourceMonitor {
   string comments_state = 13;
   bool conflict = 14;
   bool ignore_edits = 15;
+  string history_cursor = 16;
 }
 
 message MonitorPage {
@@ -238,6 +239,7 @@ message MonitorPage {
   string rules_revision = 7;
   string active_revision = 8;
   bool rules_stale = 9;
+  uint32 incomplete = 10;
 }
 
 message SessionListRequest {
