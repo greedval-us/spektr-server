@@ -116,6 +116,20 @@ test('pages captures once, searches sources and snapshots literally and returns 
       assert.deepEqual(ids[0], ids[1].reverse());
       if (['priority', 'count'].includes(sortBy)) assert.equal(ids[0][0], page.nextBeforeId);
     }
+    for (const ascending of [true, false]) {
+      const viewer = 'changed-' + ascending;
+      let beforeId = '';
+      const seen = [];
+      do {
+        const part = await feed.list({ sortBy: 'viewed', ascending, limit: 1, beforeId }, viewer);
+        const id = part.items[0].id;
+        seen.push(id);
+        assert.ok(seen.length <= 3);
+        await pool.query('INSERT INTO match_views(viewer,captured_message_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [viewer, id]);
+        beforeId = part.nextBeforeId;
+      } while (beforeId);
+      assert.equal(new Set(seen).size, 3);
+    }
     const grouped = await feed.list({ sortBy: 'kind', review: { grouping: 'copies' }, search: 'Depot' }, 'reader');
     assert.equal(grouped.items[0].id, page.nextBeforeId);
     assert.ok(Date.parse(page.items[1].detectedAt));

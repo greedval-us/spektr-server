@@ -137,13 +137,13 @@ test('a failed post-commit refresh preserves the write result and the next poll 
   assert.equal(collector.hasRules(), true);
 });
 
-test('waiting deliveries use the last working snapshot when a shared activation fails', async t => {
+test('failed activation blocks stale deliveries until a successful retry', async t => {
   const warn = t.mock.method(console, 'warn', () => {});
   const gate = Promise.withResolvers();
   const saved = [];
   let loads = 0;
   const collector = createMessageCollector({
-    loadRules: async () => ++loads === 1 ? [phrase] : gate.promise,
+    loadRules: async () => ++loads === 1 ? [phrase] : loads === 2 ? gate.promise : [{ ...phrase, priority: 7 }],
     saveMessage: async (message, matches) => saved.push([message.id, matches[0].priority]),
   });
   await collector.refreshRules();
@@ -155,7 +155,7 @@ test('waiting deliveries use the last working snapshot when a shared activation 
   gate.reject(new Error('snapshot unavailable'));
   await Promise.all([first, second, waiting]);
   await collector.receive({ text: phrase.value, id: 2 });
-  assert.deepEqual(saved, [[1, 1], [2, 1]]);
+  assert.deepEqual(saved, [[1, 7], [2, 7]]);
   assert.equal(warn.mock.callCount(), 1);
 });
 

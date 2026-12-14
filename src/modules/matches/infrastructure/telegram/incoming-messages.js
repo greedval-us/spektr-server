@@ -105,7 +105,12 @@ export function createMessageHandler({ deferred, onMessage, shouldRead, canReadC
     if (entry.discussions?.isProtectedSource(discussion)) return;
     if (discussion && (chatId !== discussion.discussionChatId || !allowed(discussion.channelId))) return;
     const incoming = withOrigin(entry, message, chatId, discussion);
-    return onMessage(edited ? { ...incoming, liveEdit: true } : incoming);
+    try {
+      await onMessage(edited ? { ...incoming, liveEdit: true } : incoming);
+    } catch (error) {
+      if (edited && defer) await defer();
+      throw error;
+    }
   }
 
   /** @param {MessageEntry} entry @param {{message: Api.TypeMessage, edited?: boolean}} event */

@@ -11,6 +11,19 @@ import { RuleTester } from '../src/modules/workspace/preview.ts';
 import { Reviews } from '../src/modules/workspace/reviews.ts';
 import { createMatchFeed } from '../src/modules/matches/infrastructure/postgres/match-feed.js';
 
+test('retention drains full batches, stops on partial batches and bounds each table independently', async () => {
+  let alerts = 0;
+  let audit = 0;
+  const db = { async query(sql) {
+    if (sql.includes('workspace_alerts')) return { rowCount: ++alerts < 3 ? 5000 : 12 };
+    audit++;
+    return { rowCount: 5000 };
+  } };
+  await new WorkspaceRetention(db, 90).prune();
+  assert.equal(alerts, 3);
+  assert.equal(audit, 10);
+});
+
 test('one event subscription distinguishes edits from fresh messages', () => {
   const builder = new MessageEvents({});
   const message = new Api.Message({ id: 1, date: 123, message: 'test', peerId: new Api.PeerChannel({ channelId: 55n }) });
