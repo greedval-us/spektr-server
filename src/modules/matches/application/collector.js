@@ -18,6 +18,9 @@ export function createMessageCollector({ saveMessage, capture, processed, ...sou
   let applying;
 
   return {
+    /** @param {import('../../rules/domain/rule.ts').MatchInput} input */
+    preview: input => index.active?.(input) ?? [],
+    activeRevision: () => index.revision,
     hasRules: () => Boolean(applying) || index.ruleCount > 0,
     refreshRules: index.refresh,
     /** @param {RuleAdditions} [changes] */
@@ -43,7 +46,7 @@ export function createMessageCollector({ saveMessage, capture, processed, ...sou
       if (!matchRules) return;
       const matches = capture ? capture.match(message, matchRules) : matchRules(message);
       if (!matches) return;
-      if (matches.length || message.details?.discussion) await saveMessage(message, matches);
+      if (matches.length || message.liveEdit || message.details?.discussion) await saveMessage(message, matches);
       processed?.(message, matches.length > 0);
     },
   };

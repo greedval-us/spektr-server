@@ -8,6 +8,7 @@ sessions/*
 !sessions/.gitkeep
 config/tls/
 /config/rules.json
+/backups/
 .grpc-token
 .pending-*
 .login-wait-*

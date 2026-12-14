@@ -11,6 +11,82 @@ message MatchFeedRequest {
   uint32 limit = 6;
   // Send the labels revision previously returned on this channel, or empty to opt in.
   string known_collections_version = 7;
+  ReviewFilter review = 8;
+  string sort_by = 9;
+  bool ascending = 10;
+}
+
+message ReviewFilter {
+  string account = 1;
+  string source = 2;
+  string start = 3;
+  string end = 4;
+  string status = 5;
+  string tag = 6;
+  bool favorites = 7;
+  string grouping = 8;
+  string thread = 9;
+}
+
+message ReviewInput {
+  string id = 1;
+  string status = 2;
+  string tag = 3;
+  string note = 4;
+  bool favorite = 5;
+  string revision = 6;
+}
+
+message ReviewInfo {
+  ReviewInput entry = 1;
+  string edited_at = 2;
+  string original = 3;
+  string accounts = 4;
+  string thread = 5;
+  uint32 copies = 6;
+  string source_id = 7;
+  bool previous_match = 8;
+}
+
+message RulePreview {
+  string text = 1;
+  string sender_id = 2;
+  string scenario_id = 3;
+}
+
+message RulePreviewResult {
+  repeated MatchReason reasons = 1;
+  uint32 total = 2;
+  uint32 excluded = 3;
+}
+
+message ActivityItem {
+  string id = 1;
+  string time = 2;
+  string event = 3;
+  string actor = 4;
+  string subject = 5;
+  string capture_id = 6;
+}
+
+message WorkspaceSettings {
+  bool alerts = 1;
+  bool errors = 2;
+  bool comments_only = 3;
+  uint32 priority = 4;
+  string sender_id = 5;
+  uint32 start_hour = 6;
+  uint32 end_hour = 7;
+  string revision = 8;
+}
+
+message ActivityPage {
+  repeated ActivityItem alerts = 1;
+  repeated ActivityItem audit = 2;
+  WorkspaceSettings settings = 3;
+  string backup_state = 4;
+  string backup_at = 5;
+  bool backup_online = 6;
 }
 
 message MatchReason {
@@ -35,6 +111,9 @@ message MatchObservation {
   int32 priority = 10;
   repeated MatchReason reasons = 11;
   bool viewed = 12;
+  ReviewInfo review = 13;
+  string detected_at = 14;
+  string sender_id = 15;
 }
 
 message MatchViewRequest {
@@ -52,4 +131,16 @@ message MatchFeedPage {
   repeated string collections = 3;
   // A matching revision permits omitting the labels. StreamMatch publishes it in the final frame.
   string collections_version = 4;
+}
+
+// An empty cursor establishes a baseline without replaying older alerts.
+message MatchAlertRequest {
+  string after_id = 1;
+}
+
+message MatchAlertBatch {
+  string last_id = 1;
+  repeated uint32 priorities = 2;
+  uint32 start_hour = 3;
+  uint32 end_hour = 4;
 }

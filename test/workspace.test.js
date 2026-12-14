@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import test from 'node:test';
+import { createPool, migrate, saveMatches } from '../src/db/index.js';
+import { Api } from 'teleproto';
+import { EditedMessageEvent } from 'teleproto/events';
+import { MessageEvents } from '../src/modules/sessions/infrastructure/telegram/message-events.ts';
+import { Activity } from '../src/modules/workspace/activity.ts';
+import { RuleTester } from '../src/modules/workspace/preview.ts';
+import { Reviews } from '../src/modules/workspace/reviews.ts';
+import { createMatchFeed } from '../src/modules/matches/infrastructure/postgres/match-feed.js';
+
+test('one event subscription distinguishes edits from fresh messages', () => {
+  const builder = new MessageEvents({});
+  const message = new Api.Message({ id: 1, date: 123, message: 'test', peerId: new Api.PeerChannel({ channelId: 55n }) });
+  assert.ok(builder.build(new Api.UpdateEditChannelMessage({ message })) instanceof EditedMessageEvent);
+  assert.ok(builder.build(new Api.UpdateEditMessage({ message })) instanceof EditedMessageEvent);
+  assert.ok(!(builder.build(new Api.UpdateNewChannelMessage({ message })) instanceof EditedMessageEvent));
+});
+
+test('workspace preserves original evidence, groups matching accounts and isolates viewers', {
+  skip: !process.env.TEST_DATABASE_URL,
+}, async t => {
+  const schema = 'workspace_' + randomUUID().replaceAll('-', '');
+  const url = new URL(process.env.TEST_DATABASE_URL);
+  const admin = createPool(url.toString());
+  await admin.query('CREATE SCHEMA ' + schema);
+  url.searchParams.set('options', '-c search_path=' + schema);
+  const db = createPool(url.toString());
+  t.after(async () => {
+    await db.end();
+    await admin.query('DROP SCHEMA ' + schema + ' CASCADE');
+    await admin.end();
+  });
+  await migrate(db);
+  const feed = createMatchFeed(db);
+  const activity = new Activity(db);
+  const rule = { kind: 'phrase', value: 'test', matchedText: 'test', priority: 5 };
+  const reviews = new Reviews(db);
+  const tester = new RuleTester(db, () => [rule]);
+  const row = { account: 'one', senderId: '11', chatId: '-1001234567890', messageId: '201',
+    text: 'test', sentAt: new Date('2026-02-01T00:00:00Z') };
+  await saveMatches(db, row, [rule]);
+  await saveMatches(db, { ...row, text: 'test edit', details: { editedAt: '2026-02-02T00:00:00Z' } }, [rule]);
+  await saveMatches(db, row, [rule]);
+  const [current] = (await feed.list({ review: {} }, 'alice')).items;
+  assert.equal(current.text, 'test edit');
+  assert.equal(current.review.original, 'test');
+  await saveMatches(db, { ...row, liveEdit: true, text: 'unrelated', details: { editedAt: '2026-02-04T00:00:00Z' } }, []);
+  await saveMatches(db, { ...row, text: 'test stale', details: { editedAt: '2026-02-03T00:00:00Z' } }, [rule]);
+  const [previous] = (await feed.list({ review: {} }, 'alice')).items;
+  assert.equal(previous.review.previousMatch, true);
+  assert.equal(previous.text, 'test edit');
+  const change = { ...current.review.entry, favorite: true, tag: 'Yes', note: 'private', status: 'working' };
+  await reviews.save('alice', change);
+  await assert.rejects(reviews.save('alice', change), { code: 'ABORTED' });
+  const request = { review: { tag: 'yes', favorites: true, status: 'working', start: '2026-02-01', end: '2026-02-01' } };
+  assert.equal((await feed.list(request, 'alice')).items[0].review.entry.note, 'private');
+  assert.equal((await feed.list(request, 'bob')).items.length, 0);
+  const baseline = await activity.matchAlerts('alice', '');
+  assert.deepEqual(baseline.priorities, []);
+  await saveMatches(db, { ...row, account: 'two' }, [rule]);
+  for (const grouping of ['copies', 'post']) {
+    const result = await feed.list({ search: 'test', review: { grouping } }, 'alice');
+    assert.equal(result.items.length, 1);
+    assert.equal(result.items[0].review.accounts, 'one, two');
+    assert.equal(result.items[0].review.copies, 2);
+  }
+  await activity.record('alice', '/service/SaveReview', change);
+  assert.equal((await activity.list('alice')).alerts.length, 2);
+  await activity.preferences('alice', { revision: '0', alerts: true, priority: 6 });
+  assert.deepEqual((await activity.matchAlerts('alice', baseline.lastId)).priorities, []);
+  const batch = await activity.matchAlerts('bob', baseline.lastId);
+  assert.deepEqual(batch.priorities, [5]);
+  assert.deepEqual((await activity.matchAlerts('bob', batch.lastId)).priorities, []);
+  await assert.rejects(activity.matchAlerts('bob', '-1'), { code: 'INVALID_ARGUMENT' });
+  const page = await activity.list('alice');
+  assert.equal(page.alerts.length, 0);
+  assert.equal(page.audit[0].event, 'SaveReview');
+  assert.equal(JSON.stringify(page.audit).includes('private'), false);
+  await assert.rejects(activity.backup(), { code: 'FAILED_PRECONDITION' });
+  assert.equal((await tester.preview({ text: 'test' })).total, 1);
+  await assert.rejects(feed.list({ review: { start: '2026-02-31' } }), { code: 'INVALID_ARGUMENT' });
+});

@@ -44,7 +44,7 @@ async function initialize(chat, start, queries, { advance, eligible, check }) {
 }
 
 /** @param {Unread} chat @param {import('./types.ts').GroupPage} batch @param {ReadOptions} options */
-async function processPage(chat, { page: messages, peer, start }, { client, request, check, processMessage }) {
+async function processPage(chat, { page: messages, peer, start }, { client, request, check, processMessage, defer }) {
   /** @type {ReturnType<typeof createRootLoader> | undefined} */
   let roots;
   /** @param {number} id */
@@ -59,7 +59,7 @@ async function processPage(chat, { page: messages, peer, start }, { client, requ
     if (message.id <= processedThrough || (chat.top !== undefined && message.id > chat.top)) continue;
     if (message instanceof Api.Message && !chat.entity.noforwards && message.date >= start) {
       try {
-        await processMessage(message, undefined, loadRoot, chat.visitor?.chatId);
+        await processMessage(message, undefined, loadRoot, chat.visitor?.chatId, defer && (() => defer(message.id)));
       } catch (error) {
         writeError = safeError(error);
         if (writeError.code === 'RESOURCE_EXHAUSTED') throw writeError;
@@ -101,5 +101,6 @@ export async function readUnreadPage(chat, options) {
   }
   if (result.writeError) throw result.writeError;
   const more = chat.top === undefined ? full : cursor < chat.top;
+  if (more && cursor <= chat.cursor) options.stalled?.();
   return cursor > chat.cursor && more ? [{ ...chat, cursor }] : [];
 }

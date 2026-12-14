@@ -1,3 +1,4 @@
+import type { SweepBudget } from '../../domain/sweep-budget.ts';
 import type { Api } from 'teleproto';
 import type { SessionHealth } from '../../../sessions/domain/session-health.ts';
 import type { Invoke, RuntimeEntry, TelegramConnection } from '../../../../telegram/types.ts';
@@ -9,9 +10,10 @@ export type MessageEntry = RuntimeEntry & { discussions?: ReturnType<typeof crea
 export type LoadRoot = (id: number) => Promise<Api.Message | undefined>;
 export type FetchRoots = (ids: number[]) => Promise<readonly (Api.Message | null | undefined)[]>;
 export type VerifyPost = (postId: number, rootId: number) => Promise<boolean>;
-export type ProcessMessage = (message: Api.Message, origin?: Discussion, loadRoot?: LoadRoot, visitorId?: string) => Promise<void>;
+export type ProcessMessage = (message: Api.Message, origin?: Discussion, loadRoot?: LoadRoot, visitorId?: string, defer?: () => Promise<void>, edited?: boolean) => Promise<void>;
 
 export interface MessageHandlerOptions {
+  deferred?: HistoryStore['deferred'] | undefined;
   onMessage(message: IncomingMessage): Promise<void>;
   shouldRead(): boolean;
   canReadChat?(account: string, userId: string, chatId: string): boolean;
@@ -41,6 +43,7 @@ export type HistoryOptions = UpdateHooks & {
   userId?: string | undefined;
   discussionStore?: DiscussionStore | undefined;
   canReadChat?(id: string): boolean;
+  commentsEnabled?(id: string): boolean;
   discussionPagesPerSweep?: number;
 };
 
@@ -66,9 +69,12 @@ export type ReadOptions = MessageReader & {
   snapshot?: Snapshot | undefined;
   advance?: ((topic: number, cursor: number) => Promise<void>) | undefined;
   eligible?: (() => Promise<boolean>) | undefined;
+  defer?: ((id: number) => Promise<void>) | undefined;
+  stalled?: () => void;
   unavailable?: () => void;
 };
 export type DiscussionOptions = Pick<ReadOptions, 'client' | 'request' | 'invoke' | 'processMessage'> & UpdateHooks & {
+  budget?: SweepBudget;
   localProgress?: boolean;
   channel: Api.Channel;
   store: DiscussionStore;

@@ -10,6 +10,7 @@ export type AcquireKey = (keyId: string, onLost: () => void) => NonNullable<Sess
 export type AccountUpdateOptions = {
   onMessage: MessageHandlerOptions['onMessage'];
   shouldRead?: MessageHandlerOptions['shouldRead'];
+  commentsEnabled?(name: string, user: string, id: string): boolean;
   canReadChat?: MessageHandlerOptions['canReadChat'];
   unreadWaits?: UnreadWaitStore;
   discussionStore?: DiscussionStore;

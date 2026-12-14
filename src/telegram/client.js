@@ -124,7 +124,16 @@ export function createTelegramMonitor(options) {
     return active(entry) && (!userId || entry.userId === userId) ? entry.health : undefined;
   }
 
-  return { connect, connectedSessions, releaseInactive, withRemovalLock, targetAccount, stop, probe, healthFor };
+  /** @param {string} name @param {string} userId @param {string} chatId */
+  function requestCheck(name, userId, chatId) {
+    const entry = sessions.get(name);
+    if (!active(entry) || entry.userId !== userId || !entry.reader) return false;
+    entry.health?.prioritize(chatId);
+    entry.reader.wake();
+    return true;
+  }
+
+  return { requestCheck, connect, connectedSessions, releaseInactive, withRemovalLock, targetAccount, stop, probe, healthFor };
 }
 
 /** Keep successful accounts online when another saved session fails at startup.

@@ -8,6 +8,13 @@ import "matches.proto";
 service TelegramSessions {
   // Check access without enumerating stored sessions or their chats.
   rpc Ping(EmptyRequest) returns (EmptyRequest);
+  rpc SaveReview(ReviewInput) returns (EmptyRequest);
+  rpc PreviewRules(RulePreview) returns (RulePreviewResult);
+  rpc ListPriorities(PriorityRequest) returns (PriorityPage);
+  rpc ReadMatchAlerts(MatchAlertRequest) returns (MatchAlertBatch);
+  rpc GetActivity(EmptyRequest) returns (ActivityPage);
+  rpc SetPreferences(WorkspaceSettings) returns (EmptyRequest);
+  rpc RequestBackup(EmptyRequest) returns (EmptyRequest);
   rpc ListMatches(MatchFeedRequest) returns (MatchFeedPage);
   // Only when one item or the collection picker exceeds the unary budget.
   // Append collections and same-ID reasons in order. The last frame carries the cursor.
@@ -50,6 +57,8 @@ service TelegramSessions {
   rpc StreamCaptureScenarios(EmptyRequest) returns (stream CaptureCatalog);
   rpc SaveCaptureScenario(SaveCaptureScenarioRequest) returns (CaptureScenario);
   rpc DeleteCaptureScenario(CaptureScenarioKey) returns (EmptyRequest);
+  rpc ListMonitoring(MonitorQuery) returns (MonitorPage);
+  rpc ControlSource(SourceCommand) returns (EmptyRequest);
   rpc GetChatCapture(ChatCaptureSelection) returns (SelectedMemberships);
   rpc SetChatCapture(ChatCaptureRequest) returns (EmptyRequest);
   rpc SetParticipation(ParticipationRequest) returns (SessionInfo) { option deprecated = true; }
@@ -182,6 +191,53 @@ message SessionInfo {
   optional bool restricted = 17;
   optional string membership_state = 18;
   optional string last_sync_at = 19;
+  // Last successful sweep. Deferred includes channels with more comment pages.
+  optional uint32 discussion_channels = 20;
+  optional uint32 deferred_discussions = 21;
+  optional uint32 sweep_requests = 22;
+}
+
+message MonitorQuery {
+  uint32 offset = 1;
+  string search = 2;
+}
+
+message SourceCommand {
+  string account_name = 1;
+  string user_id = 2;
+  string chat_id = 3;
+  string action = 4;
+  string revision = 5;
+}
+
+message SourceMonitor {
+  string account_name = 1;
+  string user_id = 2;
+  string chat_id = 3;
+  string title = 4;
+  string mode = 5;
+  string revision = 6;
+  string state = 7;
+  string checked_at = 8;
+  uint32 pending = 9;
+  uint32 exhausted = 10;
+  bool paused = 11;
+  string scenario = 12;
+  string comments_state = 13;
+  bool conflict = 14;
+  bool ignore_edits = 15;
+}
+
+message MonitorPage {
+  repeated SourceMonitor sources = 1;
+  uint32 total = 2;
+  uint32 pending = 3;
+  uint32 exhausted = 4;
+  uint32 delayed = 5;
+  uint32 errors = 6;
+  string rules_revision = 7;
+  string active_revision = 8;
+  bool rules_stale = 9;
 }
 
 message SessionListRequest {

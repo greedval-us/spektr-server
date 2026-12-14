@@ -21,6 +21,8 @@ export class RuleIndexManager {
     this.#source = source;
   }
 
+  get revision() { return this.#loadedRevision; }
+
   get active() {
     return this.#index?.match ?? this.#source.fallbackMatchRules;
   }

@@ -12,11 +12,13 @@ export type Discussion = {
 };
 
 export type IncomingMessage = CaptureMessage & MatchInput & {
+  liveEdit?: boolean;
   messageId: string;
   text: string;
   sentAt: Date;
   details?: {
     discussion?: (Discussion & { postUrl?: string; commentUrl?: string }) | null;
+    editedAt?: string | null;
     protectedContent?: boolean;
     ttlSeconds?: number | null;
     media?: { type?: string; ttlSeconds?: number | null } | null;

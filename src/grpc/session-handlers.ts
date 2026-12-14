@@ -1,3 +1,4 @@
+import { logEvent } from '../shared/logger.ts';
 import { createHash } from 'node:crypto';
 import type grpc from '@grpc/grpc-js';
 import type { TelegramSessionsDefinition, TelegramSessionsHandlers } from '../../.cache/grpc/spektr/v1/TelegramSessions.js';
@@ -22,7 +23,7 @@ export type ServiceHandlers = {
 export type Handlers = ReturnType<typeof createServices>['handlers'];
 export type Secured = ReturnType<typeof secureWith>;
 
-function secureWith(authorize: ReturnType<typeof requireAuthorization>) {
+function secureWith(authorize: ReturnType<typeof requireAuthorization>, activity: Handlers['activity']) {
   return function secured<Req, Res>(
     invoke: (request: Req, viewer: string, call: grpc.ServerUnaryCall<Req, Res>) => Res | Promise<Res>,
     formatError?: typeof participationError,
@@ -31,7 +32,10 @@ function secureWith(authorize: ReturnType<typeof requireAuthorization>) {
       const viewer = await authorize(call);
       // Authorization can wait for the database after the caller has gone away.
       if (call.cancelled) throw failure('CANCELLED');
-      return invoke(call.request, viewer, call);
+      const reply = await invoke(call.request, viewer, call);
+      // A committed command must not be retried because its audit sink is unavailable.
+      if (activity) await activity.record(viewer, call.getPath(), call.request).catch(() => logEvent('workspace.audit.failed'));
+      return reply;
     }, formatError);
   };
 }
@@ -44,9 +48,15 @@ export function sessionHandlers(
 ): ServiceHandlers {
   const serializePage = service.ListMatches.responseSerialize;
 
-  const secured = secureWith(authorize);
+  const secured = secureWith(authorize, handlers.activity);
 
   return {
+    saveReview: secured((request, viewer) => handlers.reviews.save(viewer, request)),
+    previewRules: secured(request => handlers.ruleTester.preview(request)),
+    readMatchAlerts: secured(({ afterId = '' }, viewer) => handlers.activity.matchAlerts(viewer, afterId)),
+    getActivity: secured((_request, viewer) => handlers.activity.list(viewer)),
+    setPreferences: secured((request, viewer) => handlers.activity.preferences(viewer, request)),
+    requestBackup: secured(() => handlers.activity.backup()),
     ping: secured(() => ({})),
     listMatches: secured(async (request, viewer) => boundedPage(await handlers.matchFeed.list(request, viewer), serializePage)),
     streamMatch: streamMatch(authorize, handlers.matchFeed, serializePage),

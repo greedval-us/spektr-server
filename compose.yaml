@@ -45,6 +45,22 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+  backup:
+    image: postgres:17-bookworm
+    profiles: [backup]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGDATABASE: spektr
+      PGUSER: spektr
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    entrypoint: ["/bin/sh", "/opt/backup.sh"]
+    volumes:
+      - ./scripts/backup.sh:/opt/backup.sh:ro
+      - ./backups:/backups
   db:
     image: postgres:17-bookworm
     restart: unless-stopped

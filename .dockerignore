@@ -2,6 +2,7 @@
 .github
 .env
 .env.*
+backups
 node_modules
 sessions
 *.session

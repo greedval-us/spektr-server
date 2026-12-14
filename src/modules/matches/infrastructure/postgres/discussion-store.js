@@ -33,6 +33,16 @@ export function createDiscussionStore(pool) {
         ON CONFLICT (telegram_user_id, channel_id, group_id) DO UPDATE SET cursor = excluded.cursor
         WHERE current.cursor < excluded.cursor`, [userId, channelId, groupId, cursor]);
     },
+    async threadPosition({ userId, channelId, groupId }) {
+      /** @type {{ rows: {last_thread_id: number | null}[] }} */
+      const result = await pool.query(`SELECT last_thread_id FROM telegram_discussion_cursors
+        WHERE telegram_user_id=$1 AND channel_id=$2 AND group_id=$3`, [userId, channelId, groupId]);
+      return Number(result.rows[0]?.last_thread_id ?? 0);
+    },
+    async saveThreadPosition({ userId, channelId, groupId, postId }) {
+      await pool.query(`UPDATE telegram_discussion_cursors SET last_thread_id=$4
+        WHERE telegram_user_id=$1 AND channel_id=$2 AND group_id=$3`, [userId, channelId, groupId, postId]);
+    },
     async setRotation({ userId, channelId, groupId, offsetId }) {
       await pool.query(`UPDATE telegram_discussion_cursors SET rotation_offset = $4
         WHERE telegram_user_id = $1 AND channel_id = $2 AND group_id = $3`, [userId, channelId, groupId, offsetId]);

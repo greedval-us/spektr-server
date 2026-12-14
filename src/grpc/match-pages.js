@@ -1,3 +1,4 @@
+import { itemCursor } from '../modules/matches/infrastructure/postgres/feed-page.js';
 import { writeFrame } from './stream.js';
 import { grpcLimits } from '../config/network.js';
 import { errorCode, failure } from '../errors.js';
@@ -18,10 +19,10 @@ export function boundedPage(page, serialize, budget = grpcLimits.maxFeedPageByte
   if (bytes > budget) throw failure('OUT_OF_RANGE');
   for (const [index, item] of items.entries()) {
     bytes += serialize({ items: [item] }).length;
-    const nextBeforeId = index + 1 === items.length ? page.nextBeforeId : item.id;
+    const nextBeforeId = index + 1 === items.length ? page.nextBeforeId : itemCursor(item);
     if (bytes + serialize(nextBeforeId === undefined ? {} : { nextBeforeId }).length > budget) {
       if (!index) throw failure('OUT_OF_RANGE');
-      const cursor = items[index - 1]?.id;
+      const cursor = itemCursor(items[index - 1]);
       if (!cursor) throw failure('OUT_OF_RANGE');
       return { ...page, items: items.slice(0, index), nextBeforeId: cursor };
     }

@@ -4,11 +4,12 @@ import type { Invoke, TelegramConnection } from '../../../../telegram/types.ts';
 import type { HistoryTask } from './types.ts';
 import { previewActive } from './visitor-history.ts';
 
-export function pacedRequests(client: TelegramConnection, pause: () => void | Promise<void>, check: () => void) {
+export function pacedRequests(client: TelegramConnection, pause: () => void | Promise<void>, check: () => void, count?: () => void) {
   async function request<T>(run: () => Promise<T>) {
     check();
     await pause();
     check();
+    count?.();
     const result = await (client.withDispatchCheck ? client.withDispatchCheck(check, run) : run());
     check();
     return result;
