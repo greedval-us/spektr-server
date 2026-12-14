@@ -6,7 +6,7 @@ import { clearance } from '../../../../db/join-clearance.js';
 
 /** @typedef {{
  *   account: string, telegram_user_id: string | null, accepts_joins: boolean,
- *   restricted: boolean, joined_count: string | null
+ *   restricted: boolean, joined_count: string | null, synced_at: Date | null
  * }} SessionRow */
 /** @typedef {{acquired: boolean, cleaning: boolean, restricted: boolean}} ParticipationCheck */
 
@@ -16,8 +16,9 @@ function unavailableAccount(participationReason) {
 }
 
 /** @param {import('pg').Pool | import('pg').PoolClient} pool @param {string[]} names
- * @param {readonly import('../../domain/session.ts').SessionIdentity[]} onlineSessions */
-export async function listSessionInfo(pool, names, onlineSessions) {
+ * @param {readonly import('../../domain/session.ts').SessionIdentity[]} onlineSessions
+ * @param {boolean} [includeHealth] */
+export async function listSessionInfo(pool, names, onlineSessions, includeHealth = false) {
   if (names.length === 0) return [];
   const online = new Map(onlineSessions.map(session => [session.accountName, session.userId]));
   // Count by the (account, chat_id) key only for a matching snapshot.
@@ -29,7 +30,7 @@ export async function listSessionInfo(pool, names, onlineSessions) {
         WHERE r.telegram_user_id = coalesce(requested.online_id, a.telegram_user_id)) AS restricted,
       CASE WHEN snapshot.account IS NOT NULL THEN
         (SELECT count(*) FROM telegram_memberships m WHERE m.account = snapshot.account)
-      END AS joined_count
+      END AS joined_count, snapshot.synced_at
     FROM unnest($1::text[], $2::bigint[]) AS requested(account, online_id)
     LEFT JOIN telegram_accounts a ON a.account = requested.account
     LEFT JOIN telegram_membership_snapshots snapshot ON snapshot.account = requested.account
@@ -42,6 +43,7 @@ export async function listSessionInfo(pool, names, onlineSessions) {
     const acceptsJoins = !row.restricted && (row.telegram_user_id === null
       ? connected : row.accepts_joins && (!connected || row.telegram_user_id === userId));
     return { accountName, userId, connected, acceptsJoins,
+      ...(includeHealth && { restricted: row.restricted, lastSyncAt: row.synced_at?.toISOString() ?? '' }),
       ...(row.joined_count !== null && { joinedCount: Number(row.joined_count) }) };
   });
 }

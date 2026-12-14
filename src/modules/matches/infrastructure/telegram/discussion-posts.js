@@ -58,7 +58,7 @@ async function scanPost(options, post, { key, state, peer, since, previous }) {
     const page = await processThreadPage(options, { post, peer, since, root, origin, protectedThread, cursor });
     if (!page || !isActive()) return false;
     const group = discussion.chats?.find(chat => chat instanceof Api.Channel && utils.getPeerId(chat) === groupId);
-    if (page.readMaxId && group instanceof Api.Channel && !group.min && group.accessHash != null) {
+    if (!options.localProgress && page.readMaxId && group instanceof Api.Channel && !group.min && group.accessHash != null) {
       await acknowledgeDiscussion(invoke, { peer: utils.getInputPeer(group), msgId: root.id, readMaxId: page.readMaxId }, true);
     }
     if (!isActive() || page.cursor <= previous) return false;

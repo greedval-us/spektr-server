@@ -13,7 +13,7 @@ import { createUnreadHistory } from '../../../matches/infrastructure/telegram/un
 import { startUnreadReader } from '../../../matches/infrastructure/telegram/unread-reader.js';
 
 /** @param {AccountUpdateOptions} options @param {UpdateLifecycle} lifecycle */
-export function createAccountUpdates({ onMessage, unreadWaits, discussionStore, recordError, onMembershipChange,
+export function createAccountUpdates({ onMessage, unreadWaits, discussionStore, historyStore, recordError, onMembershipChange, onRevoked,
   shouldRead = () => true, canReadChat = () => true, unreadTiming = unreadSchedule }, { active, isStopping, close }) {
   const messages = createMessageHandler({ onMessage, shouldRead, canReadChat, isStopping });
 
@@ -23,6 +23,7 @@ export function createAccountUpdates({ onMessage, unreadWaits, discussionStore, 
     const { client, name } = entry;
     client.onError = async error => {
       if (!entry.userId || isStopping() || entry.closing) return;
+      if (client.updates.authorizationError) onRevoked?.(name);
       await recordError?.({ operation: 'updates', accountName: name, userId: entry.userId, error: client.updates.authorizationError ?? error });
       if (client.updates.authorizationError) {
         logEvent('telegram.authorization.lost', { accountName: name });
@@ -52,13 +53,14 @@ export function createAccountUpdates({ onMessage, unreadWaits, discussionStore, 
     }
     if (!unreadWaits) return;
     const scan = createUnreadHistory(client, {
-      userId, discussionStore, canReadChat: chatId => canReadChat(name, userId, chatId),
+      account: name, userId, discussionStore, historyStore, health: entry.health,
+      canReadChat: chatId => canReadChat(name, userId, chatId),
       getHintedPosts: discussions?.hintedPosts, rememberRestrictedThread: discussions?.rememberThread,
     });
     entry.reader = startUnreadReader({
-      userId, waits: unreadWaits, scan,
+      userId, waits: unreadWaits, scan, health: entry.health,
       isActive: () => active(entry) && shouldRead(),
-      processMessage: (message, discussion, loadRoot) => messages.processMessage(entry, message, discussion, loadRoot),
+      processMessage: (...args) => messages.processMessage(entry, ...args),
       schedule: client.scheduleRequest ? { ...unreadTiming, requestGapMs: 0 } : unreadTiming,
     });
   }

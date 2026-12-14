@@ -2,8 +2,9 @@ import type { CaptureMessage } from '../../capture/domain/policy.ts';
 import type { MatchInput } from '../../rules/domain/rule.ts';
 
 // Telegram post and comment IDs use positive signed 32-bit integers.
+export const maxTelegramMessageId = 0x7fffffff;
 export function isTelegramMessageId(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 0x7fffffff;
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= maxTelegramMessageId;
 }
 
 export type Discussion = {

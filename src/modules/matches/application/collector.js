@@ -8,10 +8,11 @@ import { RuleIndexManager } from '../../rules/application/rule-index-manager.ts'
 /**
  * @param {RuleSource & {
  *   saveMessage(message: IncomingMessage, matches: RuleMatch[]): Promise<void>,
+ *   processed?(message: IncomingMessage, matched: boolean): void,
  *   capture?: {match(message: IncomingMessage, matchRules: MatchRules): RuleMatch[] | null}
  * }} options
  */
-export function createMessageCollector({ saveMessage, capture, ...source }) {
+export function createMessageCollector({ saveMessage, capture, processed, ...source }) {
   const index = new RuleIndexManager(source);
   /** @type {{update: Promise<void>, settled: Promise<void>} | undefined} */
   let applying;
@@ -43,6 +44,7 @@ export function createMessageCollector({ saveMessage, capture, ...source }) {
       const matches = capture ? capture.match(message, matchRules) : matchRules(message);
       if (!matches) return;
       if (matches.length || message.details?.discussion) await saveMessage(message, matches);
+      processed?.(message, matches.length > 0);
     },
   };
 }

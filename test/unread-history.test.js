@@ -76,6 +76,123 @@ function fixture({ rows, chats, messages = [], participant, intercept, scanOptio
   return { client, scan: createUnreadHistory(client, scanOptions), options, saved, reads, calls };
 }
 
+function durable(startedAt = 500, visitors = []) {
+  const cursors = new Map();
+  const historyStore = {
+    async snapshot(account, userId) {
+      assert.deepEqual([account, userId], ['work', '923']);
+      return { startedAt, visitors, cursors: new Map(cursors) };
+    },
+    async advance(userId, chatId, topic, cursor) {
+      assert.equal(userId, '923');
+      cursors.set(chatId + ':' + topic, cursor);
+    },
+    async eligible() { return true; },
+  };
+  return { cursors, scanOptions: { account: 'work', userId: '923', historyStore } };
+}
+
+test('local progress survives restart, a phone reading ahead, and a partial write failure', async () => {
+  const { cursors, scanOptions } = durable(502);
+  const id = utils.getPeerId(channel);
+  const input = { chats: [channel], rows: [row(channel, 4, 4)], scanOptions,
+    messages: [1, 2, 3, 4].map(n => msg(channel, n, 500 + n)) };
+  const first = fixture(input);
+  await assert.rejects(first.scan({ ...first.options, processMessage: async m => {
+    if (m.id === 3) throw Error('write failed');
+    await first.options.processMessage(m);
+  } }));
+  assert.deepEqual(first.saved, [[id, 2]]);
+  assert.equal(cursors.get(id + ':0'), 2);
+  const second = fixture(input);
+  await second.scan(second.options);
+  await second.scan(second.options);
+  assert.deepEqual(second.saved, [[id, 3], [id, 4]]);
+  assert.deepEqual([...first.reads, ...second.reads], []);
+});
+
+test('visitor replay requires a pinned peer and live permission, never joins or marks read', async () => {
+  const chat = new Api.Channel({ id: 456n, accessHash: 9n, megagroup: true, left: true, date: 1 });
+  const chatId = utils.getPeerId(chat);
+  const visitor = { id: '8', chatId, kind: 'username', value: 'public_test', since: 501 };
+  const { scanOptions } = durable(500, [visitor]);
+  const f = fixture({ scanOptions, rows: [], chats: [chat], messages: [msg(chat, 1, 500), msg(chat, 2, 501)],
+    intercept(r) {
+      if (r instanceof Api.contacts.ResolveUsername) return { peer: utils.getPeer(chat), chats: [chat] };
+    } });
+  const handler = createMessageHandler({ shouldRead: () => true, isStopping: () => false,
+    onMessage: async m => f.saved.push(m.messageId) });
+  const options = { ...f.options, processMessage: (...args) => handler.processMessage({ name: 'work', userId: '923' }, ...args) };
+  visitor.chatId = '-100999';
+  await f.scan(options);
+  visitor.chatId = chatId;
+  chat.noforwards = true;
+  await f.scan(options);
+  chat.noforwards = false;
+  scanOptions.historyStore.eligible = async () => false;
+  await f.scan(options);
+  assert.deepEqual(f.saved, []);
+  scanOptions.historyStore.eligible = async () => true;
+  await f.scan(options);
+  assert.deepEqual(f.saved, ['2']);
+  assert.deepEqual(f.reads, []);
+});
+
+test('visitor history has no artificial upper bound on message IDs', async () => {
+  const chat = new Api.Channel({ id: 459n, accessHash: 9n, left: true, megagroup: true });
+  const chatId = utils.getPeerId(chat);
+  const { scanOptions, cursors } = durable(500, [{ id: '10', chatId, kind: 'username', value: 'open_chat', since: 500 }]);
+  const lastId = 0x7fffffff;
+  const f = fixture({ scanOptions, chats: [chat], rows: [], messages: [msg(chat, lastId, 501)],
+    intercept(request) {
+      if (request instanceof Api.contacts.ResolveUsername) return { peer: utils.getPeer(chat), chats: [chat] };
+    } });
+  await f.scan(f.options);
+  assert.deepEqual(f.saved, [[chatId, lastId]]);
+  assert.equal(cursors.get(chatId + ':0'), lastId);
+});
+
+test('invite previews require an unexpired Telegram grant and stop after the target is removed', async () => {
+  const chat = new Api.Channel({ id: 457n, accessHash: 9n, megagroup: true, left: true, date: 1 });
+  const chatId = utils.getPeerId(chat);
+  const visitor = { id: '9', chatId, kind: 'invite_hash', value: 'preview', since: 500 };
+  const { scanOptions, cursors } = durable(500, [visitor]);
+  let expires = 1;
+  const f = fixture({ scanOptions, rows: [], chats: [chat],
+    messages: Array.from({ length: 103 }, (_, i) => msg(chat, i + 1, 501)),
+    intercept(r) {
+      if (r instanceof Api.messages.CheckChatInvite) return new Api.ChatInvitePeek({ chat, expires });
+    } });
+  await f.scan(f.options);
+  assert.equal(f.saved.length, 0);
+  expires = Math.floor(Date.now() / 1000) + 60;
+  scanOptions.historyStore.eligible = async () => f.saved.length < 100;
+  await f.scan(f.options);
+  assert.equal(cursors.get(chatId + ':0'), 100);
+  scanOptions.historyStore.eligible = async () => true;
+  await f.scan(f.options);
+  assert.equal(f.saved.length, 103);
+  assert.equal(f.reads.length, 0);
+});
+
+test('forum replay uses local topic progress even when Telegram has no unread messages', async () => {
+  const chat = new Api.Channel({ id: 458n, accessHash: 9n, megagroup: true, forum: true, date: 1 });
+  const id = utils.getPeerId(chat);
+  const { scanOptions, cursors } = durable();
+  cursors.set(id + ':23', 25);
+  const replyTo = new Api.MessageReplyHeader({ forumTopic: true, replyToMsgId: 23 });
+  const messages = [msg(chat, 25, 501, { replyTo }), msg(chat, 30, 502, { replyTo })];
+  const f = fixture({ scanOptions, rows: [row(chat, 30, 30)], chats: [chat], messages,
+    intercept(r) {
+      if (r instanceof Api.messages.GetForumTopics) return { count: 1, messages,
+        topics: [new Api.ForumTopic({ id: 23, topMessage: 30, readInboxMaxId: 30, unreadCount: 0 })] };
+    } });
+  await f.scan(f.options);
+  assert.deepEqual(f.saved, [[id, 30]]);
+  assert.equal(cursors.get(id + ':23'), 30);
+  assert.deepEqual(f.reads, []);
+});
+
 test('a comment replayed through group history still obeys the linked channel pause and scenario', async () => {
   const chat = new Api.Channel({ id: 777n, accessHash: 7n, date: 1, megagroup: true });
   const entry = { name: 'reader', userId: '923', discussions: createDiscussionUpdates() };

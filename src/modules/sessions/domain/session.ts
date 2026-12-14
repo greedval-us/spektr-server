@@ -1,3 +1,5 @@
+import type { SessionHealth } from './session-health.ts';
+
 export type SessionIdentity = Readonly<{ accountName: string; userId: string }>;
 
 export interface SessionTransport {
@@ -12,6 +14,7 @@ type Lifecycle =
   | { phase: 'closing' | 'closed'; userId: string | undefined; closing: Promise<void> };
 
 export class SessionEntry {
+  health?: SessionHealth;
   readonly name: string;
   readonly keyId: string;
   readonly client: SessionTransport;

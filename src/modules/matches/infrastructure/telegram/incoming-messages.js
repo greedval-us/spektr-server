@@ -79,8 +79,8 @@ export function createMessageHandler({ onMessage, shouldRead, canReadChat = () =
   /** @type {Set<Promise<void>>} */
   const pending = new Set();
 
-  /** @param {MessageEntry} entry @param {Api.Message} message @param {Discussion} [source] @param {LoadRoot} [loadRoot] */
-  async function processMessage(entry, message, source, loadRoot) {
+  /** @param {MessageEntry} entry @param {Api.Message} message @param {Discussion} [source] @param {LoadRoot} [loadRoot] @param {string} [visitorId] */
+  async function processMessage(entry, message, source, loadRoot, visitorId) {
     if (!isGroupMessage(message)) return;
     /** @type {Discussion | typeof pendingDiscussionCheck | undefined} */
     let discussion = source;
@@ -89,7 +89,9 @@ export function createMessageHandler({ onMessage, shouldRead, canReadChat = () =
     const allowed = id => canReadChat(entry.name, entry.userId ?? '', id);
     const enabled = () => !isStopping() && !entry.closing && shouldRead() && allowed(chatId);
     if (!enabled() || excludesCapture(message)) return;
-    if (!discussion && !readableInGroup(message)) return;
+    if (visitorId) {
+      if (visitorId !== chatId || (message.chat && 'bannedRights' in message.chat && message.chat.bannedRights?.viewMessages)) return;
+    } else if (!discussion && !readableInGroup(message)) return;
     if (!discussion && entry.discussions && message.replyTo) {
       const fetch = loadRoot ? undefined : liveRoots(entry.client, message.chat, chatId, enabled);
       discussion = await entry.discussions.resolveOrigin(message, chatId, loadRoot, fetch);
@@ -111,7 +113,10 @@ export function createMessageHandler({ onMessage, shouldRead, canReadChat = () =
     try {
       if (!isGroupMessage(message)) return;
       work = entry.verified.promise.then(accepted => {
-        if (accepted) return processMessage(entry, message);
+        if (accepted) {
+          entry.health?.message();
+          return processMessage(entry, message);
+        }
       });
       pending.add(work);
       await work;

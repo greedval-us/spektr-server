@@ -1,14 +1,15 @@
 import type { Api } from 'teleproto';
+import type { SessionHealth } from '../../../sessions/domain/session-health.ts';
 import type { Invoke, RuntimeEntry, TelegramConnection } from '../../../../telegram/types.ts';
 import type { Discussion, IncomingMessage } from '../../domain/message.ts';
-import type { DiscussionKey, DiscussionState, DiscussionStore, UnreadWaitStore } from '../../ports/history.ts';
+import type { DiscussionKey, DiscussionState, DiscussionStore, HistoryStore, Snapshot, UnreadWaitStore, Visitor } from '../../ports/history.ts';
 import type { createDiscussionUpdates } from './discussion-updates.js';
 
 export type MessageEntry = RuntimeEntry & { discussions?: ReturnType<typeof createDiscussionUpdates> };
 export type LoadRoot = (id: number) => Promise<Api.Message | undefined>;
 export type FetchRoots = (ids: number[]) => Promise<readonly (Api.Message | null | undefined)[]>;
 export type VerifyPost = (postId: number, rootId: number) => Promise<boolean>;
-export type ProcessMessage = (message: Api.Message, origin?: Discussion, loadRoot?: LoadRoot) => Promise<void>;
+export type ProcessMessage = (message: Api.Message, origin?: Discussion, loadRoot?: LoadRoot, visitorId?: string) => Promise<void>;
 
 export interface MessageHandlerOptions {
   onMessage(message: IncomingMessage): Promise<void>;
@@ -21,6 +22,7 @@ export type Scan = (options: {
   processMessage: ProcessMessage; isActive(): boolean; pause(): void | Promise<void>;
 }) => Promise<void>;
 export interface ReaderOptions {
+  health?: SessionHealth | undefined;
   userId: string;
   waits: Pick<UnreadWaitStore, 'remaining' | 'postpone'>;
   scan: Scan;
@@ -33,6 +35,9 @@ type UpdateHooks = {
   rememberRestrictedThread?: ((origin: Discussion) => void) | undefined;
 };
 export type HistoryOptions = UpdateHooks & {
+  health?: SessionHealth | undefined;
+  account?: string;
+  historyStore?: HistoryStore | undefined;
   userId?: string | undefined;
   discussionStore?: DiscussionStore | undefined;
   canReadChat?(id: string): boolean;
@@ -40,21 +45,31 @@ export type HistoryOptions = UpdateHooks & {
 };
 
 export type Dialog = {
+  visitor?: Visitor;
+  expires?: number;
   entity: Api.Channel | Api.Chat;
   joinedAt?: number | null | undefined;
   discussion?: false;
 };
 export type Forum = Dialog & { topics: { seen: Set<number>; offsetTopic: number; offsetDate: number; offsetId: number } };
-export type Unread = Dialog & { cursor: number; top: number; topicId?: number; topics?: never };
+export type Unread = Dialog & { cursor: number; top?: number; initialSince?: number; topicId?: number; topics?: never };
 export type DiscussionDialog = { entity: Api.Channel; discussion: true };
 export type HistoryPage = Forum | Unread | DiscussionDialog;
+export type HistoryTask = HistoryPage | { lookup: Visitor; discussion?: false };
 
 export interface MessageReader {
   client: Pick<TelegramConnection, 'getMessages'>;
   request<T>(run: () => Promise<T>): Promise<T>;
 }
-export type ReadOptions = MessageReader & { invoke: Invoke; check(): void; processMessage: ProcessMessage };
-export type DiscussionOptions = Omit<ReadOptions, 'check'> & UpdateHooks & {
+export type ReadOptions = MessageReader & {
+  invoke: Invoke; check(): void; processMessage: ProcessMessage;
+  snapshot?: Snapshot | undefined;
+  advance?: ((topic: number, cursor: number) => Promise<void>) | undefined;
+  eligible?: (() => Promise<boolean>) | undefined;
+  unavailable?: () => void;
+};
+export type DiscussionOptions = Pick<ReadOptions, 'client' | 'request' | 'invoke' | 'processMessage'> & UpdateHooks & {
+  localProgress?: boolean;
   channel: Api.Channel;
   store: DiscussionStore;
   monitoringStartedAt: number;

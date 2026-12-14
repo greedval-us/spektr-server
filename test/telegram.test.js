@@ -134,6 +134,32 @@ test('a Telegram wait stops other requests for the same account and survives rec
   }
 });
 
+test('a quiet account probes Telegram, tolerates temporary errors, and replaces a stalled transport', async t => {
+  t.mock.method(TelegramClient.prototype, 'connect', async function () {
+    Object.defineProperty(this, 'connected', { value: true });
+  });
+  t.mock.method(TelegramClient.prototype, 'getMe', async () => new Api.User({ id: 62n }));
+  const destroy = t.mock.method(TelegramClient.prototype, 'destroy', async () => {});
+  const calls = t.mock.method(TelegramClient.prototype, 'invoke', async request => {
+    assert.ok(request instanceof Api.updates.GetState);
+    throw Error('network');
+  });
+  const monitor = createTelegramMonitor({ ...monitorOptions, supervision: { probeMs: 1, maxFailures: 2, staleMs: 100 } });
+  t.after(() => monitor.stop());
+  const saved = { name: 'work', session: fakeSession(1) };
+  await monitor.connect(saved);
+  monitor.healthFor('work').lastRequest = 0;
+  assert.equal(await monitor.probe('work'), 'online');
+  assert.equal(await monitor.probe('work'), 'offline');
+  assert.equal(calls.mock.callCount(), 2);
+  assert.equal(destroy.mock.callCount(), 1);
+  await monitor.connect(saved);
+  assert.equal(monitor.healthFor('work').probeFailures, 0);
+  monitor.healthFor('work').wait(60_000);
+  assert.equal(await monitor.probe('work'), 'online');
+  assert.equal(calls.mock.callCount(), 2);
+});
+
 test('deletion guards a connected client and releases an offline transport before it can reconnect', async t => {
   let online = true;
   t.mock.method(TelegramClient.prototype, 'connect', async function () {

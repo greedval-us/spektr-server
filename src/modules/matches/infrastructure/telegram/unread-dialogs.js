@@ -1,6 +1,7 @@
 // @ts-check
 /** @import { Forum, Unread, DiscussionDialog } from './types.ts' */
 /** @import { Invoke } from '../../../../telegram/types.ts' */
+import { dialogRange, historyKey } from '../../domain/history-position.ts';
 import { Api, helpers, utils } from 'teleproto';
 import { unreadSchedule } from '../../../../config/telegram.js';
 import { dialogMembership, isGroup } from '../../../../telegram/dialog-membership.js';
@@ -8,12 +9,6 @@ import { dialogMembership, isGroup } from '../../../../telegram/dialog-membershi
 /** @typedef {Api.messages.Dialogs | Api.messages.DialogsSlice} DialogPage */
 /** @typedef {Map<string, Api.TypeChat | Api.User>} DialogEntities */
 /** @typedef {{ offsetPeer: Api.TypeInputPeer, offsetId: number, offsetDate: number }} DialogCursor */
-
-/** @param {Api.Dialog | Api.ForumTopic} row */
-function hasUnread(row) {
-  return row.unreadCount > 0 && Number.isInteger(row.readInboxMaxId) &&
-    row.readInboxMaxId >= 0 && row.topMessage > row.readInboxMaxId;
-}
 
 /** @param {Api.TypeMessage | undefined} message */
 function messageDate(message) {
@@ -85,8 +80,10 @@ function isReadableGroup(entity) {
     !('min' in entity && entity.min) && !('bannedRights' in entity && entity.bannedRights?.viewMessages);
 }
 
-/** @param {Invoke} invoke @param {boolean} includeDiscussions @param {(id:string) => boolean} [canReadChat] */
-export async function unreadDialogs(invoke, includeDiscussions, canReadChat = () => true) {
+/** @param {Invoke} invoke @param {boolean} includeDiscussions @param {(id:string) => boolean} [canReadChat]
+ * @param {import('../../ports/history.ts').Snapshot} [snapshot]
+ * @param {import('./types.ts').HistoryOptions['health']} [health] */
+export async function unreadDialogs(invoke, includeDiscussions, canReadChat = () => true, snapshot, health) {
   /** @type {Map<string, Forum | Unread>} */
   const pending = new Map();
   /** @type {Map<string, DiscussionDialog>} */
@@ -96,31 +93,38 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
       if (!(dialog instanceof Api.Dialog)) continue;
       const id = utils.getPeerId(dialog.peer);
       const entity = entities.get(id);
-      if (pending.has(id) || !isReadableGroup(entity) || !canReadChat(id)) continue;
+      if (pending.has(id) || !isReadableGroup(entity)) continue;
+      if (!canReadChat(id)) {
+        health?.chat(id, 'paused');
+        continue;
+      }
+      health?.chat(id, entity.noforwards ? 'protected' : 'current');
       if (includeDiscussions && entity instanceof Api.Channel && entity.broadcast && entity.hasLink) {
         discussions.set(id, { entity, discussion: true });
       }
       if ('forum' in entity && entity.forum) {
         pending.set(id, { entity, topics: { seen: new Set(), offsetTopic: 0, offsetDate: 0, offsetId: 0 } });
-      } else if (hasUnread(dialog)) {
-        pending.set(id, { entity, cursor: dialog.readInboxMaxId, top: dialog.topMessage });
+      } else {
+        const range = dialogRange(dialog, historyKey(id), snapshot);
+        if (range) pending.set(id, { entity, ...range });
       }
+      if (pending.has(id) && !entity.noforwards) health?.chat(id, 'checking');
     }
   }
   return { pending: [...pending.values()], discussions };
 }
 
-/** @param {Forum} forum @param {Api.TypeInputPeer} peer @param {Invoke} invoke */
-export async function unreadTopicPage(forum, peer, invoke) {
+/** @param {Forum} forum @param {Api.TypeInputPeer} peer @param {Invoke} invoke @param {import('../../ports/history.ts').Snapshot} [snapshot] */
+export async function unreadTopicPage(forum, peer, invoke, snapshot) {
   const { seen, offsetTopic, offsetDate, offsetId } = forum.topics;
   const result = await invoke(new Api.messages.GetForumTopics({ peer, offsetTopic, offsetDate, offsetId, limit: unreadSchedule.pageSize }));
   const next = [];
   for (const topic of result.topics) {
     if (seen.has(topic.id)) continue;
     seen.add(topic.id);
-    if (topic instanceof Api.ForumTopic && !topic.short && hasUnread(topic)) {
-      next.push({ entity: forum.entity, joinedAt: forum.joinedAt, topicId: topic.id,
-        cursor: topic.readInboxMaxId, top: topic.topMessage });
+    if (topic instanceof Api.ForumTopic && !topic.short) {
+      const range = dialogRange(topic, historyKey(utils.getPeerId(peer), topic.id), snapshot);
+      if (range) next.push({ entity: forum.entity, joinedAt: forum.joinedAt, topicId: topic.id, ...range });
     }
   }
   const last = result.topics.findLast(t => t instanceof Api.ForumTopic);

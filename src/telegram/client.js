@@ -13,6 +13,9 @@ import { identifySession, personalUserId } from '../modules/sessions/infrastruct
 import { createSessionKeys, parseSession } from '../modules/sessions/infrastructure/telegram/session-keys.js';
 import { createSessionRegistry } from '../modules/sessions/infrastructure/session-registry.ts';
 import { createAccountAdapter } from './account.js';
+import { probeSession } from '../modules/sessions/infrastructure/telegram/session-probe.ts';
+import { SessionHealth } from '../modules/sessions/domain/session-health.ts';
+import { supervisionConfig } from '../config/supervision.ts';
 
 export { normalizeMessage } from '../modules/matches/infrastructure/telegram/incoming-messages.js';
 
@@ -26,6 +29,7 @@ export function createTelegramMonitor(options) {
   const { apiId, apiHash, recordError, acquireKey, unreadWaits, requestSchedule, onMembershipChange } = options;
   const requestsFor = requestSchedule && createRequestScheduler(unreadWaits, requestSchedule);
   const sessions = createSessionRegistry();
+  const supervision = options.supervision ?? supervisionConfig();
   const { active, close, isStopping, connectedSessions, releaseInactive } = sessions;
   const { lockForConnection, withRemovalLock } = createSessionKeys(acquireKey, close);
   const updates = createAccountUpdates(options, { active, isStopping, close });
@@ -46,9 +50,17 @@ export function createTelegramMonitor(options) {
       }
       const userId = personalUserId(self);
       sessions.claimIdentity(entry, userId);
+      const health = entry.health = new SessionHealth(supervision.staleMs);
       if (requestsFor) {
-        client.scheduleRequest = requestsFor(userId, entry.closed.signal, (method, error, retryAt) =>
-          recordError?.({ operation: 'rpc', accountName: name, userId, method, error, retryAt }));
+        const schedule = requestsFor(userId, entry.closed.signal, (method, error, retryAt) => {
+          if (retryAt) health.wait(Date.parse(retryAt) - Date.now());
+          return recordError?.({ operation: 'rpc', accountName: name, userId, method, error, retryAt });
+        });
+        client.scheduleRequest = async (send, cancelled, method, check) => {
+          const result = await schedule(send, cancelled, method, check);
+          health.request();
+          return result;
+        };
       }
       updates.start(entry);
       entry.verified.resolve(true);
@@ -65,6 +77,9 @@ export function createTelegramMonitor(options) {
     if (isStopping()) throw stoppingError();
     if (!apiId || !apiHash) throw new MonitorError('FAILED_PRECONDITION', 'Telegram API credentials are missing.');
     const { saved, keyId } = await parseSession(session);
+    // A manual retry can arrive before the next probe discovers the offline transport.
+    const previous = sessions.get(name);
+    if (previous?.phase === 'active' && previous.keyId === keyId && !active(previous)) await close(previous);
     const Client = requestsFor ? ScheduledTelegramClient : TelegramClient;
     const createClient = () => new Client(saved, apiId, apiHash, {
       baseLogger: new Logger(LogLevel.NONE),
@@ -93,7 +108,23 @@ export function createTelegramMonitor(options) {
     return createAccountAdapter(current, { signal, requireActive, active, onMembershipChange });
   }
 
-  return { connect, connectedSessions, releaseInactive, withRemovalLock, targetAccount, stop };
+  /** @param {string} name */
+  async function probe(name) {
+    const entry = sessions.get(name);
+    if (!entry || entry.closing) return /** @type {const} */ ('offline');
+    requireClient(entry);
+    const result = await probeSession(entry, supervision);
+    if (result !== 'online' && sessions.get(name) === entry) await close(entry);
+    return result;
+  }
+
+  /** @param {string} name @param {string} [userId] */
+  function healthFor(name, userId) {
+    const entry = sessions.get(name);
+    return active(entry) && (!userId || entry.userId === userId) ? entry.health : undefined;
+  }
+
+  return { connect, connectedSessions, releaseInactive, withRemovalLock, targetAccount, stop, probe, healthFor };
 }
 
 /** Keep successful accounts online when another saved session fails at startup.

@@ -3,13 +3,20 @@
 /** @import { RecordTelegramError } from '../../ports/telegram-journal.ts' */
 import { Api } from 'teleproto';
 import { isPositiveId } from '../../../../validation.js';
-import { rpcErrorName } from '../../../../telegram/group-errors.js';
+import { floodWait, rpcErrorName } from '../../../../telegram/group-errors.js';
+import { effectiveFloodWaitSeconds } from '../../../../telegram/flood-wait.js';
 import { invalidSession, MonitorError, stoppingError } from '../../../../telegram/monitor-error.js';
 
 const authorizationErrors = new Set([
   'AUTH_KEY_INVALID', 'AUTH_KEY_UNREGISTERED', 'AUTH_KEY_DUPLICATED',
   'SESSION_EXPIRED', 'SESSION_REVOKED', 'USER_DEACTIVATED', 'USER_DEACTIVATED_BAN',
 ]);
+
+/** @param {unknown} error */
+export function authorizationLost(error) {
+  return Boolean(error && typeof error === 'object' && (('code' in error && error.code === 401) ||
+    authorizationErrors.has(rpcErrorName(error))));
+}
 
 /** @param {RuntimeEntry} entry @param {{isStopping():boolean, recordError?: RecordTelegramError | undefined}} options */
 export function identifySession(entry, { isStopping, recordError }) {
@@ -20,11 +27,13 @@ export function identifySession(entry, { isStopping, recordError }) {
       return await entry.client.getMe();
     } catch (error) {
       if (!isStopping() && !entry.closing) await recordError?.({ operation: 'connect', accountName: entry.name, error });
-      if (error && typeof error === 'object' && (('code' in error && error.code === 401) ||
-          authorizationErrors.has(rpcErrorName(error)))) {
+      if (authorizationLost(error)) {
         throw invalidSession();
       }
-      throw new MonitorError('UNAVAILABLE', 'Could not reach Telegram to verify this account.');
+      const wait = floodWait(error);
+      const failure = new MonitorError('UNAVAILABLE', 'Could not reach Telegram to verify this account.');
+      if (wait) throw Object.assign(failure, { retryAfterSeconds: effectiveFloodWaitSeconds(wait) });
+      throw failure;
     }
   }
 

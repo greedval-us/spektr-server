@@ -1,4 +1,5 @@
 import { logEvent } from '../shared/logger.ts';
+import { supervisionConfig } from './supervision.ts';
 import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { isValidAccountName } from '../contracts/telegram.js';
 import { compileRules } from '../modules/rules/domain/index.js';
@@ -111,5 +112,5 @@ export async function loadConfig(env) {
   const credentials = env.TELEGRAM_API_ID || env.TELEGRAM_API_HASH
     ? telegramCredentials(env) : { apiId: undefined, apiHash: undefined };
   return { host, port, accounts, directory, matchRules, joinInterval, refreshInterval,
-    sessionScanConcurrency, sharedChatRetryMs, ...credentials };
+    sessionScanConcurrency, sharedChatRetryMs, supervision: supervisionConfig(env), ...credentials };
 }

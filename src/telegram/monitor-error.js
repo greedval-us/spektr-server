@@ -11,5 +11,6 @@ export function stoppingError() {
 }
 
 export function invalidSession() {
-  return new MonitorError('FAILED_PRECONDITION', 'A valid authorized personal Telegram session is required.');
+  return Object.assign(new MonitorError('FAILED_PRECONDITION', 'A valid authorized personal Telegram session is required.'),
+    { authorizationRequired: true });
 }
