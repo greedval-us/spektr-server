@@ -13,6 +13,7 @@ export async function probeSession(entry: RuntimeEntry, config: SupervisionConfi
   const { client, health } = entry;
   if (client.updates.authorizationError) return 'login_required';
   if (!client.connected || entry.closing) return 'offline';
+  if (health?.stalled) entry.reader?.wake();
   if (!health || health.waiting || Date.now() - health.lastRequest < config.probeMs) return 'online';
   try {
     await client.invoke(new Api.updates.GetState(), undefined, telegramRpc);

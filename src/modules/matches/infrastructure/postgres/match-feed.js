@@ -4,6 +4,7 @@
 /** @import { MatchFeedPage } from '../../../../../.cache/grpc/spektr/v1/MatchFeedPage.js' */
 /** @import { MatchFeedRequest } from '../../../../../.cache/grpc/spektr/v1/MatchFeedRequest.js' */
 /** @import { MatchReason } from '../../../../../.cache/grpc/spektr/v1/MatchReason.js' */
+import { reviewFilter } from './review-query.ts';
 import { resolveLabels, feedPage } from './feed-page.js';
 import { declareReasons, pageQuery } from './match-query.js';
 import { transaction } from '../../../../db/pool.js';
@@ -38,7 +39,9 @@ class MatchFeed {
     const pattern = search ? '%' + search.replace(/[\\%_]/g, '\\$&') + '%' : '';
     const params = [pattern, kind, collection, minPriority || null, beforeId || null, size, viewer ?? null, previous?.version];
     if (!headerOnly) params.push(grpcLimits.maxFeedPageBytes);
-    const query = pageQuery(search, previous?.indexed, headerOnly);
+    const review = request.review && reviewFilter(request.review);
+    if (review) params.push(JSON.stringify(review));
+    const query = pageQuery(search, previous?.indexed, headerOnly, !!review, review?.grouping, request.sortBy, request.ascending);
     /** @type {{rows: StoredPage[]}} */
     const { rows: [page] } = await db.query(query, params);
     if (!page) throw failure('INTERNAL');

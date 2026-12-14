@@ -46,11 +46,16 @@ async function scanPost(options, post, { key, state, peer, since, previous }) {
   const { store, channel, groupId, invoke, isActive, protectedChat, rememberRestrictedThread } = options;
   const thread = { ...key, postId: post.id };
   const cursor = Math.max(previous, state.cursor);
+  function unavailable() {
+    options.budget?.unavailable.add(key.channelId);
+    options.budget?.cooldown.postpone(threadKey(groupId, post));
+    return false;
+  }
   if (post.replies?.maxId && post.replies.maxId <= cursor) return false;
   try {
     const discussion = await invoke(new Api.messages.GetDiscussionMessage({ peer, msgId: post.id }));
     const root = discussion.messages.at(-1);
-    if (!(root instanceof Api.Message) || utils.getPeerId(root.peerId) !== groupId) return false;
+    if (!(root instanceof Api.Message) || utils.getPeerId(root.peerId) !== groupId) return unavailable();
     const protectedThread = protectedChat || channel.noforwards || excludesCapture(post) ||
       discussion.messages.some(excludesCapture) || discussion.chats?.some(isProtectedChat);
     const origin = { channelId: key.channelId, postId: String(post.id), discussionChatId: groupId, rootId: String(root.id) };
@@ -65,9 +70,14 @@ async function scanPost(options, post, { key, state, peer, since, previous }) {
     await store.advanceThread({ ...thread, cursor: page.cursor });
     return page.full;
   } catch (error) {
-    if (isMissingPost(error) || rpcErrorName(error) === 'CHANNEL_PRIVATE') return false;
+    if (isMissingPost(error) || rpcErrorName(error) === 'CHANNEL_PRIVATE') return unavailable();
     throw error;
   }
+}
+
+/** @param {string} groupId @param {Api.Message} post */
+function threadKey(groupId, post) {
+  return [groupId, utils.getPeerId(post.peerId), post.id, post.replies?.maxId].join(':');
 }
 
 // A channel subscriber can sometimes open individual comment threads while the
@@ -90,7 +100,26 @@ export async function scanDiscussionPosts(options, opened) {
   const since = Math.max(state.startedAt, channel.date ?? 0);
   let more = false;
   let holdRotation = false;
-  for (const post of posts.values()) {
+  const candidates = [...posts.values()].filter(post => {
+    if (post.replies?.maxId && post.replies.maxId <= Math.max(state.cursor, cursors.get(post.id) ?? 0)) return false;
+    if (!options.budget || options.budget.cooldown.ready(threadKey(groupId, post))) return true;
+    options.budget.unavailable.add(key.channelId);
+    return false;
+  });
+  const last = await store.threadPosition?.(key);
+  const split = candidates.findIndex(post => post.id === last) + 1;
+  let lastChecked = 0;
+  let checked = 0;
+  for (const post of [...candidates.slice(split), ...candidates.slice(0, split)]) {
+    if (options.budget && (checked >= 8 || !options.budget.thread())) {
+      if (lastChecked) await store.saveThreadPosition?.({ ...key, postId: lastChecked });
+      options.budget.postpone(key.channelId);
+      more = true;
+      if (split + checked < candidates.length) holdRotation = true;
+      break;
+    }
+    lastChecked = post.id;
+    checked++;
     if (!isActive()) return false;
     const previous = cursors.get(post.id) ?? 0;
     if (await scanPost(options, post, { key, state, peer, since, previous })) {

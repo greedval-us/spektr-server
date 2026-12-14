@@ -1,3 +1,4 @@
+import { DeferredReplies } from './deferred-replies.ts';
 import { historyKey } from '../../domain/history-position.ts';
 import type { Pool } from 'pg';
 import type { HistoryStore, Visitor } from '../../ports/history.ts';
@@ -21,18 +22,27 @@ const visitors = `
 
 export function createHistoryStore(pool: Pool): HistoryStore {
   return {
+    deferred: new DeferredReplies(pool),
     async snapshot(account, userId, start) {
       await pool.query(`INSERT INTO telegram_history_starts (telegram_user_id, started_at)
         VALUES ($1, to_timestamp($2)) ON CONFLICT DO NOTHING`, [userId, start]);
-      const { rows: [identity] } = await pool.query<{ started_at: Date }>(
-        'SELECT started_at FROM telegram_history_starts WHERE telegram_user_id = $1', [userId]);
+      const { rows: [identity] } = await pool.query<{ started_at: Date; last_history_chat: string | null; last_discussion_id: string | null }>(
+        'SELECT started_at, last_history_chat::text, last_discussion_id::text FROM telegram_history_starts WHERE telegram_user_id = $1', [userId]);
       if (!identity) throw Error('Missing history identity');
       const { rows } = await pool.query<{ chat_id: string; topic_id: number; cursor: number }>(
         `SELECT chat_id::text, topic_id, cursor
          FROM telegram_history_cursors WHERE telegram_user_id = $1`, [userId]);
       const targets = await pool.query<Visitor>(visitors, visitorParams(account, userId));
-      return { startedAt: Math.floor(identity.started_at.getTime() / 1000),
+      return { startedAt: Math.floor(identity.started_at.getTime() / 1000), lastDiscussionId: identity.last_discussion_id,
+        lastHistoryChat: identity.last_history_chat,
         visitors: targets.rows, cursors: new Map(rows.map(row => [historyKey(row.chat_id, row.topic_id), row.cursor])) };
+    },
+    async saveHistoryPosition(userId, chatId) {
+      await pool.query('UPDATE telegram_history_starts SET last_history_chat=$2 WHERE telegram_user_id=$1', [userId, chatId]);
+    },
+    async saveDiscussionPosition(userId, channelId) {
+      await pool.query(`UPDATE telegram_history_starts SET last_discussion_id = $2
+        WHERE telegram_user_id = $1 AND last_discussion_id IS DISTINCT FROM $2`, [userId, channelId]);
     },
     async eligible(account, userId, target) {
       const result = await pool.query(visitors + ' AND t.id = $5 AND t.chat_id = $6 AND t.target_value = $7 AND t.target_kind = $8',

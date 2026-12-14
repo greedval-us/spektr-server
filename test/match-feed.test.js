@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createPool, migrate, saveMatches } from '../src/db/index.js';
+import { createRuleCatalog } from '../src/modules/rules/infrastructure/postgres/rule-catalog.js';
 import { createMatchFeed } from '../src/modules/matches/infrastructure/postgres/match-feed.js';
 import { discussionLinks, telegramPost } from '../src/modules/matches/domain/telegram-links.ts';
 
@@ -20,7 +21,7 @@ test('validates both Telegram link paths and the signed 32-bit message ID range'
 test('rejects malformed filters, oversized limits and out-of-range decimal identifiers before querying', async () => {
   const feed = createMatchFeed({});
   for (const options of [
-    { kind: 'channel' }, { search: '\ud800' }, { collection: 'x\0y' }, { minPriority: 0 },
+    { sortBy: 'sql' }, { ascending: 1 }, { sortBy: 'priority', beforeId: '1' }, { kind: 'channel' }, { search: '\ud800' }, { collection: 'x\0y' }, { minPriority: 0 },
     { minPriority: '-1' }, { minPriority: '2147483648' }, { minPriority: '1.5' }, { beforeId: '0' },
     { beforeId: '01' }, { beforeId: '9223372036854775808' }, { beforeId: 123 },
     { limit: -1 }, { limit: 0.5 }, { limit: 101 }, { limit: '5' },
@@ -61,6 +62,13 @@ test('pages captures once, searches sources and snapshots literally and returns 
   const pool = createPool(url.toString());
   try {
     await migrate(pool);
+    await pool.query('INSERT INTO monitored_telegram_users(user_id,priority) SELECT i,i-1 FROM generate_series(1,101) i');
+    await pool.query("INSERT INTO monitored_phrases(phrase,phrase_key,priority) VALUES ('abc','abc',100),('def','def',900)");
+    const catalog = createRuleCatalog(pool);
+    const priorities = await catalog.listPriorities(0);
+    assert.equal(priorities.more, true);
+    assert.deepEqual(priorities.priorities.slice(0, 3), [900, 100, 99]);
+    assert.deepEqual(await catalog.listPriorities(100), { priorities: [1, 0], more: false });
     const indexes = await pool.query(`SELECT EXISTS(SELECT FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace
       WHERE e.extname='pg_trgm' AND has_schema_privilege(n.oid, 'USAGE')) AS available,
       to_regclass('captured_messages_search_idx') IS NOT NULL AS captures,
@@ -90,7 +98,28 @@ test('pages captures once, searches sources and snapshots literally and returns 
     assert.deepEqual(page.collections, collections);
     assert.deepEqual(page.items.map(item => item.id), ['9007199254740995', '9007199254740994']);
     assert.equal(page.nextBeforeId, '9007199254740994');
-    const comment = { id: page.nextBeforeId, account: 'secondary', chatTitle: 'Depot', sender: 'Alex River',
+    for (const sortBy of ['sentAt', 'detectedAt', 'priority', 'senderId', 'sender', 'chatTitle', 'kind', 'count', 'viewed']) {
+      const ids = [];
+      for (const ascending of [false, true]) {
+        const request = { sortBy, ascending, limit: 1 };
+        const seen = [];
+        let beforeId = '';
+        do {
+          const part = await feed.list({ ...request, beforeId }, 'reader');
+          seen.push(part.items[0].id);
+          assert.ok(seen.length <= 3);
+          beforeId = part.nextBeforeId;
+        } while (beforeId);
+        assert.equal(new Set(seen).size, 3);
+        ids.push(seen);
+      }
+      assert.deepEqual(ids[0], ids[1].reverse());
+      if (['priority', 'count'].includes(sortBy)) assert.equal(ids[0][0], page.nextBeforeId);
+    }
+    const grouped = await feed.list({ sortBy: 'kind', review: { grouping: 'copies' }, search: 'Depot' }, 'reader');
+    assert.equal(grouped.items[0].id, page.nextBeforeId);
+    assert.ok(Date.parse(page.items[1].detectedAt));
+    const comment = { senderId: message.senderId, detectedAt: page.items[1].detectedAt, id: page.nextBeforeId, account: 'secondary', chatTitle: 'Depot', sender: 'Alex River',
       text: group.text, sentAt: sentAt.toISOString(), kind: 'comment', postUrl: 'https://t.me/c/456/7',
       commentUrl: 'https://t.me/c/456/7?comment=9', priority: 12, reasons: [
         { kind: 'sender', value: second.value, matchedText: second.value, priority: 12, collection: 'Authors', comment: 'Source note' },
@@ -101,6 +130,7 @@ test('pages captures once, searches sources and snapshots literally and returns 
     await saveMatches(pool, { ...message, messageId: '11' }, [phrase]);
     const last = await feed.list({ beforeId: page.nextBeforeId, limit: 2, minPriority: '0', kind: 'message' });
     assert.deepEqual(last, { collections, nextBeforeId: '', items: [{
+      senderId: message.senderId, detectedAt: last.items[0].detectedAt,
       id: '9007199254740993', account: 'primary', chatTitle: '-8', sender: message.senderId, text: 'Legacy',
       sentAt: sentAt.toISOString(), kind: 'message', priority: 0, postUrl: '', commentUrl: '',
       reasons: [{ kind: 'phrase', value: 'legacy', matchedText: '', priority: 0, collection: '', comment: '' }],

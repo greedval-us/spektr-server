@@ -75,12 +75,12 @@ function withOrigin(entry, message, chatId, discussion) {
 }
 
 /** @param {MessageHandlerOptions} options */
-export function createMessageHandler({ onMessage, shouldRead, canReadChat = () => true, isStopping }) {
+export function createMessageHandler({ deferred, onMessage, shouldRead, canReadChat = () => true, isStopping }) {
   /** @type {Set<Promise<void>>} */
   const pending = new Set();
 
-  /** @param {MessageEntry} entry @param {Api.Message} message @param {Discussion} [source] @param {LoadRoot} [loadRoot] @param {string} [visitorId] */
-  async function processMessage(entry, message, source, loadRoot, visitorId) {
+  /** @param {MessageEntry} entry @param {Api.Message} message @param {Discussion} [source] @param {LoadRoot} [loadRoot] @param {string} [visitorId] @param {() => Promise<void>} [defer] @param {boolean} [edited] */
+  async function processMessage(entry, message, source, loadRoot, visitorId, defer, edited = false) {
     if (!isGroupMessage(message)) return;
     /** @type {Discussion | typeof pendingDiscussionCheck | undefined} */
     let discussion = source;
@@ -98,24 +98,38 @@ export function createMessageHandler({ onMessage, shouldRead, canReadChat = () =
       if (!enabled()) return;
     }
     if (discussion === pendingDiscussionCheck) {
-      if (!loadRoot) entry.reader?.wake();
+      if (defer) await defer();
+      else if (!loadRoot) entry.reader?.wake();
       return;
     }
     if (entry.discussions?.isProtectedSource(discussion)) return;
     if (discussion && (chatId !== discussion.discussionChatId || !allowed(discussion.channelId))) return;
-    return onMessage(withOrigin(entry, message, chatId, discussion));
+    const incoming = withOrigin(entry, message, chatId, discussion);
+    return onMessage(edited ? { ...incoming, liveEdit: true } : incoming);
   }
 
-  /** @param {MessageEntry} entry @param {{message: Api.TypeMessage}} event */
-  async function receive(entry, { message }) {
+  /** @param {MessageEntry} entry @param {{message: Api.TypeMessage, edited?: boolean}} event */
+  async function receive(entry, { message, edited }) {
     if (isStopping() || entry.closing) return;
     let work;
     try {
       if (!isGroupMessage(message)) return;
+      // The sequential reader owns the durable cursor. Under load it will replay
+      // excess updates without holding an unbounded number of message bodies.
+      if (!edited && pending.size >= 128 && entry.reader) {
+        entry.reader.wake();
+        return;
+      }
       work = entry.verified.promise.then(accepted => {
         if (accepted) {
           entry.health?.message();
-          return processMessage(entry, message);
+          const userId = entry.userId;
+          const retry = edited && deferred && userId ? async () => {
+            await deferred.enqueue(userId, { chatId: utils.getPeerId(message.peerId), messageId: message.id, edited: true });
+            entry.reader?.wake();
+          } : undefined;
+          if (retry && pending.size >= 128) return retry();
+          return processMessage(entry, message, undefined, undefined, undefined, retry, edited);
         }
       });
       pending.add(work);

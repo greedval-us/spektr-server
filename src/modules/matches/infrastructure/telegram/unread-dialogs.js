@@ -88,6 +88,8 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
   const pending = new Map();
   /** @type {Map<string, DiscussionDialog>} */
   const discussions = new Map();
+  /** @type {Map<string, Api.Channel>} */
+  const readable = new Map();
   for await (const { dialogs, entities } of dialogPages(invoke)) {
     for (const dialog of dialogs) {
       if (!(dialog instanceof Api.Dialog)) continue;
@@ -98,7 +100,8 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
         health?.chat(id, 'paused');
         continue;
       }
-      health?.chat(id, entity.noforwards ? 'protected' : 'current');
+      if (entity.noforwards) health?.chat(id, 'protected');
+      if (entity instanceof Api.Channel && !entity.noforwards) readable.set(id, entity);
       if (includeDiscussions && entity instanceof Api.Channel && entity.broadcast && entity.hasLink) {
         discussions.set(id, { entity, discussion: true });
       }
@@ -108,10 +111,10 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
         const range = dialogRange(dialog, historyKey(id), snapshot);
         if (range) pending.set(id, { entity, ...range });
       }
-      if (pending.has(id) && !entity.noforwards) health?.chat(id, 'checking');
+      if (!entity.noforwards) health?.chat(id, pending.has(id) ? 'checking' : 'current');
     }
   }
-  return { pending: [...pending.values()], discussions };
+  return { pending: [...pending.values()], discussions, readable };
 }
 
 /** @param {Forum} forum @param {Api.TypeInputPeer} peer @param {Invoke} invoke @param {import('../../ports/history.ts').Snapshot} [snapshot] */

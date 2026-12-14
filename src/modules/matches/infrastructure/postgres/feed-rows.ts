@@ -2,6 +2,7 @@ import type { MatchObservation } from '../../../../../.cache/grpc/spektr/v1/Matc
 import type { Discussion } from '../../domain/message.ts';
 
 export type StoredItem = Omit<Required<MatchObservation>, 'postUrl' | 'commentUrl' | 'viewed'> & {
+  sortKey?: string;
   chatId: string;
   messageId: string;
   chatKind: string | null;

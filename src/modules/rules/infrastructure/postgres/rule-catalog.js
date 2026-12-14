@@ -83,6 +83,14 @@ export function createRuleCatalog(pool, onChange) {
   }
 
   return {
+    /** @param {number} offset */
+    async listPriorities(offset) {
+      /** @type {{ rows: { priority: number }[] }} */
+      const { rows } = await pool.query(`SELECT priority FROM monitored_phrases
+        UNION SELECT priority FROM monitored_telegram_users
+        ORDER BY priority DESC LIMIT 101 OFFSET $1`, [offset]);
+      return { priorities: rows.slice(0, 100).map(row => row.priority), more: rows.length > 100 };
+    },
     /** @param {RulePageRequest} [input] */
     listRules: input => pages.list(input),
     /** @param {RulePageRequest} input @param {(page: RulePage) => Promise<void>} send */

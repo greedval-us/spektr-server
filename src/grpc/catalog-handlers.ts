@@ -25,17 +25,18 @@ function replacement(request: SaveRuleRequest__Output, metadata: grpc.Metadata) 
   };
 }
 
-type CatalogHandlers = Pick<ServiceHandlers, 'listRules' | 'streamRules' | 'saveRule' | 'replaceRule' |
+type CatalogHandlers = Pick<ServiceHandlers, 'listPriorities' | 'listRules' | 'streamRules' | 'saveRule' | 'replaceRule' |
   'importRules' | 'deleteRule' | 'saveCollection' | 'deleteCollection' | 'listCaptureScenarios' |
-  'streamCaptureScenarios' | 'saveCaptureScenario' | 'deleteCaptureScenario' | 'getChatCapture' | 'setChatCapture'>;
+  'streamCaptureScenarios' | 'saveCaptureScenario' | 'deleteCaptureScenario' | 'getChatCapture' | 'setChatCapture' | 'listMonitoring' | 'controlSource'>;
 
-export function catalogHandlers({ ruleCatalog, capture }: Handlers, secured: Secured,
+export function catalogHandlers({ ruleCatalog, capture, monitoring }: Handlers, secured: Secured,
   authorize: Authorize, service: TelegramSessionsDefinition): CatalogHandlers {
   const rules = catalogEndpoint(authorize, (request: RulePageRequest__Output) => ruleCatalog.listRules(request),
     service.ListRules.responseSerialize, ruleCatalog?.streamRules);
   const scenarios = catalogEndpoint<CaptureCatalogRequest__Output, CaptureCatalog>(authorize, request => capture.list(request),
     service.ListCaptureScenarios.responseSerialize, capture?.stream && ((_request, send) => capture.stream(send)));
   return {
+    listPriorities: secured(({ offset = 0 }) => ruleCatalog.listPriorities(offset)),
     listRules: secured(rules.list),
     streamRules: rules.stream,
     saveRule: secured(request => ruleCatalog.saveRule(request)),
@@ -51,6 +52,9 @@ export function catalogHandlers({ ruleCatalog, capture }: Handlers, secured: Sec
       return capture.save({ ...revision, name, collectionId, minPriority });
     }),
     deleteCaptureScenario: secured(({ id = '', version = '' }) => capture.remove({ id, version })),
+    listMonitoring: secured(({ search = '', offset = 0 }) => monitoring.list(search, offset)),
+    controlSource: secured(({ accountName = '', userId = '', chatId = '', action = '', revision = '' }) =>
+      monitoring.control({ accountName, userId, chatId, action, revision })),
     getChatCapture: secured(({ accountName = '', userId = '', chatIds = [] }) =>
       capture.get({ accountName, userId, chatIds })),
     setChatCapture: secured(({ accountName = '', userId = '', chatIds = [], expected, ...request }) => {

@@ -12,6 +12,14 @@ export async function saveMatches(pool, message, matches) {
   const discussion = message.details?.discussion;
   const hasDiscussion = discussion != null && typeof discussion === 'object' && !Array.isArray(discussion);
   if (!matches.length) {
+    if (message.liveEdit && message.details?.editedAt) {
+      await pool.query(`UPDATE captured_messages SET message_details=coalesce(message_details,'{}') ||
+          jsonb_build_object('unmatchedEdit',$4::text)
+        WHERE account=$1 AND chat_id=$2 AND message_id=$3 AND sent_at=$5
+          AND sender_id IS NOT DISTINCT FROM $6::bigint
+          AND coalesce(message_details->>'unmatchedEdit',message_details->>'editedAt','') < $4::text`,
+      [message.account, message.chatId, message.messageId, message.details.editedAt, message.sentAt, message.senderId]);
+    }
     if (hasDiscussion) {
       await pool.query(`
         UPDATE captured_messages
@@ -44,7 +52,27 @@ export async function saveMatches(pool, message, matches) {
     const [snapshot] = observation.rows;
     if (!snapshot) throw failure('INTERNAL');
     const { id, same_snapshot } = snapshot;
-    if (!same_snapshot) return;
+    if (same_snapshot && message.details?.editedAt) {
+      await client.query(`UPDATE captured_messages SET message_details=(message_details - 'unmatchedEdit') ||
+        jsonb_build_object('editedAt',$2::text) WHERE id=$1 AND
+        coalesce(message_details->>'unmatchedEdit',message_details->>'editedAt','') < $2::text`, [id, message.details.editedAt]);
+    }
+    if (!same_snapshot) {
+      // The upsert holds the row lock. Older history must never undo a newer live edit.
+      const editedAt = message.details?.editedAt;
+      if (!editedAt) return;
+      const newer = await client.query(`SELECT id FROM captured_messages WHERE id=$1
+        AND sender_id IS NOT DISTINCT FROM $2::bigint AND sent_at=$3
+        AND coalesce((message_details->>'unmatchedEdit')::timestamptz,(message_details->>'editedAt')::timestamptz, '-infinity') < $4::timestamptz`,
+      [id, message.senderId, message.sentAt, editedAt]);
+      if (!newer.rowCount) return;
+      await client.query(`INSERT INTO match_originals(capture_id,body,reasons)
+        SELECT id,body,(SELECT jsonb_agg(m) FROM message_matches m WHERE captured_message_id=$1)
+        FROM captured_messages WHERE id=$1 ON CONFLICT DO NOTHING`, [id]);
+      await client.query('DELETE FROM message_matches WHERE captured_message_id=$1', [id]);
+      await client.query(`UPDATE captured_messages SET body=$2,priority=0,
+        message_details=(coalesce(message_details,'{}') - 'unmatchedEdit') || $3::jsonb WHERE id=$1`, [id, message.text, details]);
+    }
     await client.query(`
       WITH incoming AS (
         SELECT rule.*, CASE WHEN "ruleId" IS NULL THEN value END AS legacy_value

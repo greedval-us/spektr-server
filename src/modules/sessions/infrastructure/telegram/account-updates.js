@@ -3,7 +3,8 @@
 /** @import { MessageEntry } from '../../../matches/infrastructure/telegram/types.ts' */
 import { logEvent } from '../../../../shared/logger.ts';
 import { Api } from 'teleproto';
-import { NewMessage, Raw } from 'teleproto/events';
+import { EditedMessageEvent, Raw } from 'teleproto/events';
+import { MessageEvents } from './message-events.ts';
 import { unreadSchedule } from '../../../../config/telegram.js';
 import { invalidSession } from '../../../../telegram/monitor-error.js';
 import { createDiscussionUpdates } from '../../../matches/infrastructure/telegram/discussion-updates.js';
@@ -14,8 +15,8 @@ import { startUnreadReader } from '../../../matches/infrastructure/telegram/unre
 
 /** @param {AccountUpdateOptions} options @param {UpdateLifecycle} lifecycle */
 export function createAccountUpdates({ onMessage, unreadWaits, discussionStore, historyStore, recordError, onMembershipChange, onRevoked,
-  shouldRead = () => true, canReadChat = () => true, unreadTiming = unreadSchedule }, { active, isStopping, close }) {
-  const messages = createMessageHandler({ onMessage, shouldRead, canReadChat, isStopping });
+  commentsEnabled = () => true, shouldRead = () => true, canReadChat = () => true, unreadTiming = unreadSchedule }, { active, isStopping, close }) {
+  const messages = createMessageHandler({ deferred: historyStore?.deferred, onMessage, shouldRead, canReadChat, isStopping });
 
   // Subscribe before the handshake so early messages wait for identity verification.
   /** @param {MessageEntry} entry */
@@ -32,7 +33,9 @@ export function createAccountUpdates({ onMessage, unreadWaits, discussionStore, 
         logEvent('telegram.client.failed', { accountName: name });
       }
     };
-    client.addEventHandler(event => messages.receive(entry, event), new NewMessage({}));
+    client.addEventHandler(event => messages.receive(entry, {
+      message: event.message, edited: event instanceof EditedMessageEvent,
+    }), new MessageEvents({}));
     if (discussionStore) {
       const discussions = createDiscussionUpdates();
       entry.discussions = discussions;
@@ -54,6 +57,7 @@ export function createAccountUpdates({ onMessage, unreadWaits, discussionStore, 
     if (!unreadWaits) return;
     const scan = createUnreadHistory(client, {
       account: name, userId, discussionStore, historyStore, health: entry.health,
+      commentsEnabled: id => commentsEnabled(name, userId, id),
       canReadChat: chatId => canReadChat(name, userId, chatId),
       getHintedPosts: discussions?.hintedPosts, rememberRestrictedThread: discussions?.rememberThread,
     });

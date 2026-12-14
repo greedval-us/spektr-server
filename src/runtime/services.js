@@ -1,3 +1,8 @@
+import { Activity } from '../modules/workspace/activity.ts';
+import { RuleTester } from '../modules/workspace/preview.ts';
+import { Reviews } from '../modules/workspace/reviews.ts';
+import { SourceModes, createMonitoring } from '../modules/monitoring/service.ts';
+import { PostgresSources } from '../modules/monitoring/postgres.ts';
 import { createMessageCollector } from '../modules/matches/application/collector.js';
 import { createHistoryStore } from '../modules/matches/infrastructure/postgres/history-store.ts';
 import { createCaptureService } from '../modules/capture/index.ts';
@@ -37,6 +42,8 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
   supervision = supervisionConfig() }) {
   const supervisor = new SessionSupervisor(supervision);
   const recordError = createTelegramErrorRecorder(pool);
+  const sources = new PostgresSources(pool);
+  const modes = new SourceModes(sources);
   const capture = createCaptureService(pool);
   const collector = createMessageCollector({
     capture,
@@ -47,8 +54,10 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
     processed: (message, matched) => monitor.healthFor(message.account, message.details?.sessionUserId)?.processed(matched),
   });
   const monitor = createTelegramMonitor({
-    apiId, apiHash, onMessage: collector.receive, recordError, acquireKey: createSessionKeyLocks(pool),
-    supervision, onRevoked: supervisor.revoked, shouldRead: collector.hasRules, canReadChat: capture.canRead,
+    apiId, apiHash, onMessage: async message => { if (modes.allows(message)) await collector.receive(message); }, recordError, acquireKey: createSessionKeyLocks(pool),
+    supervision, onRevoked: supervisor.revoked, shouldRead: collector.hasRules, canReadChat: (name, user, chat) =>
+      modes.mode(name, user, chat) !== 'off' && capture.canRead(name, user, chat),
+    commentsEnabled: (name, user, chat) => modes.mode(name, user, chat) !== 'messages',
     unreadWaits: createUnreadWaitStore(pool), discussionStore: createDiscussionStore(pool), historyStore: createHistoryStore(pool),
     requestSchedule: telegramRequestSchedule, onMembershipChange: identity => memberships.changed(identity),
   });
@@ -74,6 +83,14 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
   const status = sessionStatus({ supervisor, monitor, hasRules: collector.hasRules, membershipState: memberships.status });
   const handlers = {
     ...sessions,
+    reviews: new Reviews(pool),
+    ruleTester: new RuleTester(pool, collector.preview),
+    activity: new Activity(pool),
+    monitoring: createMonitoring(sources, modes, monitor, collector.hasRules, async () => {
+      const stored = await readRuleRevision(pool);
+      const active = collector.activeRevision();
+      return { rulesRevision: stored ?? '', activeRevision: active ?? '', rulesStale: stored !== active };
+    }),
     async listSessions() {
       const page = await listSessions();
       return { sessions: page.sessions.map(status.session) };
@@ -94,6 +111,6 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
     getSessionMembership: memberships.get,
     targets: createTargetHandlers(targets, worker.wake, status.target),
   };
-  const refresh = createMonitoringRefresh(collector.refreshRules, capture.refresh, refreshInterval);
+  const refresh = createMonitoringRefresh(collector.refreshRules, () => Promise.all([capture.refresh(), modes.refresh()]), refreshInterval);
   return { handlers, cleanupStore, sessions, worker, cleanup, monitor, memberships, refresh, supervisor };
 }

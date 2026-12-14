@@ -8,6 +8,8 @@ import { createDiscussionUpdates } from '../src/modules/matches/infrastructure/t
 import { createMessageHandler } from '../src/modules/matches/infrastructure/telegram/incoming-messages.js';
 import { createUnreadHistory } from '../src/modules/matches/infrastructure/telegram/unread-history.js';
 import { createRequestScheduler } from '../src/telegram/request-scheduler.js';
+import { SessionHealth } from '../src/modules/sessions/domain/session-health.ts';
+import { DiscussionRotation } from '../src/modules/matches/domain/discussion-rotation.ts';
 
 const self = new Api.User({ id: 923n, self: true });
 const group = new Api.Chat({ id: 12n, title: 'Group', date: 1 });
@@ -77,11 +79,16 @@ function fixture({ rows, chats, messages = [], participant, intercept, scanOptio
 }
 
 function durable(startedAt = 500, visitors = []) {
+  let lastDiscussionId = null;
   const cursors = new Map();
   const historyStore = {
     async snapshot(account, userId) {
       assert.deepEqual([account, userId], ['work', '923']);
-      return { startedAt, visitors, cursors: new Map(cursors) };
+      return { startedAt, lastDiscussionId, visitors, cursors: new Map(cursors) };
+    },
+    async saveDiscussionPosition(userId, id) {
+      assert.equal(userId, '923');
+      lastDiscussionId = id;
     },
     async advance(userId, chatId, topic, cursor) {
       assert.equal(userId, '923');
@@ -299,6 +306,40 @@ test('ten simultaneous readers page through two thousand groups within the share
     lastStart = at;
     lastByAccount.set(account, at);
   }
+});
+
+test('discussion rotation counts unfinished channels once and wraps past a removed cursor', () => {
+  const rotation = new DiscussionRotation(['-4', '-1'], '-3', 3);
+  assert.deepEqual(rotation.selected, ['-4', '-1']);
+  assert.equal(rotation.deferred, 0);
+  assert.deepEqual(Array.from({ length: 4 }, () => rotation.takePage()), [true, true, true, false]);
+  assert.equal(rotation.deferred, 1);
+  assert.deepEqual(new DiscussionRotation(['-4', '-1'], '-5', 1).selected, ['-1']);
+});
+
+test('a new reader resumes comment checks after dialog reordering and removal of the previous channel', async () => {
+  const { scanOptions } = durable();
+  const health = new SessionHealth(60_000);
+  const checked = [];
+  async function sweep(ids) {
+    const chats = ids.map(id => new Api.Channel({ id, accessHash: 1n, broadcast: true, hasLink: true }));
+    const f = fixture({ chats, rows: chats.map(chat => row(chat, 0, 0)),
+      scanOptions: { ...scanOptions, health, discussionStore: {}, discussionPagesPerSweep: 2 },
+      intercept(request) {
+        if (request instanceof Api.channels.GetFullChannel) {
+          checked.push(String(request.channel.channelId));
+          return { fullChat: { id: request.channel.channelId }, chats: [] };
+        }
+      } });
+    await f.scan(f.options);
+  }
+  await sweep([3n, 1n, 2n, 4n]);
+  assert.equal(health.summary(true).discussionChannels, 4);
+  assert.equal(health.summary(true).deferredDiscussions, 2);
+  await sweep([4n, 1n, 3n]);
+  assert.deepEqual(checked, ['1', '2', '3', '4']);
+  await sweep([1n]);
+  assert.equal(health.summary(true).deferredDiscussions, 0);
 });
 
 test('caps discussion checks per sweep and rotates across channels without delaying ordinary unread messages', async () => {

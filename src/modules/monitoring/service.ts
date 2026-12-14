@@ -1,0 +1,83 @@
+import type { SourceStore, Identity, Command } from './ports.ts';
+import type { IncomingMessage } from '../matches/domain/message.ts';
+import type { TelegramMonitor } from '../../telegram/types.ts';
+import { failure } from '../../errors.js';
+import { positiveId, requireAccountName, requireChatId } from '../../request-validation.js';
+
+const key = ({ accountName, userId, chatId }: Identity) => [accountName, userId, chatId].join(':');
+const actions = new Set(['check', 'retry', 'messages', 'comments', 'all', 'off', 'edits_on', 'edits_off']);
+
+export class SourceModes {
+  #ignoreEdits = new Set<string>();
+  #modes = new Map<string, string>();
+  #store: SourceStore;
+  #tail = Promise.resolve();
+  constructor(store: SourceStore) { this.#store = store; }
+
+  refresh = () => {
+    const reload = this.#tail.then(async () => {
+      const rows = await this.#store.settings();
+      this.#ignoreEdits = new Set(rows.filter(row => row.ignoreEdits).map(key));
+      this.#modes = new Map(rows.map(row => [key(row), row.mode]));
+    });
+    this.#tail = reload.catch(() => {});
+    return reload;
+  };
+
+  mode(accountName: string, userId: string, chatId: string) {
+    return this.#modes.get(key({ accountName, userId, chatId })) ?? 'all';
+  }
+
+  allows(message: IncomingMessage) {
+    const user = message.details?.sessionUserId ?? '';
+    const channel = message.details?.discussion?.channelId;
+    const enabled = (id: string) => {
+      if (message.liveEdit && this.#ignoreEdits.has(key({ accountName: message.account, userId: user, chatId: id }))) return false;
+      const mode = this.mode(message.account, user, id);
+      return mode === 'all' || mode === (channel ? 'comments' : 'messages');
+    };
+    return enabled(message.chatId) && (!channel || enabled(channel));
+  }
+}
+
+export function createMonitoring(store: SourceStore, modes: SourceModes,
+  monitor: Pick<TelegramMonitor, 'healthFor' | 'requestCheck'>, hasRules: () => boolean,
+  revisions?: () => Promise<{ rulesRevision: string; activeRevision: string; rulesStale: boolean }>) {
+  return {
+    async list(search: string, offset: number) {
+      if (search.length > 120 || search.includes('\0') || !Number.isSafeInteger(offset) || offset < 0) throw failure('INVALID_ARGUMENT');
+      const rows = await store.list(search.trim());
+      let pending = 0, exhausted = 0, delayed = 0, errors = 0;
+      const sources = [];
+      const enabled = hasRules();
+      for (const [index, row] of rows.entries()) {
+        const health = monitor.healthFor(row.accountName, row.userId);
+        const reading = row.paused || row.mode === 'off' ? 'paused' : !health ? 'offline' : !enabled ? 'no_rules' :
+          health.waiting ? 'waiting' : health.stalled ? 'stale' : health.reading(row.chatId);
+        const state = reading === 'current' && row.exhausted ? 'error' :
+          reading === 'current' && row.pending ? 'retrying' : reading;
+        const commentsState = row.mode === 'messages' || state === 'paused' ? 'paused' :
+          health?.commentsState(row.chatId) ?? '';
+        pending += row.pending;
+        exhausted += row.exhausted;
+        if (['lagging','stale'].includes(state) || commentsState === 'lagging') delayed++;
+        if (state === 'error' || commentsState === 'error') errors++;
+        if (index >= offset && index < offset + 50) sources.push({ ...row, state, commentsState, checkedAt: health?.checkedAt(row.chatId) ?? '' });
+      }
+      return { ...await revisions?.(), sources, total: rows.length, pending, exhausted, delayed, errors };
+    },
+    async control(input: Command) {
+      const { accountName, userId, chatId, action, revision } = input;
+      requireAccountName(accountName);
+      positiveId(userId);
+      requireChatId(chatId);
+      if (!actions.has(action) || !/^(0|[1-9]\d{0,18})$/.test(revision)) throw failure('INVALID_ARGUMENT');
+      const manual = action === 'check' || action === 'retry';
+      if (manual && (!hasRules() || !monitor.healthFor(accountName, userId))) throw failure('FAILED_PRECONDITION');
+      await store.change(input);
+      if (!manual) await modes.refresh();
+      if (!monitor.requestCheck(accountName, userId, chatId) && manual) throw failure('FAILED_PRECONDITION');
+      return {};
+    },
+  };
+}

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createPool, migrate } from '../src/db/index.js';
+import { PostgresSources } from '../src/modules/monitoring/postgres.ts';
+import { SourceModes, createMonitoring } from '../src/modules/monitoring/service.ts';
 import { createHistoryStore } from '../src/modules/matches/infrastructure/postgres/history-store.ts';
 import { loadStoredRules, readRuleRevision } from '../src/modules/rules/infrastructure/postgres/rules.js';
 import { compileRules } from '../src/modules/rules/domain/index.js';
@@ -55,7 +57,40 @@ test('PostgreSQL creates the monitoring schema in an empty database', {
     const history = createHistoryStore(pool);
     await pool.query(`UPDATE telegram_join_targets SET account = 'reader', chat_id = -1001234567890,
       status = 'failed' WHERE target_kind = 'username'`);
+    await pool.query(`INSERT INTO telegram_membership_snapshots(account,telegram_user_id,synced_at) VALUES ('reader',101,now());
+      INSERT INTO telegram_memberships(account,chat_id,title,username,kind) VALUES ('reader',-123,'Source','','channel')`);
+    const store = new PostgresSources(pool);
+    const modes = new SourceModes(store);
+    const wake = [];
+    const monitoring = createMonitoring(store, modes, { healthFor: () => ({ reading: () => 'current',
+      checkedAt: () => '', commentsState: () => 'lagging' }), requestCheck: (...args) => wake.push(args) }, () => true);
+    const command = { accountName: 'reader', userId: '101', chatId: '-123', revision: '0', action: 'comments' };
+    await monitoring.control(command);
+    await assert.rejects(monitoring.control(command), { code: 'ABORTED' });
+    await assert.rejects(monitoring.control({ ...command, userId: '102' }), { code: 'ABORTED' });
+    const message = { account: 'reader', chatId: '-123', details: { sessionUserId: '101' } };
+    assert.equal(modes.allows(message), false);
+    message.details.discussion = { channelId: '-123' };
+    assert.equal(modes.allows(message), true);
+    const item = { chatId: '-123', messageId: 7 };
+    await history.deferred.enqueue('101', item);
+    await history.deferred.enqueue('101', item);
+    assert.deepEqual(await history.deferred.due('101'), [item]);
+    assert.deepEqual(await history.deferred.due('102'), []);
+    for (let i = 0; i < 8; i++) await history.deferred.settle('101', item, false);
+    const report = await monitoring.list('Source', 0);
+    assert.equal(report.exhausted, 1);
+    assert.equal(report.delayed, 1);
+    assert.equal(report.sources[0].mode, 'comments');
+    await monitoring.control({ ...command, revision: report.sources[0].revision, action: 'retry' });
+    assert.deepEqual(await history.deferred.due('101'), [item]);
+    assert.equal(wake.length, 2);
+    await history.deferred.settle('101', item, true);
+    assert.equal((await monitoring.list('', 0)).pending, 0);
     const initial = await history.snapshot('reader', '101', 1000);
+    assert.equal(initial.lastDiscussionId, null);
+    await history.saveDiscussionPosition('101', '-1001234567890');
+    assert.equal((await history.snapshot('reader-b', '102', 2000)).lastDiscussionId, null);
     assert.equal(initial.visitors.length, 1);
     const target = initial.visitors[0];
     assert.equal(await history.eligible('reader', '101', target), true);
@@ -65,6 +100,7 @@ test('PostgreSQL creates the monitoring schema in an empty database', {
     await history.advance('101', target.chatId, 1, 12);
     const resumed = await history.snapshot('reader', '101', 2000);
     assert.equal(resumed.startedAt, 1000);
+    assert.equal(resumed.lastDiscussionId, '-1001234567890');
     assert.deepEqual(resumed.cursors, new Map([['-1001234567890:0', 45], ['-1001234567890:1', 12]]));
     assert.equal((await history.snapshot('reader-b', '102', 2000)).cursors.size, 0);
     const joined = await pool.query(`

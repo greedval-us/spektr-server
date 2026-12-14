@@ -16,7 +16,7 @@ function labelsVersion(labels) {
 }
 
 /** @param {StoredItem} row */
-function feedItem({ chatId, messageId, chatKind, sourceUsername, sourceKind, discussion, sentAt, viewed, ...item }) {
+function feedItem({ chatId, messageId, chatKind, sourceUsername, sourceKind, discussion, sentAt, detectedAt, viewed, ...item }) {
   let postUrl = '';
   let commentUrl = '';
   if (item.kind === matchKinds.comment) {
@@ -24,7 +24,7 @@ function feedItem({ chatId, messageId, chatKind, sourceUsername, sourceKind, dis
   } else if (['channel', 'supergroup', 'channel_or_supergroup'].includes(chatKind ?? '') || sourceKind === 'channel' || sourceUsername) {
     postUrl = telegramPost(chatId, messageId, sourceUsername);
   }
-  return { ...item, ...(viewed != null && { viewed }), sentAt: new Date(sentAt).toISOString(), postUrl, commentUrl };
+  return { ...item, detectedAt: detectedAt ? new Date(detectedAt).toISOString() : '', ...(viewed != null && { viewed }), sentAt: new Date(sentAt).toISOString(), postUrl, commentUrl };
 }
 
 /** @param {StoredPage} page @param {Labels | undefined} previous @returns {Labels} */
@@ -41,6 +41,11 @@ export function feedPage(page, { collections: labels, labelsVersion: version }, 
   if (page.has_more && !page.items.length) throw failure('OUT_OF_RANGE');
   const items = page.items.map(feedItem);
   const collections = request.knownCollectionsVersion === version ? [] : labels;
-  return { items, nextBeforeId: page.has_more ? items.at(-1)?.id ?? '' : '', collections,
+  return { items, nextBeforeId: page.has_more ? itemCursor(items.at(-1)) ?? '' : '', collections,
     ...(request.knownCollectionsVersion !== undefined && { collectionsVersion: version }) };
+}
+
+/** @param {{ id?: string, sortKey?: string } | undefined} item */
+export function itemCursor(item) {
+  return item?.sortKey === undefined ? item?.id : JSON.stringify([item.id, item.sortKey]);
 }

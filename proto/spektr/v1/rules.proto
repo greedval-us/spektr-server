@@ -75,3 +75,12 @@ message RulePage {
   optional string collections_version = 4;
   optional string next_cursor = 5;
 }
+
+message PriorityRequest {
+  uint32 offset = 1;
+}
+
+message PriorityPage {
+  repeated uint32 priorities = 1;
+  bool more = 2;
+}
