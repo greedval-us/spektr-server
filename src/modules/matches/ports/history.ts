@@ -1,3 +1,11 @@
+export type Visitor = { id: string; chatId: string; kind: 'username' | 'invite_hash'; value: string; since: number };
+export type Snapshot = { startedAt: number; visitors: Visitor[]; cursors: Map<string, number> };
+export interface HistoryStore {
+  snapshot(account: string, userId: string, start: number): Promise<Snapshot>;
+  advance(userId: string, chatId: string, topic: number, cursor: number): Promise<void>;
+  eligible(account: string, userId: string, visitor: Visitor): Promise<boolean>;
+}
+
 export type DiscussionKey = { userId: string; channelId: string; groupId: string };
 export type DiscussionState = { cursor: number; offsetId: number; startedAt: number };
 

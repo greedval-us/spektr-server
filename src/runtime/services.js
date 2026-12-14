@@ -1,4 +1,5 @@
 import { createMessageCollector } from '../modules/matches/application/collector.js';
+import { createHistoryStore } from '../modules/matches/infrastructure/postgres/history-store.ts';
 import { createCaptureService } from '../modules/capture/index.ts';
 import { listAccountNames } from '../config/index.js';
 import { joinAttemptIntervalSeconds, telegramRequestSchedule } from '../config/telegram.js';
@@ -22,14 +23,19 @@ import { createTelegramMonitor } from '../telegram/client.js';
 import { createTargetHandlers } from './target-handlers.ts';
 import { createSessionRuntime } from './sessions.js';
 import { createMonitoringRefresh } from './monitoring-refresh.js';
+import { supervisionConfig } from '../config/supervision.ts';
+import { SessionSupervisor } from '../modules/sessions/application/session-supervisor.ts';
+import { sessionStatus } from './session-status.ts';
 
 /** @typedef {Awaited<ReturnType<typeof import('../config/index.js').loadConfig>>} ServerConfig */
 
 /** @param {import('pg').Pool} pool
  * @param {Pick<ServerConfig, 'directory' | 'apiId' | 'apiHash' | 'matchRules' | 'joinInterval' | 'refreshInterval'> &
- * Partial<Pick<ServerConfig, 'sessionScanConcurrency' | 'sharedChatRetryMs'>>} config */
+ * Partial<Pick<ServerConfig, 'sessionScanConcurrency' | 'sharedChatRetryMs' | 'supervision'>>} config */
 export function createServices(pool, { directory, apiId, apiHash, matchRules,
-  joinInterval = joinAttemptIntervalSeconds, refreshInterval, sessionScanConcurrency, sharedChatRetryMs }) {
+  joinInterval = joinAttemptIntervalSeconds, refreshInterval, sessionScanConcurrency, sharedChatRetryMs,
+  supervision = supervisionConfig() }) {
+  const supervisor = new SessionSupervisor(supervision);
   const recordError = createTelegramErrorRecorder(pool);
   const capture = createCaptureService(pool);
   const collector = createMessageCollector({
@@ -38,11 +44,12 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
     readRevision: () => readRuleRevision(pool),
     fallbackMatchRules: matchRules,
     saveMessage: (message, matches) => saveMatches(pool, message, matches),
+    processed: (message, matched) => monitor.healthFor(message.account, message.details?.sessionUserId)?.processed(matched),
   });
   const monitor = createTelegramMonitor({
     apiId, apiHash, onMessage: collector.receive, recordError, acquireKey: createSessionKeyLocks(pool),
-    shouldRead: collector.hasRules, canReadChat: capture.canRead,
-    unreadWaits: createUnreadWaitStore(pool), discussionStore: createDiscussionStore(pool),
+    supervision, onRevoked: supervisor.revoked, shouldRead: collector.hasRules, canReadChat: capture.canRead,
+    unreadWaits: createUnreadWaitStore(pool), discussionStore: createDiscussionStore(pool), historyStore: createHistoryStore(pool),
     requestSchedule: telegramRequestSchedule, onMembershipChange: identity => memberships.changed(identity),
   });
   const memberships = createMembershipService({
@@ -62,20 +69,31 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
   const cleanupStore = createCleanupStore(pool);
   const cleanup = createCleanupService({ monitor, store: cleanupStore, refreshMemberships: memberships.refreshAfterCleanup });
   const { sessions, listSessions, listSessionErrors } = createSessionRuntime(pool, {
-    directory, apiId, apiHash, sessionScanConcurrency, monitor, memberships, cleanup, capture, recordError, worker,
+    directory, apiId, apiHash, sessionScanConcurrency, monitor, supervisor, memberships, cleanup, capture, recordError, worker,
   });
+  const status = sessionStatus({ supervisor, monitor, hasRules: collector.hasRules, membershipState: memberships.status });
   const handlers = {
     ...sessions,
-    listSessions, listSessionErrors,
+    async listSessions() {
+      const page = await listSessions();
+      return { sessions: page.sessions.map(status.session) };
+    },
+    listSessionErrors,
     ruleCatalog: createRuleCatalog(pool, collector.rulesChanged),
     capture,
     matchFeed: createMatchFeed(pool),
     matchViews: createMatchViews(pool),
     cleanup,
-    listSessionMemberships: memberships.list,
+    /** @param {Parameters<typeof memberships.list>[0]} request */
+    async listSessionMemberships(request) {
+      const page = await memberships.list(request);
+      return { ...page, memberships: page.memberships.map(chat => ({ ...chat,
+        readingState: chat.paused ? 'paused' : page.snapshotUserId
+          ? status.reading(request.accountName, chat.chatId, page.snapshotUserId) : 'offline' })) };
+    },
     getSessionMembership: memberships.get,
-    targets: createTargetHandlers(targets, worker.wake),
+    targets: createTargetHandlers(targets, worker.wake, status.target),
   };
   const refresh = createMonitoringRefresh(collector.refreshRules, capture.refresh, refreshInterval);
-  return { handlers, cleanupStore, sessions, worker, cleanup, monitor, memberships, refresh };
+  return { handlers, cleanupStore, sessions, worker, cleanup, monitor, memberships, refresh, supervisor };
 }

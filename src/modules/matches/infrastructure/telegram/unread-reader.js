@@ -4,10 +4,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { telegramConfig, unreadSchedule } from '../../../../config/telegram.js';
 import { safeError } from '../../../../telegram/group-errors.js';
 
+// Node clamps larger timeouts to 1 ms. Long Telegram waits must re-arm instead.
+const maxTimerDelayMs = 0x7fffffff;
+
 // One reader per verified Telegram identity. Push events can bring a sweep forward
 // but can neither start overlapping scans nor shorten a Telegram wait.
 /** @param {import('./types.ts').ReaderOptions} options */
-export function startUnreadReader({ userId, waits, scan, isActive, processMessage, schedule = unreadSchedule }) {
+export function startUnreadReader({ userId, waits, scan, health, isActive, processMessage, schedule = unreadSchedule }) {
   const controller = new AbortController();
   /** @type {NodeJS.Timeout | undefined} */
   let timer;
@@ -35,7 +38,7 @@ export function startUnreadReader({ userId, waits, scan, isActive, processMessag
         arm(wakeRequested ? earliest : Math.max(earliest, Date.now() + schedule.sweepMs));
         wakeRequested = false;
       });
-    }, Math.min(2_147_483_647, Math.max(0, at - Date.now())));
+    }, Math.min(maxTimerDelayMs, Math.max(0, at - Date.now())));
     timer.unref();
   }
 
@@ -44,21 +47,27 @@ export function startUnreadReader({ userId, waits, scan, isActive, processMessag
     try {
       const remaining = await waits.remaining(userId);
       if (remaining > 0) {
+        health?.wait(remaining);
         earliest = Date.now() + remaining;
         wakeRequested = true;
         return;
       }
       if (!active()) return;
+      health?.begin();
       await scan({ processMessage, isActive: active,
         pause: () => schedule.requestGapMs ? delay(schedule.requestGapMs, undefined, { signal: controller.signal }) : undefined });
+      if (active()) health?.finish();
       earliest = Date.now() + schedule.minimumSweepGapMs;
     } catch (error) {
+      health?.fail();
       const failure = error && typeof error === 'object' && 'code' in error && error.code === 'RESOURCE_EXHAUSTED'
         ? error : safeError(error);
       if (failure.code === 'RESOURCE_EXHAUSTED') {
         const seconds = 'retryAfterSeconds' in failure && typeof failure.retryAfterSeconds === 'number'
           ? failure.retryAfterSeconds : telegramConfig.defaultFloodWaitSeconds;
-        earliest = Date.now() + Math.max(1, seconds) * 1000;
+        const delayMs = Math.max(1, seconds) * 1000;
+        health?.wait(delayMs);
+        earliest = Date.now() + delayMs;
         if (!('managedWait' in failure && failure.managedWait)) {
           try { await waits.postpone(userId, seconds); }
           catch { logEvent('telegram.unread.wait.failed'); }

@@ -1,55 +1,50 @@
 // @ts-check
 /** @import { Forum, Unread, ReadOptions } from './types.ts' */
-/** @import { Invoke } from '../../../../telegram/types.ts' */
 import { Api, utils } from 'teleproto';
 import { unreadSchedule } from '../../../../config/telegram.js';
+import { timelineTopic } from '../../domain/history-position.ts';
+import { maxTelegramMessageId } from '../../domain/message.ts';
 import { createRootLoader } from './discussion-page.js';
 import { safeError } from '../../../../telegram/group-errors.js';
-import { dialogMembership } from '../../../../telegram/dialog-membership.js';
+import { joinedAt } from './history-membership.js';
 import { unreadTopicPage } from './unread-dialogs.js';
 import { acknowledgeHistory } from './unread-receipts.js';
 
 export { unreadDialogs } from './unread-dialogs.js';
 
-// null means Telegram has established that we may no longer read this chat.
-// A confirmed member without a timestamp starts at Telegram's inbox cursor.
-/** @param {Api.Channel | Api.Chat} entity @param {Api.TypeInputPeer} peer @param {Invoke} invoke */
-async function joinedAt(entity, peer, invoke) {
-  if (entity instanceof Api.Channel) {
-    // The date on a full joined Channel is the current user's join date.
-    if (entity.date > 0) return entity.date;
-    const { participant } = await invoke(new Api.channels.GetParticipant({
-      channel: utils.getInputChannel(peer), participant: new Api.InputPeerSelf(),
-    }));
-    if (!participant || participant instanceof Api.ChannelParticipantLeft || ('left' in participant && participant.left) ||
-        ('bannedRights' in participant && participant.bannedRights?.viewMessages)) return null;
-    return 'date' in participant ? participant.date ?? 0 : 0;
-  }
-  if (entity.creator) return entity.date ?? 0;
-  const { fullChat, users, chats } = await invoke(new Api.messages.GetFullChat({ chatId: entity.id }));
-  const current = chats.find(chat => chat instanceof Api.Chat && String(chat.id) === String(entity.id));
-  if (!dialogMembership(current) || !('participants' in fullChat)) return null;
-  const members = fullChat.participants;
-  if (members instanceof Api.ChatParticipantsForbidden) {
-    return members.selfParticipant && 'date' in members.selfParticipant ? members.selfParticipant.date ?? 0 : 0;
-  }
-  const selfId = users.find(user => 'self' in user && user.self)?.id;
-  const participant = members.participants?.find(p => String(p.userId) === String(selfId));
-  if (!participant) return null;
-  return 'date' in participant ? participant.date ?? 0 : 0;
+/** @param {Unread} chat @param {Api.TypeInputPeer} peer @param {ReadOptions} options */
+function historyQueries(chat, peer, { client, request }) {
+  const topic = chat.topicId == null ? {} : { replyTo: chat.topicId };
+  // Telegram's maxId is exclusive. An open timeline has no upper bound.
+  const end = chat.top !== undefined && chat.top < maxTelegramMessageId ? { maxId: chat.top + 1 } : {};
+  return {
+    /** @param {number} since */
+    async before(since) {
+      const [prior] = await request(() => client.getMessages(peer, { offsetDate: since, limit: 1, ...topic }));
+      return prior && prior.date < since ? prior.id : 0;
+    },
+    page: () => request(() => client.getMessages(peer, {
+      reverse: true, minId: chat.cursor, limit: unreadSchedule.pageSize, ...end, ...topic,
+    })),
+  };
 }
 
-/** @param {Unread | Forum} chat @param {ReadOptions} options @returns {Promise<(Unread | Forum)[]>} */
-export async function readUnreadPage(chat, { client, request, invoke, check, processMessage }) {
-  const peer = utils.getInputPeer(chat.entity);
-  if (chat.joinedAt === undefined) chat.joinedAt = await joinedAt(chat.entity, peer, invoke);
-  const start = chat.joinedAt;
-  if (start == null) return [];
-  if (chat.topics) return unreadTopicPage(chat, peer, invoke);
-  const topic = chat.topicId == null ? {} : { replyTo: chat.topicId };
-  const messages = await request(() => client.getMessages(peer, {
-    reverse: true, minId: chat.cursor, maxId: chat.top + 1, limit: unreadSchedule.pageSize, ...topic,
-  }));
+/** @param {Unread} chat @param {number} start @param {ReturnType<typeof historyQueries>} queries @param {ReadOptions} options */
+async function initialize(chat, start, queries, { advance, eligible, check }) {
+  if (!advance || chat.initialSince === undefined) return true;
+  if (chat.top === undefined || chat.cursor > 0) {
+    const prior = await queries.before(Math.max(start, chat.initialSince));
+    chat.cursor = chat.top === undefined ? prior : Math.min(chat.cursor, prior);
+  }
+  check();
+  if (eligible && !await eligible()) return false;
+  await advance(chat.topicId ?? timelineTopic, chat.cursor);
+  delete chat.initialSince;
+  return chat.top === undefined || chat.cursor < chat.top;
+}
+
+/** @param {Unread} chat @param {import('./types.ts').GroupPage} batch @param {ReadOptions} options */
+async function processPage(chat, { page: messages, peer, start }, { client, request, check, processMessage }) {
   /** @type {ReturnType<typeof createRootLoader> | undefined} */
   let roots;
   /** @param {number} id */
@@ -61,10 +56,10 @@ export async function readUnreadPage(chat, { client, request, invoke, check, pro
   let writeError;
   for (const message of messages) {
     check();
-    if (message.id <= processedThrough || message.id > chat.top) continue;
+    if (message.id <= processedThrough || (chat.top !== undefined && message.id > chat.top)) continue;
     if (message instanceof Api.Message && !chat.entity.noforwards && message.date >= start) {
       try {
-        await processMessage(message, undefined, loadRoot);
+        await processMessage(message, undefined, loadRoot, chat.visitor?.chatId);
       } catch (error) {
         writeError = safeError(error);
         if (writeError.code === 'RESOURCE_EXHAUSTED') throw writeError;
@@ -73,17 +68,38 @@ export async function readUnreadPage(chat, { client, request, invoke, check, pro
     }
     processedThrough = message.id;
   }
-  // Newly joined public groups can expose years of history behind the inbox
-  // cursor. Seek directly to the last message strictly before the join date.
-  if (processedThrough < chat.top && messages.length === unreadSchedule.pageSize &&
-      messages.every(m => m.date < start)) {
-    const [beforeJoin] = await request(() => client.getMessages(peer, { offsetDate: start, limit: 1, ...topic }));
-    if (beforeJoin && beforeJoin.date < start && beforeJoin.id > processedThrough) {
-      processedThrough = Math.min(beforeJoin.id, chat.top);
-    }
+  return { processedThrough, writeError };
+}
+
+/** @param {Unread | Forum} chat @param {ReadOptions} options @returns {Promise<(Unread | Forum)[]>} */
+export async function readUnreadPage(chat, options) {
+  const { invoke, snapshot, check, eligible, advance } = options;
+  const peer = utils.getInputPeer(chat.entity);
+  if (chat.joinedAt === undefined) chat.joinedAt = await joinedAt(chat.entity, peer, invoke);
+  const start = chat.joinedAt;
+  if (start == null) {
+    options.unavailable?.();
+    return [];
   }
-  const progressed = processedThrough > chat.cursor;
-  if (progressed) await acknowledgeHistory(invoke, peer, chat.topicId, processedThrough);
-  if (writeError) throw writeError;
-  return progressed && processedThrough < chat.top ? [{ ...chat, cursor: processedThrough }] : [];
+  if (chat.topics) return unreadTopicPage(chat, peer, invoke, snapshot);
+
+  const queries = historyQueries(chat, peer, options);
+  if (!await initialize(chat, start, queries, options)) return [];
+  const page = await queries.page();
+  if (eligible && !await eligible()) return [];
+  const result = await processPage(chat, { page, peer, start }, options);
+  let cursor = result.processedThrough;
+  const full = page.length === unreadSchedule.pageSize;
+  // Seek over pre-join history without skipping the second of joining.
+  if (chat.top !== undefined && cursor < chat.top && full && page.every(m => m.date < start)) {
+    cursor = Math.max(cursor, Math.min(await queries.before(start), chat.top));
+  }
+  if (cursor > chat.cursor) {
+    check();
+    if (advance) await advance(chat.topicId ?? timelineTopic, cursor);
+    else await acknowledgeHistory(invoke, peer, chat.topicId, cursor);
+  }
+  if (result.writeError) throw result.writeError;
+  const more = chat.top === undefined ? full : cursor < chat.top;
+  return cursor > chat.cursor && more ? [{ ...chat, cursor }] : [];
 }

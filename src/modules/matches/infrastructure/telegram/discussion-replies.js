@@ -5,9 +5,9 @@
 import { Api, utils } from 'teleproto';
 import { discussionSchedule } from '../../../../config/telegram.js';
 import { discussionRootId, forwardedPost } from './discussion-origin.js';
-import { DiscussionRootBatcher } from './discussion-root-batcher.ts';
+import { ReplyRootLoader, threadKey } from './reply-root-loader.ts';
 import { remember } from './discussion-cache.ts';
-import { verifyReplyRoot, pendingDiscussionCheck } from './discussion-lookup.js';
+import { pendingDiscussionCheck } from './discussion-lookup.js';
 
 export { pendingDiscussionCheck };
 
@@ -25,10 +25,7 @@ function classify(message, origin) {
 export class DiscussionReplies {
   /** @type {Map<string, Discussion | null>} */
   #threads = new Map();
-  /** @type {Map<string, Promise<Origin>>} */
-  #pending = new Map();
-  /** @type {DiscussionRootBatcher<Api.Message>} */
-  #loader = new DiscussionRootBatcher();
+  #loader = new ReplyRootLoader();
 
   /** @param {string} key @param {Discussion | null} value */
   #remember(key, value) {
@@ -36,14 +33,14 @@ export class DiscussionReplies {
   }
 
   /** @param {Discussion} origin */
-  rememberThread = origin => this.#remember(origin.discussionChatId + ':' + origin.rootId, origin);
+  rememberThread = origin => this.#remember(threadKey(origin.discussionChatId, origin.rootId), origin);
 
   /** @param {Api.Message} message */
   liveOrigin = message => {
     if (!(message.peerId instanceof Api.PeerChannel)) return;
     const groupId = utils.getPeerId(message.peerId);
     const rootId = discussionRootId(message, groupId);
-    if (rootId) return classify(message, this.#threads.get(groupId + ':' + rootId));
+    if (rootId) return classify(message, this.#threads.get(threadKey(groupId, rootId)));
   };
 
   /** @param {Api.Message} message @param {string} groupId @param {LoadRoot} [loadRoot] @param {FetchRoots} [fetch] */
@@ -51,19 +48,11 @@ export class DiscussionReplies {
     if (!(message.peerId instanceof Api.PeerChannel)) return;
     const rootId = discussionRootId(message, groupId);
     if (!rootId) return;
-    const key = groupId + ':' + rootId;
+    const key = threadKey(groupId, rootId);
     if (this.#threads.has(key)) return classify(message, this.#threads.get(key));
     const chat = message.chat;
     if (chat && (('broadcast' in chat && chat.broadcast) || ('hasLink' in chat && !chat.min && chat.hasLink === false))) return;
-    let work = this.#pending.get(key);
-    if (!work) {
-      const load = loadRoot ? loadRoot(rootId) : fetch && this.#loader.load(groupId, rootId, fetch);
-      if (!load) return pendingDiscussionCheck;
-      work = Promise.resolve(load).then(root => verifyReplyRoot(root, rootId, groupId))
-        .finally(() => this.#pending.delete(key));
-      this.#pending.set(key, work);
-    }
-    const origin = await work;
+    const origin = await this.#loader.load(groupId, rootId, loadRoot, fetch);
     // The channel scan may have learned more while the group request was queued.
     if (this.#threads.has(key)) return classify(message, this.#threads.get(key));
     if (origin !== pendingDiscussionCheck) this.#remember(key, origin);

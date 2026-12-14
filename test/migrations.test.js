@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createPool, migrate } from '../src/db/index.js';
+import { createHistoryStore } from '../src/modules/matches/infrastructure/postgres/history-store.ts';
 import { loadStoredRules, readRuleRevision } from '../src/modules/rules/infrastructure/postgres/rules.js';
 import { compileRules } from '../src/modules/rules/domain/index.js';
 
@@ -51,12 +52,28 @@ test('PostgreSQL creates the monitoring schema in an empty database', {
     await assert.rejects(pool.query(`
       UPDATE telegram_join_targets SET status = 'awaiting_approval' WHERE target_kind = 'username'
     `), { code: '23514' });
+    const history = createHistoryStore(pool);
+    await pool.query(`UPDATE telegram_join_targets SET account = 'reader', chat_id = -1001234567890,
+      status = 'failed' WHERE target_kind = 'username'`);
+    const initial = await history.snapshot('reader', '101', 1000);
+    assert.equal(initial.visitors.length, 1);
+    const target = initial.visitors[0];
+    assert.equal(await history.eligible('reader', '101', target), true);
+    assert.equal(await history.eligible('reader', '102', target), false);
+    await history.advance('101', target.chatId, 0, 45);
+    await history.advance('101', target.chatId, 0, 15);
+    await history.advance('101', target.chatId, 1, 12);
+    const resumed = await history.snapshot('reader', '101', 2000);
+    assert.equal(resumed.startedAt, 1000);
+    assert.deepEqual(resumed.cursors, new Map([['-1001234567890:0', 45], ['-1001234567890:1', 12]]));
+    assert.equal((await history.snapshot('reader-b', '102', 2000)).cursors.size, 0);
     const joined = await pool.query(`
       UPDATE telegram_join_targets SET account = 'reader', chat_id = -1001234567890, status = 'joined'
       WHERE target_kind = 'username'
       RETURNING account, chat_id, status
     `);
     assert.deepEqual(joined.rows, [{ account: 'reader', chat_id: '-1001234567890', status: 'joined' }]);
+    assert.equal(await history.eligible('reader', '101', target), false);
     await assert.rejects(pool.query(`
       INSERT INTO telegram_join_targets (account, target_kind, target_value, status)
       VALUES ('reader-b', 'username', 'public_group', 'assigned')

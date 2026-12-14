@@ -169,6 +169,19 @@ message SessionInfo {
   optional uint32 joined_count = 5;
   // Opaque identity of an offline saved session. Required for deletion.
   optional string revision = 6;
+  optional string connection_state = 7;
+  optional string reconnect_at = 8;
+  optional string collection_state = 9;
+  optional string last_request_at = 10;
+  optional string last_message_at = 11;
+  optional string last_sweep_at = 12;
+  optional string wait_until = 13;
+  optional uint32 failed_chats = 14;
+  optional uint64 checked_messages = 15;
+  optional uint64 matched_messages = 16;
+  optional bool restricted = 17;
+  optional string membership_state = 18;
+  optional string last_sync_at = 19;
 }
 
 message SessionListRequest {
@@ -275,6 +288,7 @@ message MembershipInfo {
   optional string scenario_id = 6;
   optional string scenario_name = 7;
   optional string scenario_version = 8;
+  optional string reading_state = 9;
 }
 
 message SessionMembershipRequest {
@@ -386,6 +400,7 @@ message JoinTargetInfo {
   optional string next_attempt_at = 7;
   optional string failure_reason = 8;
   optional string next_check_at = 9;
+  optional string reading_state = 10;
 }
 
 message TargetList {

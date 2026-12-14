@@ -76,6 +76,13 @@ test('skips protected roots and ephemeral comments while advancing to permitted 
   assert.equal(f.state.cursor, 153);
 });
 
+test('local discussion progress never sends Telegram read receipts', async () => {
+  const f = fixture([root(5, 15), reply(151, 100, 5)]);
+  await f.scan({ localProgress: true });
+  assert.equal(f.state.cursor, 151);
+  assert.ok(!f.calls.some(rpc => rpc instanceof Api.messages.ReadDiscussion));
+});
+
 test('reads new direct and nested comments on old posts in an unjoined linked group', async () => {
   const prior = Array.from({ length: 110 }, (_, n) => msg(11 + n, 80));
   const f = fixture([root(5, 15), root(8, 99), msg(10, 50), ...prior, reply(150, 98, 5),

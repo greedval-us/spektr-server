@@ -78,7 +78,7 @@ export async function scanDiscussionFeed(options) {
   const result = await processGroupPage(options, { ...batch, peer, start, linked });
   if (!result) return;
   // A failed write, lookup or read receipt leaves the page available for replay.
-  await acknowledgePage(options, result.reads, peer, group);
+  if (!options.localProgress) await acknowledgePage(options, result.reads, peer, group);
   if (!isActive() || result.cursor <= state.cursor) return false;
   await store.advance({ ...key, cursor: result.cursor });
   return batch.page.length === PAGE_SIZE && (batch.page[0]?.id ?? 0) > batch.after;

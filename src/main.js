@@ -15,7 +15,7 @@ async function main() {
   const rpcConfig = await grpcConfig(process.env, directory);
   const pool = createPool(process.env.DATABASE_URL || undefined);
   const server = createHealthServer(pool);
-  const { handlers, cleanupStore, sessions, worker, cleanup, monitor, memberships, refresh } = createServices(pool, config);
+  const { handlers, cleanupStore, sessions, worker, cleanup, monitor, memberships, refresh, supervisor } = createServices(pool, config);
   const shutdown = new AbortController();
   const stopped = once(shutdown.signal, 'abort');
   const stop = () => shutdown.abort();
@@ -38,6 +38,7 @@ async function main() {
     server.listen(port, host);
     await once(server, 'listening');
     console.info(`Spektr запущен. HTTP ${port}, gRPC ${rpc.port}. Сохранено сессий: ${restorableAccounts.length}.`);
+    supervisor.start(name => sessions.connect({ accountName: name }), monitor.probe);
     restoring = restoreAccounts(restorableAccounts, handlers, shutdown.signal).then(() => {
       if (!shutdown.signal.aborted) worker.start();
     });
@@ -49,6 +50,7 @@ async function main() {
     throw new Error(`Ошибка на этапе «${stage}»${code}`);
   } finally {
     stop();
+    const supervised = supervisor.stop();
     const drained = refresh.stop();
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
@@ -60,6 +62,7 @@ async function main() {
     try {
       await monitor.stop();
       await restoring;
+      await supervised;
     } finally {
       await stoppedMemberships;
       await drained;

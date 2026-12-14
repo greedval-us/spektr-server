@@ -92,5 +92,10 @@ export function createMembershipService({ monitor, store, detailsStore, now = Da
     return sessionState(accountName, userId).refreshAfterCleanup();
   }
 
-  return { connected, changed, list, get, isReadyForAssignment, refreshAfterCleanup, forget, stop };
+  function status(name: string, userId: string) {
+    const state = sessions.get(name);
+    return state?.userId === userId ? state.status : 'offline';
+  }
+
+  return { connected, changed, list, get, isReadyForAssignment, refreshAfterCleanup, forget, stop, status };
 }
