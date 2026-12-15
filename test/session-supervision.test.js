@@ -10,6 +10,17 @@ const config = { retryMs: [5, 15, 30], tickMs: 1, probeMs: 10, maxFailures: 2, s
 const identity = { accountName: 'reader', userId: '1' };
 const fail = async () => { throw Object.assign(Error(), { code: 'UNAVAILABLE' }); };
 
+test('a stalled identity check times out and the supervisor schedules another attempt', { timeout: 2000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const supervisor = new SessionSupervisor(config, () => 0);
+  const entry = { client: { async connect() {}, getMe: () => new Promise(() => {}) }, cancel: Promise.withResolvers() };
+  const attempt = supervisor.connect('reader', () => identifySession(entry, { isStopping: () => false, timeoutMs: 50 }));
+  await Promise.resolve();
+  t.mock.timers.tick(50);
+  await assert.rejects(attempt, { code: 'UNAVAILABLE' });
+  assert.equal(supervisor.status('reader').connectionState, 'recovering');
+});
+
 test('connection wait from Telegram takes precedence over automatic and manual retries', async () => {
   const supervisor = new SessionSupervisor(config, () => 0);
   const entry = { client: { async connect() { throw { errorMessage: 'FLOOD_WAIT_120' }; } },
@@ -99,4 +110,26 @@ test('quiet chats are healthy after a sweep, stale progress and expired previews
   health.chat('chat', 'current');
   health.finish();
   assert.equal(health.summary(true).failedChats, 0);
+});
+
+test('RPC metrics exclude local rejections and queued time and expire by minute', async () => {
+  let now = 0;
+  const { rpc } = new SessionHealth(60000, () => now);
+  const gate = Promise.withResolvers();
+  const job = rpc.track('updates.GetState', async run => { await gate.promise; return run(); },
+    async () => { now += 150; return 7; });
+  assert.equal(rpc.summary().queued, 1);
+  now = 3000;
+  gate.resolve();
+  assert.equal(await job, 7);
+  await assert.rejects(rpc.track('ignored', async () => { throw Error('blocked'); }, assert.fail));
+  rpc.flood('updates.GetState');
+  assert.deepEqual(rpc.summary(), { queued: 0, minute: 1, hour: 1, day: 1, averageMs: 150, floodWaits: 1,
+    usage: { averageQueueMs: 3000, sharedReads: 0, probes: 1, interactive: 0, live: 0, background: 0, retry: 0 },
+    methods: [{ method: 'updates.GetState', requests: 1, floodWaits: 1 }] });
+  now = 3600000;
+  assert.equal(rpc.summary().hour, 0);
+  assert.equal(rpc.summary().day, 1);
+  now = 86400000;
+  assert.equal(rpc.summary().day, 0);
 });

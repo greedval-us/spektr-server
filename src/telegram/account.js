@@ -1,5 +1,5 @@
 /** @import { AccountContext, ActiveEntry, Invoke } from './types.ts' */
-import { targetRpc } from '../config/telegram.js';
+import { targetRpc, telegramRpc } from '../config/telegram.js';
 import { createDialogCleanup } from '../modules/sessions/infrastructure/telegram/cleanup.js';
 import { readMembershipDetails } from '../modules/sessions/infrastructure/telegram/membership-details.js';
 import { leaveGroup } from '../modules/targets/infrastructure/telegram/leave-group.js';
@@ -9,11 +9,14 @@ import { hasDialogMembership, readDialogMemberships } from './dialog-membership.
 /** @param {ActiveEntry} entry @param {AccountContext} context */
 export function createAccountAdapter(entry, { signal, requireActive, active, onMembershipChange }) {
   const { client, name, userId } = entry;
-  /** @type {Invoke} */
-  const invoke = request => {
-    requireActive();
-    return client.invoke(request, undefined, signal ? { ...targetRpc, abortSignal: signal } : targetRpc);
-  };
+  /** @param {import('teleproto').Api.ApiCallOptions} options @returns {Invoke} */
+  function invoker(options) {
+    return request => {
+      requireActive();
+      return client.invoke(request, undefined, signal ? { ...options, abortSignal: signal } : options);
+    };
+  }
+  const invoke = invoker(targetRpc);
   const membership = createTargetMembership(invoke);
   return {
     userId, inspect: membership.inspect,
@@ -31,9 +34,18 @@ export function createAccountAdapter(entry, { signal, requireActive, active, onM
     /** @param {string} chatId @param {() => Promise<boolean | void>} [beforeLeave] */
     leaveGroup: (chatId, beforeLeave) => leaveGroup(client, requireActive, invoke, chatId, beforeLeave),
     /** @param {string} chatId */
-    getMembershipDetails: chatId => readMembershipDetails(client, invoke, chatId),
+    getMembershipDetails(chatId) {
+      const read = () => readMembershipDetails(client, invoker(telegramRpc), chatId);
+      return client.withDispatchCheck ? client.withDispatchCheck(requireActive, read, 'interactive') : read();
+    },
     /** @param {string} chatId */
     hasMembership: chatId => hasDialogMembership(client, requireActive, chatId),
-    listMemberships: () => readDialogMemberships(client, requireActive),
+    /** @param {() => boolean} [requested] */
+    listMemberships(requested = () => false) {
+      const read = () => readDialogMemberships(client, requireActive);
+      return client.withDispatchCheck
+        ? client.withDispatchCheck(requireActive, read, () => requested() ? 'interactive' : 'background')
+        : read();
+    },
   };
 }

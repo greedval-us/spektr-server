@@ -56,8 +56,9 @@ export function createMembershipService({ monitor, store, detailsStore, now = Da
       throw Object.assign(new Error('Session changed while reading memberships.'), { code: 'ABORTED' });
     }
     if (!online || !state) return { ...page, syncState: 'offline' };
-    if (refresh || !page.syncedAt || !membershipTiming.isFresh(now(), Date.parse(page.syncedAt))) {
-      if (!stopping) state.ensureFresh(true);
+    if (!stopping) {
+      if (refresh) state.requestRefresh();
+      else if (!page.syncedAt || !membershipTiming.isFresh(now(), Date.parse(page.syncedAt))) state.ensureFresh(true);
     }
     return { ...page, syncState: state.status };
   }

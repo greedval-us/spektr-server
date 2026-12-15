@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { Api, TelegramClient, utils } from 'teleproto';
+import { EditedMessageEvent } from 'teleproto/events';
 import { createMessageCollector } from '../src/modules/matches/application/collector.js';
 import { createPool, migrate, saveMatches } from '../src/db/index.js';
 import { createRuleCatalog } from '../src/modules/rules/infrastructure/postgres/rule-catalog.js';
@@ -74,6 +75,13 @@ test('live and unread delivery commit one observation with both reasons before T
     { ...common, kind: 'phrase', matched_text: 'Связист', comment: 'Тема' },
     { ...common, kind: 'sender', matched_text: senderId, comment: 'Автор' },
   ] });
+  for (const pts of [11, 13, 12]) {
+    const message = new Api.Message({ id: 7, peerId: peer, date: 12, editDate: 15, fromId: raw.fromId, message: 'edit ' + pts });
+    const update = new Api.UpdateEditChannelMessage({ message, pts, ptsCount: 1 });
+    for (const [, handler] of client.listEventHandlers()) await handler(new EditedMessageEvent(message, update));
+  }
+  const saved = await pool.query("SELECT body,message_details->>'editPts' AS pts FROM captured_messages");
+  assert.deepEqual(saved.rows, [{ body: 'edit 13', pts: '13' }]);
 });
 
 test('an already read channel collects a new comment through its unjoined discussion and records links before acknowledgement', {

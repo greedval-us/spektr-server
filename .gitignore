@@ -12,6 +12,7 @@ config/tls/
 .grpc-token
 .pending-*
 .login-wait-*
+.edit-recovery/
 *.session
 *.session.removing
 *.key

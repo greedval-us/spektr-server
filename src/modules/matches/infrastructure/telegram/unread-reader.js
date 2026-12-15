@@ -10,7 +10,7 @@ const maxTimerDelayMs = 0x7fffffff;
 // One reader per verified Telegram identity. Push events can bring a sweep forward
 // but can neither start overlapping scans nor shorten a Telegram wait.
 /** @param {import('./types.ts').ReaderOptions} options */
-export function startUnreadReader({ userId, waits, scan, health, isActive, processMessage, schedule = unreadSchedule }) {
+export function startUnreadReader({ userId, waits, scan, health, pressure, isActive, processMessage, schedule = unreadSchedule }) {
   const controller = new AbortController();
   /** @type {NodeJS.Timeout | undefined} */
   let timer;
@@ -42,9 +42,21 @@ export function startUnreadReader({ userId, waits, scan, health, isActive, proce
     timer.unref();
   }
 
+  async function pause() {
+    if (schedule.requestGapMs) await delay(schedule.requestGapMs, undefined, { signal: controller.signal });
+    if (pressure?.paused) {
+      await pressure.wait(controller.signal);
+      if (active()) health?.progress();
+    }
+  }
+
   async function run() {
     if (!active() || Date.now() < earliest) return;
     try {
+      if (pressure?.paused) {
+        await pressure.wait(controller.signal);
+        if (!active()) return;
+      }
       const remaining = await waits.remaining(userId);
       if (remaining > 0) {
         health?.wait(remaining);
@@ -54,9 +66,11 @@ export function startUnreadReader({ userId, waits, scan, health, isActive, proce
       }
       if (!active()) return;
       health?.begin();
-      await scan({ processMessage, isActive: active,
-        pause: () => schedule.requestGapMs ? delay(schedule.requestGapMs, undefined, { signal: controller.signal }) : undefined });
-      if (active()) health?.finish();
+      await scan({ processMessage, isActive: active, pause });
+      if (active()) {
+        health?.finish();
+        if (health?.hasBacklog) wakeRequested = true;
+      }
       earliest = Date.now() + schedule.minimumSweepGapMs;
     } catch (error) {
       health?.fail();

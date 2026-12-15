@@ -2,10 +2,11 @@
 /** @import { AccountUpdateOptions, UpdateLifecycle } from './types.ts' */
 /** @import { MessageEntry } from '../../../matches/infrastructure/telegram/types.ts' */
 import { logEvent } from '../../../../shared/logger.ts';
-import { Api } from 'teleproto';
+import { Api, utils } from 'teleproto';
 import { EditedMessageEvent, Raw } from 'teleproto/events';
 import { MessageEvents } from './message-events.ts';
 import { unreadSchedule } from '../../../../config/telegram.js';
+import { IdleChecks } from '../../../matches/domain/idle-checks.ts';
 import { invalidSession } from '../../../../telegram/monitor-error.js';
 import { createDiscussionUpdates } from '../../../matches/infrastructure/telegram/discussion-updates.js';
 import { createMessageHandler } from '../../../matches/infrastructure/telegram/incoming-messages.js';
@@ -14,9 +15,12 @@ import { createUnreadHistory } from '../../../matches/infrastructure/telegram/un
 import { startUnreadReader } from '../../../matches/infrastructure/telegram/unread-reader.js';
 
 /** @param {AccountUpdateOptions} options @param {UpdateLifecycle} lifecycle */
-export function createAccountUpdates({ onMessage, unreadWaits, discussionStore, historyStore, recordError, onMembershipChange, onRevoked,
+export function createAccountUpdates({ onMessage, pressure, unreadWaits, discussionStore, historyStore, recordError, onMembershipChange, onRevoked,
   commentsEnabled = () => true, shouldRead = () => true, canReadChat = () => true, unreadTiming = unreadSchedule }, { active, isStopping, close }) {
-  const messages = createMessageHandler({ deferred: historyStore?.deferred, onMessage, shouldRead, canReadChat, isStopping });
+  const messages = createMessageHandler({
+    historyEnabled: Boolean(unreadWaits), deferred: historyStore?.deferred, pressure: pressure?.live,
+    onMessage, shouldRead, canReadChat, isStopping,
+  });
 
   // Subscribe before the handshake so early messages wait for identity verification.
   /** @param {MessageEntry} entry */
@@ -33,9 +37,14 @@ export function createAccountUpdates({ onMessage, unreadWaits, discussionStore, 
         logEvent('telegram.client.failed', { accountName: name });
       }
     };
-    client.addEventHandler(event => messages.receive(entry, {
-      message: event.message, edited: event instanceof EditedMessageEvent,
-    }), new MessageEvents({}));
+    client.addEventHandler(event => {
+      const peer = event.message.peerId;
+      if (peer instanceof Api.PeerChannel) entry.idleChecks?.changed(utils.getPeerId(peer));
+      const update = event.originalUpdate;
+      const editPts = update instanceof Api.UpdateEditMessage || update instanceof Api.UpdateEditChannelMessage
+        ? update.pts : undefined;
+      return messages.receive(entry, { message: event.message, edited: event instanceof EditedMessageEvent, editPts });
+    }, new MessageEvents({}));
     if (discussionStore) {
       const discussions = createDiscussionUpdates();
       entry.discussions = discussions;
@@ -55,14 +64,15 @@ export function createAccountUpdates({ onMessage, unreadWaits, discussionStore, 
       });
     }
     if (!unreadWaits) return;
+    const idleChecks = entry.idleChecks = new IdleChecks(unreadSchedule.idleIntervalsMs);
     const scan = createUnreadHistory(client, {
-      account: name, userId, discussionStore, historyStore, health: entry.health,
+      account: name, userId, discussionStore, historyStore, health: entry.health, idleChecks,
       commentsEnabled: id => commentsEnabled(name, userId, id),
       canReadChat: chatId => canReadChat(name, userId, chatId),
       getHintedPosts: discussions?.hintedPosts, rememberRestrictedThread: discussions?.rememberThread,
     });
     entry.reader = startUnreadReader({
-      userId, waits: unreadWaits, scan, health: entry.health,
+      userId, waits: unreadWaits, scan, pressure, health: entry.health,
       isActive: () => active(entry) && shouldRead(),
       processMessage: (...args) => messages.processMessage(entry, ...args),
       schedule: client.scheduleRequest ? { ...unreadTiming, requestGapMs: 0 } : unreadTiming,

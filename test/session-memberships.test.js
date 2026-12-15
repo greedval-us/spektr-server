@@ -12,7 +12,8 @@ function fixture() {
     connectedSessions: () => state.userId ? [{ accountName, userId: state.userId }] : [],
     targetAccount: () => ({
       wakeReader() { state.readerWakes++; },
-      listMemberships() {
+      listMemberships(requested) {
+        state.requested = requested;
         state.reads++;
         return state.dialogs.promise;
       },
@@ -37,6 +38,22 @@ function fixture() {
   return { state, service, monitor, list: (refresh = false) => service.list({ accountName, refresh }),
     connect: () => service.connected({ accountName, userId: state.userId }) };
 }
+
+test('an explicit list refresh promotes the running scan without creating another one', async t => {
+  const { state, connect, list, service } = fixture();
+  t.after(() => { state.dialogs.resolve([]); return service.stop(); });
+  connect();
+  await setImmediate();
+  assert.equal(state.requested(), false);
+  await list();
+  assert.equal(state.requested(), false);
+  await list(true);
+  assert.equal(state.requested(), true);
+  assert.equal(state.reads, 1);
+  state.dialogs.resolve([]);
+  await setImmediate();
+  assert.equal(state.requested(), false);
+});
 
 test('a membership scan never publishes dialogs from a different transport identity', async t => {
   const { state, service, monitor, connect } = fixture();

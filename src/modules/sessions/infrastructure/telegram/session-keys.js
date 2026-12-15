@@ -3,13 +3,13 @@
 /** @import { AcquireKey, UpdateLifecycle } from './types.ts' */
 import { logEvent } from '../../../../shared/logger.ts';
 import { createHash } from 'node:crypto';
-import { StringSession } from 'teleproto/sessions';
+import { PeerSession } from './peer-session.ts';
 import { invalidSession, MonitorError } from '../../../../telegram/monitor-error.js';
 
 /** @param {string} session */
 export async function parseSession(session) {
   try {
-    const saved = new StringSession(session.trim());
+    const saved = new PeerSession(session.trim());
     await saved.load();
     const key = saved.authKey?.getKey();
     if (key?.length !== 256 || !saved.dcId || !saved.serverAddress || !saved.port) throw invalidSession();

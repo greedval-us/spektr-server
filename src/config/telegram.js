@@ -5,6 +5,11 @@ export { telegramPages, matchKinds, maxMatchViewIds, maxTargetBatchEntries, maxR
 
 export const telegramConfig = Object.freeze({
   connectionRetries: 3,
+  // Independent per-connection limits for users and chats/channels.
+  entityCache: Object.freeze({ max: 4096 }),
+  identityTimeoutMs: 45_000,
+  maxPendingPerAccount: 64,
+  maxPendingMessages: 128,
   maxConcurrentRestores: 2,
   maxConcurrentSessionReads: 16,
   loginTimeoutMs: transportLimits.loginTimeoutMs,
@@ -57,6 +62,7 @@ export const unreadSchedule = Object.freeze({
   pageSize: 100,
   sweepMs: 5 * 60_000,
   minimumSweepGapMs: 60_000,
+  idleIntervalsMs: Object.freeze([2, 5, 10].map(minutes => minutes * 60_000)),
   requestGapMs: 1_000,
   retryMs: 30_000,
 });
@@ -64,6 +70,14 @@ export const unreadSchedule = Object.freeze({
 export const telegramRequestSchedule = Object.freeze({
   globalGapMs: 300,
   accountGapMs: 1_000,
+});
+
+export const telegramPacing = Object.freeze({
+  burstRequests: 12,
+  sustainedFactor: 1.5,
+  maxRecoveryFactor: 4,
+  recoverySuccesses: 10,
+  reconnectRetentionMs: 15 * 60_000,
 });
 
 export const discussionSchedule = Object.freeze({

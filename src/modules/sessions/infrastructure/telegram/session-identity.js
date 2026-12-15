@@ -2,6 +2,7 @@
 /** @import { RuntimeEntry } from '../../../../telegram/types.ts' */
 /** @import { RecordTelegramError } from '../../ports/telegram-journal.ts' */
 import { Api } from 'teleproto';
+import { telegramConfig } from '../../../../config/telegram.js';
 import { isPositiveId } from '../../../../validation.js';
 import { floodWait, rpcErrorName } from '../../../../telegram/group-errors.js';
 import { effectiveFloodWaitSeconds } from '../../../../telegram/flood-wait.js';
@@ -18,15 +19,16 @@ export function authorizationLost(error) {
     authorizationErrors.has(rpcErrorName(error))));
 }
 
-/** @param {RuntimeEntry} entry @param {{isStopping():boolean, recordError?: RecordTelegramError | undefined}} options */
-export function identifySession(entry, { isStopping, recordError }) {
+/** @param {RuntimeEntry} entry @param {{isStopping():boolean, recordError?: RecordTelegramError | undefined, timeoutMs?: number}} options */
+export function identifySession(entry, { isStopping, recordError, timeoutMs = telegramConfig.identityTimeoutMs }) {
+  let expired = false;
   async function identify() {
     try {
       await entry.client.connect();
-      if (isStopping() || entry.closing) throw stoppingError();
+      if (expired || isStopping() || entry.closing) throw stoppingError();
       return await entry.client.getMe();
     } catch (error) {
-      if (!isStopping() && !entry.closing) await recordError?.({ operation: 'connect', accountName: entry.name, error });
+      if (!expired && !isStopping() && !entry.closing) await recordError?.({ operation: 'connect', accountName: entry.name, error });
       if (authorizationLost(error)) {
         throw invalidSession();
       }
@@ -37,7 +39,14 @@ export function identifySession(entry, { isStopping, recordError }) {
     }
   }
 
-  return Promise.race([identify(), entry.cancel.promise]);
+  // Activation failure lets the registry destroy the transport and release its key.
+  /** @type {PromiseWithResolvers<never>} */
+  const deadline = Promise.withResolvers();
+  const timer = setTimeout(() => {
+    expired = true;
+    deadline.reject(new MonitorError('UNAVAILABLE', 'Telegram identity verification timed out.'));
+  }, timeoutMs);
+  return Promise.race([identify(), entry.cancel.promise, deadline.promise]).finally(() => clearTimeout(timer));
 }
 
 /** @param {unknown} self */

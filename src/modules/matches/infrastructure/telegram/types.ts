@@ -1,18 +1,24 @@
 import type { SweepBudget } from '../../domain/sweep-budget.ts';
+import type { ReadPressure } from '../../application/write-load.ts';
+import type { IdleChecks } from '../../domain/idle-checks.ts';
 import type { Api } from 'teleproto';
 import type { SessionHealth } from '../../../sessions/domain/session-health.ts';
 import type { Invoke, RuntimeEntry, TelegramConnection } from '../../../../telegram/types.ts';
 import type { Discussion, IncomingMessage } from '../../domain/message.ts';
-import type { DiscussionKey, DiscussionState, DiscussionStore, HistoryStore, Snapshot, UnreadWaitStore, Visitor } from '../../ports/history.ts';
+import type { DiscussionKey, DiscussionState, DiscussionStore, Edit, HistoryStore, Snapshot, UnreadWaitStore, Visitor } from '../../ports/history.ts';
 import type { createDiscussionUpdates } from './discussion-updates.js';
+import type { SweepMemberships } from './sweep-memberships.ts';
+import type { DiscussionPost } from './discussion-post.ts';
 
-export type MessageEntry = RuntimeEntry & { discussions?: ReturnType<typeof createDiscussionUpdates> };
+export type MessageEntry = RuntimeEntry & { discussions?: ReturnType<typeof createDiscussionUpdates>; idleChecks?: IdleChecks };
 export type LoadRoot = (id: number) => Promise<Api.Message | undefined>;
 export type FetchRoots = (ids: number[]) => Promise<readonly (Api.Message | null | undefined)[]>;
 export type VerifyPost = (postId: number, rootId: number) => Promise<boolean>;
-export type ProcessMessage = (message: Api.Message, origin?: Discussion, loadRoot?: LoadRoot, visitorId?: string, defer?: () => Promise<void>, edited?: boolean) => Promise<void>;
+export type ProcessMessage = (message: Api.Message, origin?: Discussion, loadRoot?: LoadRoot, visitorId?: string, defer?: () => Promise<void>, edit?: Edit) => Promise<void>;
 
 export interface MessageHandlerOptions {
+  pressure?: ReadPressure | undefined;
+  historyEnabled?: boolean;
   deferred?: HistoryStore['deferred'] | undefined;
   onMessage(message: IncomingMessage): Promise<void>;
   shouldRead(): boolean;
@@ -24,6 +30,7 @@ export type Scan = (options: {
   processMessage: ProcessMessage; isActive(): boolean; pause(): void | Promise<void>;
 }) => Promise<void>;
 export interface ReaderOptions {
+  pressure?: ReadPressure | undefined;
   health?: SessionHealth | undefined;
   userId: string;
   waits: Pick<UnreadWaitStore, 'remaining' | 'postpone'>;
@@ -33,10 +40,11 @@ export interface ReaderOptions {
   schedule?: { sweepMs: number; minimumSweepGapMs: number; retryMs: number; requestGapMs: number };
 }
 type UpdateHooks = {
-  getHintedPosts?: ((channel: Api.Channel) => Api.Message[]) | undefined;
+  getHintedPosts?: ((channel: Api.Channel) => DiscussionPost[]) | undefined;
   rememberRestrictedThread?: ((origin: Discussion) => void) | undefined;
 };
 export type HistoryOptions = UpdateHooks & {
+  idleChecks?: IdleChecks;
   health?: SessionHealth | undefined;
   account?: string;
   historyStore?: HistoryStore | undefined;
@@ -54,7 +62,9 @@ export type Dialog = {
   joinedAt?: number | null | undefined;
   discussion?: false;
 };
-export type Forum = Dialog & { topics: { seen: Set<number>; offsetTopic: number; offsetDate: number; offsetId: number } };
+export type Forum = Dialog & {
+  topics: { seen: Set<number>; offsetTopic: number; offsetDate: number; offsetId: number; idle?: boolean };
+};
 export type Unread = Dialog & { cursor: number; top?: number; initialSince?: number; topicId?: number; topics?: never };
 export type DiscussionDialog = { entity: Api.Channel; discussion: true };
 export type HistoryPage = Forum | Unread | DiscussionDialog;
@@ -65,6 +75,7 @@ export interface MessageReader {
   request<T>(run: () => Promise<T>): Promise<T>;
 }
 export type ReadOptions = MessageReader & {
+  memberships?: SweepMemberships;
   invoke: Invoke; check(): void; processMessage: ProcessMessage;
   snapshot?: Snapshot | undefined;
   advance?: ((topic: number, cursor: number) => Promise<void>) | undefined;
@@ -82,6 +93,7 @@ export type DiscussionOptions = Pick<ReadOptions, 'client' | 'request' | 'invoke
   userId: string;
   isActive(): boolean;
   onLinkedGroup?(id: string): void;
+  onEmptyGroup?(id: string): void;
 };
 export type LinkedGroup = { channelId: string; groupId: string; protectedChat: boolean };
 export type ThreadOptions = DiscussionOptions & Omit<LinkedGroup, 'channelId'>;
@@ -89,7 +101,7 @@ export type ThreadState = {
   key: DiscussionKey; state: DiscussionState; peer: Api.TypeInputPeer; since: number; previous: number;
 };
 export type ThreadPage = {
-  post: Api.Message; peer: Api.TypeInputPeer; since: number; root: Api.Message; origin: Discussion;
+  post: DiscussionPost; peer: Api.TypeInputPeer; since: number; root: Api.Message; origin: Discussion;
   protectedThread: boolean; cursor: number;
 };
 export type GroupPage = { page: Api.Message[]; peer: Api.TypeInputPeer; start: number };

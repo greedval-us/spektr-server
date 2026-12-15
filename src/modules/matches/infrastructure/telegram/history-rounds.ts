@@ -13,6 +13,7 @@ type RoundOptions = {
   availableHistory(): boolean;
   after: string | null;
   priority: Set<string>;
+  replay(): Promise<void>;
   saveHistory(id: string): Promise<void>;
   savePosition(id: string): Promise<void>;
   readPage(chat: HistoryTask): Promise<HistoryPage[]>;
@@ -24,9 +25,12 @@ export async function readInRounds(dialogs: Dialogs, options: RoundOptions) {
   const idOf = (task: HistoryTask) => 'lookup' in task ? task.lookup.chatId : utils.getPeerId(task.entity);
   const ordinary: HistoryTask[] = [...dialogs.pending, ...visitors.map(lookup => ({ lookup }))];
   const start = ordinary.findIndex(task => idOf(task) === after) + 1;
-  let pending: HistoryTask[] = [...ordinary.slice(start), ...ordinary.slice(0, start),
+  const ordered: HistoryTask[] = [...ordinary.slice(start), ...ordinary.slice(0, start),
     ...rotation.selected.map(id => dialogs.discussions.get(id)).filter(chat => chat !== undefined)];
-  pending.sort((a, b) => Number(priority.has(idOf(b))) - Number(priority.has(idOf(a))));
+  // Start the requested chats before an unrelated batch of deferred replies.
+  const manual: HistoryTask[] = [], background: HistoryTask[] = [];
+  for (const task of ordered) (priority.has(idOf(task)) ? manual : background).push(task);
+  let pending: (HistoryTask | RoundOptions['replay'])[] = [...manual, options.replay, ...background];
   let lastHistory = '';
   let firstRound = true;
   let failure;
@@ -34,6 +38,10 @@ export async function readInRounds(dialogs: Dialogs, options: RoundOptions) {
   while (pending.length) {
     const next: HistoryPage[] = [];
     for (const chat of pending) {
+      if (typeof chat === 'function') {
+        await chat();
+        continue;
+      }
       if (chat.discussion && !rotation.takePage()) continue;
       if (!available(chat)) {
         if (chat.discussion) rotation.postpone();

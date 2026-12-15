@@ -5,6 +5,7 @@ import { createMessageHandler } from '../src/modules/matches/infrastructure/tele
 import { createDiscussionUpdates } from '../src/modules/matches/infrastructure/telegram/discussion-updates.js';
 import { readUnreadPage } from '../src/modules/matches/infrastructure/telegram/unread-pages.js';
 import { retryReplies } from '../src/modules/matches/infrastructure/telegram/retry-replies.ts';
+import { unreadDialogs } from '../src/modules/matches/infrastructure/telegram/unread-dialogs.js';
 import { scanDiscussionPosts } from '../src/modules/matches/infrastructure/telegram/discussion-posts.js';
 import { SweepBudget, ThreadCooldown } from '../src/modules/matches/domain/sweep-budget.ts';
 import { SessionHealth } from '../src/modules/sessions/domain/session-health.ts';
@@ -29,7 +30,7 @@ test('unresolved reply is queued before cursor advancement and revalidated on re
   await readUnreadPage(page, options);
   assert.deepEqual(events, ['enqueue-11', 'cursor-11']);
   const root = new Api.Message({ id: 5, peerId, date: 20, message: 'original' });
-  const replay = { ...options, userId: '7', readable: new Map([[chatId, entity]]),
+  const replay = { ...options, requestsFor: () => options, userId: '7', readable: new Map([[chatId, entity]]),
     client: { getMessages: async (_, { ids }) => [ids[0] === 5 ? root : reply] },
     store: { deferred: { due: async () => [{ chatId, messageId: 11 }], settle: async (_, item, done) => events.push(done) } } };
   await retryReplies({ ...replay, canRead: () => false });
@@ -81,4 +82,60 @@ test('watchdog distinguishes a stalled scan from a Telegram wait and retains las
   health.finish();
   assert.equal(health.checkedAt(chatId), new Date(100).toISOString());
   assert.equal(health.summary(true).collectionState, 'lagging');
+});
+
+test('basic groups replay edits only after checking current membership and join time', async () => {
+  const group = new Api.Chat({ id: 55n, title: 'group', date: 1 });
+  const peer = utils.getPeer(group);
+  const id = utils.getPeerId(group);
+  const { readable } = await unreadDialogs(async () => new Api.messages.Dialogs({
+    dialogs: [new Api.Dialog({ peer, topMessage: 12 })], chats: [group], users: [], messages: [],
+  }), false);
+  const seen = [], settled = [];
+  let checks = 0;
+  await retryReplies({ userId: '7', readable, snapshot: { visitors: [] }, canRead: () => true,
+    requestsFor: () => ({ request: fn => fn(), invoke: async rpc => {
+      assert.ok(rpc instanceof Api.messages.GetFullChat);
+      checks++;
+      return { chats: [group], users: [{ self: true, id: 7n }],
+        fullChat: { participants: { participants: [{ userId: 7n, date: 9 }] } } };
+    } }),
+    client: { getMessages: async (_, { ids }) =>
+      ids.map(n => new Api.Message({ id: n, peerId: peer, date: n })) },
+    processMessage: async message => seen.push(message.id),
+    store: { deferred: { due: async () => [8, 10].map(messageId => ({ chatId: id, messageId, edited: true })),
+      settle: async (_, item, result) => settled.push(result) } } });
+  assert.equal(checks, 1);
+  assert.deepEqual(seen, [10]);
+  assert.deepEqual(settled, [false, true]);
+});
+
+test('deferred replies reuse roots from the batch and fetch other roots together', async () => {
+  const calls = [], roots = [];
+  const messages = [5, 6, 7, 11, 12, 13].map(id => new Api.Message({ id, peerId, date: 42,
+    ...(id > 10 && { replyTo: new Api.MessageReplyHeader({ replyToMsgId: id - 6 }) }) }));
+  const due = [5, 11, 12, 13].map(messageId => ({ chatId, messageId }));
+  await retryReplies({ userId: '7', readable: new Map([[chatId, entity]]), canRead: () => true,
+    requestsFor: () => ({ request: fn => fn() }), client: { getMessages: async (_, { ids }) => {
+      calls.push(ids);
+      return messages.filter(message => ids.includes(message.id));
+    } }, processMessage: async (message, _, load) => {
+      if (message.replyTo) roots.push((await load(message.replyTo.replyToMsgId)).id);
+    }, store: { deferred: { due: async () => due, settle: async () => {} } } });
+  assert.deepEqual(roots, [5, 6, 7]);
+  assert.deepEqual(calls, [[5, 11, 12, 13], [6, 7]]);
+});
+
+test('replay batches member messages by chat and resolves each id separately', async () => {
+  const calls = [], settled = [], seen = [];
+  const due = [11, 12, 13].map(messageId => ({ chatId, messageId }));
+  await retryReplies({ userId: '7', readable: new Map([[chatId, entity]]), canRead: () => true,
+    requestsFor: () => ({ request: fn => fn() }), client: { getMessages: async (_, { ids }) => {
+      calls.push(ids);
+      return [new Api.Message({ id: 13, peerId, date: 42 }), reply];
+    } }, processMessage: async msg => seen.push(msg.id),
+    store: { deferred: { due: async () => due, settle: async (_, item, done) => settled.push([item.messageId, done]) } } });
+  assert.deepEqual(calls, [[11, 12, 13]]);
+  assert.deepEqual(seen, [11, 13]);
+  assert.deepEqual(settled, [[11, true], [12, false], [13, true]]);
 });

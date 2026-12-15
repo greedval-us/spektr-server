@@ -79,7 +79,9 @@ export async function scanDiscussionFeed(options) {
   if (!result) return;
   // A failed write, lookup or read receipt leaves the page available for replay.
   if (!options.localProgress) await acknowledgePage(options, result.reads, peer, group);
-  if (!isActive() || result.cursor <= state.cursor) return false;
+  if (!isActive()) return false;
+  if (!batch.page.length && !protectedChat) options.onEmptyGroup?.(groupId);
+  if (result.cursor <= state.cursor) return false;
   await store.advance({ ...key, cursor: result.cursor });
   return batch.page.length === PAGE_SIZE && (batch.page[0]?.id ?? 0) > batch.after;
 }

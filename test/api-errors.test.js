@@ -30,6 +30,7 @@ test('records one actual failed Telegram request, preserves the account wait and
   const inspect = () => monitor.targetAccount('work').inspect({ kind: 'invite_hash', value: 'private-invite' });
   await assert.rejects(inspect(), { code: 'RESOURCE_EXHAUSTED', retryAfterSeconds: 159 });
   await assert.rejects(inspect(), { code: 'RESOURCE_EXHAUSTED', retryAfterSeconds: 175 });
+  assert.equal(monitor.healthFor('work').summary(true).rpcActivity.recovering, true);
   assert.equal(sends, 1);
   assert.equal(records.length, 1);
   assert.equal(records[0].operation, 'rpc');

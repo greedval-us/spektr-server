@@ -1,54 +1,45 @@
 /** @import { RequestSchedule, RpcReporter, ScheduleRequest } from './types.ts' */
-import { setTimeout as delay } from 'node:timers/promises';
+import { AccountPaces } from './account-pace.ts';
+import { RequestDispatcher } from './request-dispatcher.ts';
+import { RequestQueue } from './request-queue.ts';
 import { createRequestLimits } from './request-limits.ts';
 
 /** @param {import('../modules/matches/ports/history.ts').UnreadWaitStore | undefined} waits @param {RequestSchedule} schedule */
-export function createRequestScheduler(waits, { globalGapMs, accountGapMs }) {
+export function createRequestScheduler(waits, { globalGapMs, accountGapMs, maxQueued = 128 }) {
   if (!waits) throw new Error('Telegram scheduling requires a wait store.');
-  let nextGlobal = 0;
+  const dispatcher = new RequestDispatcher(globalGapMs);
+  const paces = new AccountPaces(accountGapMs);
   const limitsFor = createRequestLimits(waits);
 
-  /** @param {string} userId @param {AbortSignal} closed @param {RpcReporter} [reportRpcError] @returns {ScheduleRequest} */
+  /** @param {string} userId @param {AbortSignal} closed @param {RpcReporter} [reportRpcError] */
   return function forAccount(userId, closed, reportRpcError) {
-    const limits = limitsFor(userId);
-    /** @type {Promise<void>} */
-    let tail = Promise.resolve();
-    let nextAccount = 0;
+    const pace = paces.connect(userId, closed);
+    const limits = limitsFor(userId, () => pace.restoreWait());
+    const queue = new RequestQueue(maxQueued);
 
-    return function schedule(send, cancelled, method, checkDispatch) {
+    /** @type {ScheduleRequest} */
+    const schedule = (send, cancelled, method, check, priority) => {
       const signal = cancelled ? AbortSignal.any([closed, cancelled]) : closed;
-      const work = tail.then(async () => {
+      return queue.enqueue(method, signal, async () => {
         signal.throwIfAborted();
         await limits.check(method);
 
-        // Acquire a global slot only when the account is ready. A paused or busy
-        // account never holds the other accounts behind its own queue.
-        while (true) {
-          signal.throwIfAborted();
-          // A local pause consumes no slot and isn't an RPC failure.
-          checkDispatch?.();
-          const now = performance.now();
-          const wait = Math.max(nextAccount, nextGlobal) - now;
-          if (wait <= 0) {
-            nextGlobal = now + globalGapMs;
-            nextAccount = now + accountGapMs;
-            break;
+        return dispatcher.submit({ readyAt: pace.readyAt, signal, method, priority, check }, async now => {
+          pace.started(now);
+          try {
+            const result = await send(signal);
+            if (!signal.aborted && method !== 'updates.GetState') pace.success();
+            return result;
+          } catch (error) {
+            const shouldReport = !signal.aborted;
+            const { failure, retryAt } = await limits.applyFailure(method, error);
+            if (retryAt) pace.flood();
+            if (shouldReport) await reportRpcError?.(method, error, retryAt);
+            throw failure;
           }
-          await delay(wait, undefined, { signal });
-        }
-
-        try {
-          return await send(signal);
-        } catch (error) {
-          const shouldReport = !signal.aborted;
-          const { failure, retryAt } = await limits.applyFailure(method, error);
-          if (shouldReport) await reportRpcError?.(method, error, retryAt);
-          throw failure;
-        }
-      });
-      // Keep only the completion marker, never the previous Telegram response.
-      tail = work.then(() => {}, () => {});
-      return work;
+        });
+      }, priority);
     };
+    return Object.assign(schedule, { pacing: () => pace.snapshot() });
   };
 }

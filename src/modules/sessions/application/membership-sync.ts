@@ -12,8 +12,8 @@ type SyncOptions = ScanDependencies & {
 
 type SyncState =
   | { phase: 'idle'; completedAt?: number }
-  | { phase: 'scheduled'; cancel(): void }
-  | { phase: 'running'; work: Promise<boolean> }
+  | { phase: 'scheduled'; cancel(): void; requested: boolean }
+  | { phase: 'running'; work: Promise<boolean>; requested: boolean }
   | { phase: 'error'; retryAt: number }
   | { phase: 'stopped'; drained: Promise<void> | undefined };
 
@@ -65,6 +65,12 @@ export class MembershipSync {
     return false;
   }
 
+  requestRefresh() {
+    const state = this.#state;
+    if (state.phase === 'running' || state.phase === 'scheduled') state.requested = true;
+    else void this.#synchronize(true);
+  }
+
   async refreshAfterCleanup(): Promise<boolean> {
     if (this.#state.phase === 'running') await this.#state.work;
     if (!this.#current()) return false;
@@ -87,19 +93,20 @@ export class MembershipSync {
   #after(delayMs: number) {
     const cancel = this.#schedule(delayMs, () => {
       if (this.#state.phase !== 'scheduled' || this.#state.cancel !== cancel) return;
+      const { requested } = this.#state;
       this.#state = { phase: 'idle' };
-      if (this.#current()) void this.#synchronize();
+      if (this.#current()) void this.#synchronize(requested);
     });
-    this.#state = { phase: 'scheduled', cancel };
+    this.#state = { phase: 'scheduled', cancel, requested: false };
   }
 
-  #synchronize() {
+  #synchronize(requested = false) {
     const now = this.#now();
     if (!this.#available(now)) return false;
     if (this.#changed) this.#nextChangeAt = membershipTiming.nextChange(now);
     this.#changed = false;
     const work = this.#run();
-    this.#state = { phase: 'running', work };
+    this.#state = { phase: 'running', work, requested };
     return work;
   }
 
@@ -108,7 +115,7 @@ export class MembershipSync {
       // The previous identity can still be writing under this account name.
       await this.#predecessor;
       this.#predecessor = undefined;
-      const result = await this.#scan(this.#current);
+      const result = await this.#scan(this.#current, () => this.#state.phase === 'running' && this.#state.requested);
       if (this.#state.phase === 'stopped') return false;
       if (result === 'discarded') {
         this.#after(membershipTiming.retryDelay());

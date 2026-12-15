@@ -1,45 +1,63 @@
-import { Api, utils } from 'teleproto';
-import type { HistoryStore, Snapshot } from '../../ports/history.ts';
+import type { Api } from 'teleproto';
+import type { HistoryStore, PendingReply, Snapshot } from '../../ports/history.ts';
 import type { MessageReader, ProcessMessage } from './types.ts';
 import type { Invoke } from '../../../../telegram/types.ts';
 import { visitorHistory, previewActive, visitorAccessDenied } from './visitor-history.ts';
 import { paused } from './history-access.ts';
+import { ReplyBatches } from './reply-batches.ts';
+import { SweepMemberships } from './sweep-memberships.ts';
 import { safeError } from '../../../../telegram/group-errors.js';
 
-type RetryOptions = MessageReader & {
+type RetryOptions = Pick<MessageReader, 'client'> & {
+  memberships?: SweepMemberships;
+  due?: PendingReply[];
   check?(): void; failed?(chatId: string): void;
-  invoke: Invoke; snapshot: Snapshot; store: HistoryStore; account: string; userId: string;
-  readable: Map<string, Api.Channel>; canRead(id: string): boolean; processMessage: ProcessMessage;
+  requestsFor(check: () => void, chatId: string): { invoke: Invoke; request: MessageReader['request'] };
+  snapshot: Snapshot; store: HistoryStore; account: string; userId: string;
+  readable: Map<string, Api.Channel | Api.Chat>; canRead(id: string): boolean; processMessage: ProcessMessage;
 };
 
 export async function retryReplies(options: RetryOptions) {
-  const { store, account, userId, snapshot, readable, canRead, invoke, client, request, processMessage } = options;
-  for (const item of await store.deferred.due(userId)) {
+  const { store, account, userId, snapshot, readable, canRead, processMessage } = options;
+  const due = options.due ?? await store.deferred.due(userId);
+  const batches = new ReplyBatches(options.client, due);
+  const memberships = options.memberships ?? new SweepMemberships();
+  for (const item of due) {
     options.check?.();
     const { chatId, messageId } = item;
     const settle = (resolved: boolean | null) => store.deferred.settle(userId, item, resolved);
     try {
-      if (!canRead(chatId)) { await settle(null); continue; }
+      let expires: number | undefined;
+      const guard = () => {
+        options.check?.();
+        if (!canRead(chatId) || (expires !== undefined && !previewActive(expires))) throw paused;
+      };
+      guard();
+      const { invoke, request } = options.requestsFor(guard, chatId);
       const member = readable.get(chatId);
       const target = !member && snapshot.visitors.find(row => row.chatId === chatId);
       const visitor = target && await store.eligible(account, userId, target)
         ? (await visitorHistory(invoke, target, snapshot))[0] : undefined;
       const entity = member ?? visitor?.entity;
       if (!entity) { await settle(false); continue; }
-      const peer = utils.getInputPeer(entity);
-      const allowed = async () => canRead(chatId) && (!visitor || (visitor.expires === undefined || previewActive(visitor.expires)) &&
-        !!target && await store.eligible(account, userId, target));
-      async function get(id: number) {
+      expires = visitor?.expires;
+      const since = visitor ? visitor.joinedAt : await memberships.since(entity, invoke);
+      if (since == null) { await settle(false); continue; }
+      const allowed = async () => {
+        guard();
+        return !target || store.eligible(account, userId, target);
+      };
+      const page = visitor ? batches.visitor(entity, request) : await batches.member(entity, request, since);
+      const get = async (id: number) => {
         if (!await allowed()) throw paused;
-        const [message] = await request(() => client.getMessages(peer, { ids: [id] }));
+        const message = await (id === messageId ? page.message(id) : page.root(id));
         if (!await allowed()) throw paused;
-        return message instanceof Api.Message && message.id === id && utils.getPeerId(message.peerId) === chatId ? message : undefined;
-      }
+        return message;
+      };
       const message = await get(messageId);
-      const since = visitor?.joinedAt ?? member?.date ?? 0;
       if (!message || message.date < since) { await settle(false); continue; }
       let resolved = true;
-      await processMessage(message, undefined, get, visitor ? chatId : undefined, async () => { resolved = false; }, item.edited);
+      await processMessage(message, undefined, get, visitor ? chatId : undefined, async () => { resolved = false; }, item);
       options.check?.();
       await settle(await allowed() ? resolved : null);
     } catch (error) {

@@ -26,6 +26,7 @@ const catalog = {
   'telegram.authorization.lost': ['warn', 'Telegram account {account} lost authorization. Refresh its saved session.', 'account'],
   'telegram.client.failed': ['warn', 'Telegram client error for account {account}.', 'account'],
   'telegram.message.failed': ['error', 'Telegram message processing failed for account {account}.', 'account'],
+  'telegram.edit.journal.failed': ['error', 'Локальный журнал правок недоступен. Проверьте каталог сессий и свободное место. Правки направляются в PostgreSQL.'],
   'telegram.journal.failed': ['warn', 'Не удалось записать ошибку Telegram API в PostgreSQL.'],
   'telegram.wait.failed': ['warn', 'Не удалось сохранить паузу Telegram. Повторим запись при следующем запросе.'],
   'telegram.limit.failed': ['warn', 'Не удалось сохранить ограничение Telegram. Сервер повторит запись при следующем запросе.'],

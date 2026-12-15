@@ -6,6 +6,7 @@ import { createDiscussionUpdates } from '../src/modules/matches/infrastructure/t
 import { createMessageHandler } from '../src/modules/matches/infrastructure/telegram/incoming-messages.js';
 import { readUnreadPage } from '../src/modules/matches/infrastructure/telegram/unread-pages.js';
 import { discussionSchedule } from '../src/config/telegram.js';
+import { WriteLoad } from '../src/modules/matches/application/write-load.ts';
 
 const chat = new Api.Channel({ id: 777n, accessHash: 7n, date: 10, megagroup: true, hasLink: true });
 const group = utils.getPeer(chat);
@@ -148,12 +149,15 @@ test('a live burst reads each distinct root once in a single group request', asy
 
 test('pausing in the dispatch queue or stopping in flight prevents later delivery', async () => {
   const queued = fixture();
-  queued.entry.client.withDispatchCheck = (check, run) => {
+  let priority;
+  queued.entry.client.withDispatchCheck = (check, run, purpose) => {
+    priority = purpose;
     queued.blocked.add(groupId);
     check();
     return run();
   };
   await queued.send(reply());
+  assert.equal(priority, 'live');
   assert.deepEqual(queued.calls, []);
   assert.deepEqual(queued.saved, []);
   const closing = fixture(async () => {
@@ -182,4 +186,159 @@ test('group history checks linked origins together and uses ordinary roots alrea
   assert.deepEqual(batches, [[40, 41]]);
   assert.deepEqual(saved.map(m => m.messageId), ['60', '62', '63']);
   assert.deepEqual(reads, [63]);
+});
+
+test('a failed root lookup queues a live edit exactly once', async () => {
+  const { entry } = fixture(async () => { throw Error('timeout'); });
+  const queued = [];
+  const handler = createMessageHandler({ onMessage: assert.fail, shouldRead: () => true, isStopping: () => false,
+    deferred: { enqueue: async (...args) => queued.push(args) } });
+  await handler.receive(entry, { message: reply(), edited: true });
+  assert.deepEqual(queued, [['1', { chatId: groupId, messageId: 61, edited: true }]]);
+});
+
+test('a busy account leaves capacity for another account', async () => {
+  const { entry, handler, saved } = fixture();
+  const gate = Promise.withResolvers();
+  const busy = { ...entry, verified: gate, reader: { wake() {} } };
+  const work = Array.from({ length: 128 }, () => handler.receive(busy, { message: message(8) }));
+  await handler.receive({ ...entry, reader: { wake() {} } }, { message: message(9) });
+  gate.resolve(false);
+  await Promise.all(work);
+  assert.equal(saved.length, 1);
+});
+
+test('a burst before verification leaves excess new messages for the first history scan', async () => {
+  const { entry } = fixture();
+  const saved = [];
+  entry.verified = Promise.withResolvers();
+  const handler = createMessageHandler({ historyEnabled: true, shouldRead: () => true, isStopping: () => false,
+    async onMessage(row) { saved.push(row.messageId); } });
+  const jobs = Array.from({ length: 150 }, (_, i) => handler.receive(entry, { message: message(i + 1) }));
+  entry.reader = { wake() {} };
+  entry.verified.resolve(true);
+  await Promise.all(jobs);
+  assert.deepEqual(saved, Array.from({ length: 64 }, (_, i) => String(i + 1)));
+});
+
+test('a slow original cannot be overtaken by its own edit while other messages keep flowing', async () => {
+  const { entry } = fixture();
+  const gate = Promise.withResolvers();
+  const saved = [];
+  const handler = createMessageHandler({ shouldRead: () => true, isStopping: () => false,
+    async onMessage(row) {
+      if (row.text === 'first') await gate.promise;
+      saved.push(row.text);
+    } });
+  const original = handler.receive(entry, { message: message(71, { message: 'first' }) });
+  const edit = handler.receive(entry, { message: message(71, { message: 'edited' }), edited: true, editPts: 22 });
+  await handler.receive(entry, { message: message(72, { message: 'other' }) });
+  assert.deepEqual(saved, ['other']);
+  gate.resolve();
+  await Promise.all([original, edit]);
+  assert.deepEqual(saved, ['other', 'first', 'edited']);
+});
+
+test('write pressure bypasses live root lookups, retains edit coordinates and resumes normal processing', async () => {
+  const { entry, calls, saved } = fixture();
+  const queued = [];
+  const pressure = new WriteLoad({ rows: 1 });
+  let wakes = 0;
+  entry.reader = { wake() { wakes++; } };
+  const handler = createMessageHandler({ pressure, shouldRead: () => true, isStopping: () => false,
+    onMessage: async row => saved.push(row),
+    deferred: { enqueue: async (...args) => queued.push(args) } });
+  pressure.admit(10);
+  await handler.receive(entry, { message: reply() });
+  await handler.receive(entry, { message: reply(62), edited: true, editPts: 90 });
+  await handler.drain();
+  assert.deepEqual(calls, []);
+  assert.equal(wakes, 2);
+  assert.deepEqual(queued, [['1', { chatId: groupId, messageId: 62, edited: true, editPts: 90 }]]);
+  pressure.finish(1, 10, 12, true);
+  await handler.receive(entry, { message: reply(63) });
+  assert.deepEqual(saved.map(row => row.messageId), ['63']);
+});
+
+test('a live edit is journaled before its slow original completes and waits for commit before acknowledgement', async () => {
+  const { entry } = fixture();
+  const gate = Promise.withResolvers();
+  const steps = [];
+  const handler = createMessageHandler({ shouldRead: () => true, isStopping: () => false,
+    async onMessage(row) {
+      if (!row.liveEdit) await gate.promise;
+      steps.push(row.text);
+    },
+    deferred: { async beginEdit(id, item) {
+      steps.push([id, item.editPts]);
+      return { async finish(retry) { steps.push(retry); } };
+    } } });
+  const original = handler.receive(entry, { message: message(40) });
+  const edited = handler.receive(entry, { message: message(40, { message: 'changed' }), edited: true, editPts: 18 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(steps, [['1', 18]]);
+  gate.resolve();
+  await Promise.all([original, edited]);
+  assert.deepEqual(steps, [['1', 18], 'match', 'changed', false]);
+});
+
+test('failed live capture releases the marker for recovery and restricted edits are never journaled', async t => {
+  const { entry } = fixture();
+  t.mock.method(console, 'error', () => {});
+  const steps = [];
+  const handler = createMessageHandler({ shouldRead: () => true, isStopping: () => false,
+    async onMessage() { throw Error('database offline'); },
+    deferred: { async beginEdit(id, item) {
+      steps.push(item.messageId);
+      return { async finish(retry) { steps.push(retry); } };
+    } } });
+  await handler.receive(entry, { message: message(40), edited: true });
+  await handler.receive(entry, { message: message(41, { ttlPeriod: 30 }), edited: true });
+  await handler.receive(entry, { message: message(42, { noforwards: true }), edited: true });
+  assert.deepEqual(steps, [40, true]);
+});
+
+test('a burst of edits releases Telegram events and waits for one shared write at shutdown', async () => {
+  const { entry } = fixture();
+  const persisted = Promise.withResolvers();
+  const pressure = new WriteLoad({ rows: 1 });
+  pressure.admit(0);
+  let wakes = 0, highest = 0, released = 0;
+  entry.reader = { wake() { wakes++; } };
+  const handler = createMessageHandler({ pressure, shouldRead: () => true, isStopping: () => false,
+    onMessage: assert.fail, deferred: { enqueue(user, edit) {
+      highest = Math.max(highest, edit.editPts);
+      return persisted.promise;
+    } } });
+  const jobs = Array.from({ length: 1000 }, (_, i) =>
+    handler.receive(entry, { message: message(77), edited: true, editPts: i + 1 }).then(() => { released++; }));
+  const drained = handler.drain();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(highest, 1000);
+  assert.equal(released, 1000);
+  assert.equal(wakes, 0);
+  persisted.resolve();
+  await Promise.all([...jobs, drained]);
+  assert.equal(wakes, 1);
+});
+
+test('overload queues only edit coordinates, skips restricted content and drains pending writes', async () => {
+  const { entry } = fixture();
+  const writes = [], gate = Promise.withResolvers(), persisted = Promise.withResolvers();
+  const handler = createMessageHandler({ shouldRead: () => true, isStopping: () => false,
+    onMessage: () => gate.promise,
+    deferred: { enqueue(user, item) { writes.push([user, item]); return persisted.promise; } } });
+  entry.reader = { wake() {} };
+  const jobs = Array.from({ length: 64 }, (_, i) => handler.receive(entry, { message: message(i + 1) }));
+  jobs.push(handler.receive(entry, { message: message(100, { message: 'private', noforwards: true }), edited: true }),
+    handler.receive(entry, { message: message(101, { message: 'updated' }), edited: true, editPts: 51 }));
+  let drained = false;
+  const drain = handler.drain().then(() => { drained = true; });
+  gate.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(writes, [['1', { chatId: groupId, messageId: 101, edited: true, editPts: 51 }]]);
+  assert.equal(drained, false);
+  persisted.resolve();
+  await Promise.all([...jobs, drain]);
+  assert.equal(drained, true);
 });

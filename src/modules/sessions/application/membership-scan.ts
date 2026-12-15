@@ -8,13 +8,13 @@ type ScanResult = 'published' | 'discarded' | 'offline';
 // request another scan and cannot establish or remove a membership.
 export function createMembershipScan({ accountName, userId, monitor, store }: ScanDependencies) {
   let chatIds: ReadonlySet<string> | undefined;
-  return async (current: () => boolean): Promise<ScanResult> => {
+  return async (current: () => boolean, requested: () => boolean): Promise<ScanResult> => {
     if (!current()) return 'offline';
     const startedAt = await store.identify(accountName, userId);
     if (!current()) return 'offline';
     const account = monitor.targetAccount(accountName);
     if (account.userId !== undefined && account.userId !== userId) return 'discarded';
-    const rows = await account.listMemberships();
+    const rows = await account.listMemberships(requested);
     if (!current()) return 'offline';
     const published = await store.replace(accountName, userId, rows, startedAt);
     if (!current()) return 'offline';
