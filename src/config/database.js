@@ -9,3 +9,9 @@ export const matchFeedConfig = Object.freeze({
   maxCachedViewers: 128,
   streamReasonBatchSize: 128,
 });
+
+export const captureBatch = Object.freeze({ rows: 32, bytes: 1024 * 1024 });
+export const deferredBatch = Object.freeze({ rows: 128 });
+
+export const capturePressure = Object.freeze({ rows: 96, bytes: 8 * 1024 * 1024 });
+export const deferredPressure = Object.freeze({ rows: 512 });

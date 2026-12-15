@@ -3,32 +3,40 @@
 import { Api, utils } from 'teleproto';
 import { discussionSchedule } from '../../../../config/telegram.js';
 import { DiscussionReplies } from './discussion-replies.js';
+import { discussionPost } from './discussion-post.ts';
 import { remember } from './discussion-cache.ts';
 import { excludesCapture } from './message-dto.js';
 
 export { pendingDiscussionCheck } from './discussion-replies.js';
 
 export function createDiscussionUpdates() {
-  /** @type {Map<string, Api.Message | null>} */
+  /** @type {Map<string, import('./discussion-post.ts').DiscussionPost | null>} */
   const posts = new Map();
   const replies = new DiscussionReplies();
   return {
     /** @param {Api.TypeMessage} post */
     postUpdated(post) {
-      if (!post || !('post' in post) || !post.post || !post.replies?.comments || !(post.peerId instanceof Api.PeerChannel)) return false;
+      if (!(post instanceof Api.Message) || !post.post || !(post.peerId instanceof Api.PeerChannel)) return false;
       const key = utils.getPeerId(post.peerId) + ':' + post.id;
-      if (excludesCapture(post)) {
+      const hint = discussionPost(post);
+      if (hint?.protectedSource ?? excludesCapture(post)) {
         // Preserve the restriction for cached discussion links without retaining the post.
         remember(posts, key, null, discussionSchedule.maxPendingPostUpdates);
         return false;
       }
-      remember(posts, key, post, discussionSchedule.maxPendingPostUpdates);
+      if (!hint) {
+        if (posts.get(key)) posts.delete(key);
+        return false;
+      }
+      remember(posts, key, hint, discussionSchedule.maxPendingPostUpdates);
       return true;
     },
     /** @param {Api.Channel} channel */
     hintedPosts(channel) {
       const id = utils.getPeerId(channel);
-      return Array.from(posts.values()).filter(post => post !== null).filter(post => utils.getPeerId(post.peerId) === id);
+      const hints = [];
+      for (const post of posts.values()) if (post?.channelId === id) hints.push(post);
+      return hints;
     },
     /** @param {Discussion} [origin] */
     isProtectedSource(origin) {

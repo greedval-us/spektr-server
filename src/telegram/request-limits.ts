@@ -13,7 +13,7 @@ export function createRequestLimits(waits: UnreadWaitStore) {
   const unpersisted = new Map<string, Restrictions>();
   const pendingWaits = new Map<string, number>();
 
-  return function forAccount(userId: string) {
+  return function forAccount(userId: string, onRestoredWait: () => void) {
     let blockedUntil = 0;
     let restored = false;
     const restrictions: Restrictions = new Map();
@@ -53,6 +53,7 @@ export function createRequestLimits(waits: UnreadWaitStore) {
       if (!restored) {
         const remaining = await waits.remaining(userId);
         blockedUntil = Math.max(blockedUntil, Date.now() + remaining);
+        if (blockedUntil > Date.now()) onRestoredWait();
       }
       if (!restored || shouldRefreshRestrictions(method)) {
         // Another session of this identity can observe a restriction while we are online.

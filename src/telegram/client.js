@@ -8,6 +8,7 @@ import { telegramConfig, telegramRpc } from '../config/telegram.js';
 import { createAccountUpdates } from '../modules/sessions/infrastructure/telegram/account-updates.js';
 import { invalidSession, MonitorError, stoppingError } from './monitor-error.js';
 import { createRequestScheduler } from './request-scheduler.js';
+import { currentPriority } from './request-priority.ts';
 import { ScheduledTelegramClient } from './scheduled-client.js';
 import { identifySession, personalUserId } from '../modules/sessions/infrastructure/telegram/session-identity.js';
 import { createSessionKeys, parseSession } from '../modules/sessions/infrastructure/telegram/session-keys.js';
@@ -53,11 +54,17 @@ export function createTelegramMonitor(options) {
       const health = entry.health = new SessionHealth(supervision.staleMs);
       if (requestsFor) {
         const schedule = requestsFor(userId, entry.closed.signal, (method, error, retryAt) => {
-          if (retryAt) health.wait(Date.parse(retryAt) - Date.now());
+          if (retryAt) {
+            health.rpc.flood(method);
+            health.wait(Date.parse(retryAt) - Date.now());
+          }
           return recordError?.({ operation: 'rpc', accountName: name, userId, method, error, retryAt });
         });
-        client.scheduleRequest = async (send, cancelled, method, check) => {
-          const result = await schedule(send, cancelled, method, check);
+        health.rpc.pacing = schedule.pacing;
+        client.onSharedRead = () => health.rpc.sharedRead();
+        client.scheduleRequest = async (send, cancelled, method, check, priority) => {
+          const result = await health.rpc.track(method, dispatch => schedule(dispatch, cancelled, method, check, priority),
+            send, () => currentPriority(priority));
           health.request();
           return result;
         };
@@ -81,11 +88,16 @@ export function createTelegramMonitor(options) {
     const previous = sessions.get(name);
     if (previous?.phase === 'active' && previous.keyId === keyId && !active(previous)) await close(previous);
     const Client = requestsFor ? ScheduledTelegramClient : TelegramClient;
-    const createClient = () => new Client(saved, apiId, apiHash, {
-      baseLogger: new Logger(LogLevel.NONE),
-      connectionRetries: telegramConfig.connectionRetries,
-      floodSleepThreshold: telegramRpc.floodSleepThreshold,
-    });
+    const createClient = () => {
+      const client = new Client(saved, apiId, apiHash, {
+        baseLogger: new Logger(LogLevel.NONE),
+        connectionRetries: telegramConfig.connectionRetries,
+        floodSleepThreshold: telegramRpc.floodSleepThreshold,
+        entityCache: telegramConfig.entityCache,
+      });
+      saved.attach(client);
+      return client;
+    };
     return sessions.open(name, keyId, createClient, entry => activate(entry, isSaved));
   }
 

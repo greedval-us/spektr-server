@@ -1,7 +1,7 @@
 import { DeferredReplies } from './deferred-replies.ts';
 import { historyKey } from '../../domain/history-position.ts';
 import type { Pool } from 'pg';
-import type { HistoryStore, Visitor } from '../../ports/history.ts';
+import type { HistoryStore, ReplyQueue, Visitor } from '../../ports/history.ts';
 import { targetStatus } from '../../../../contracts/targets.js';
 import { clearance } from '../../../../db/join-clearance.js';
 
@@ -20,9 +20,9 @@ const visitors = `
       OR (t.status = $4 AND t.join_failures > 0))
     AND ${clearance}`;
 
-export function createHistoryStore(pool: Pool): HistoryStore {
+export function createHistoryStore(pool: Pool, deferred: ReplyQueue = new DeferredReplies(pool)): HistoryStore {
   return {
-    deferred: new DeferredReplies(pool),
+    deferred,
     async snapshot(account, userId, start) {
       await pool.query(`INSERT INTO telegram_history_starts (telegram_user_id, started_at)
         VALUES ($1, to_timestamp($2)) ON CONFLICT DO NOTHING`, [userId, start]);

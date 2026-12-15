@@ -1,4 +1,5 @@
 import { WorkspaceRetention } from './modules/workspace/retention.ts';
+import { LocalEditJournal } from './modules/matches/infrastructure/local/edit-journal.ts';
 import { errorCode } from './errors.js';
 import { once } from 'node:events';
 import { listAccountNames, loadConfig } from './config/index.js';
@@ -17,7 +18,8 @@ async function main() {
   const pool = createPool(process.env.DATABASE_URL || undefined);
   const retention = new WorkspaceRetention(pool, config.retentionDays);
   const server = createHealthServer(pool);
-  const { handlers, cleanupStore, sessions, worker, cleanup, monitor, memberships, refresh, supervisor } = createServices(pool, config);
+  const journal = new LocalEditJournal(directory);
+  const { handlers, cleanupStore, sessions, worker, cleanup, monitor, memberships, refresh, supervisor } = createServices(pool, config, journal);
   const shutdown = new AbortController();
   const stopped = once(shutdown.signal, 'abort');
   const stop = () => shutdown.abort();
@@ -28,6 +30,9 @@ async function main() {
   let stage = 'миграции PostgreSQL';
   try {
     await migrate(pool);
+    stage = 'восстановление журнала правок Telegram';
+    await journal.open();
+    stage = 'восстановление очистки сессий';
     retention.start();
     await cleanupStore.recover();
     stage = 'завершение удаления сессий';
@@ -58,20 +63,24 @@ async function main() {
     const drained = refresh.stop();
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
-    await rpc?.stop();
-    await cleanup.stop();
-    await worker.stop();
-    if (server.listening) await new Promise(resolve => server.close(resolve));
-    const stoppedMemberships = memberships.stop();
     try {
-      await monitor.stop();
-      await restoring;
-      await supervised;
+      await rpc?.stop();
+      await cleanup.stop();
+      await worker.stop();
+      if (server.listening) await new Promise(resolve => server.close(resolve));
+      const stoppedMemberships = memberships.stop();
+      try {
+        await monitor.stop();
+        await restoring;
+        await supervised;
+      } finally {
+        await stoppedMemberships;
+        await drained;
+        await pruned;
+      }
     } finally {
-      await stoppedMemberships;
-      await drained;
-      await pruned;
-      await pool.end();
+      try { await journal.close(); }
+      finally { await pool.end(); }
     }
   }
 }

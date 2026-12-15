@@ -203,3 +203,32 @@ test('persisted restrictions follow Telegram identity and keep it out of new joi
     finally { await admin.end(); }
   }
 });
+
+test('cancellation frees a waiting slot before the active account RPC completes', async () => {
+  const schedule = createRequestScheduler({ remaining: async () => 0 },
+    { globalGapMs: 0, accountGapMs: 0, maxQueued: 1 })('1', new AbortController().signal);
+  const gate = Promise.withResolvers();
+  const running = schedule(() => gate.promise, undefined, 'messages.GetHistory');
+  const cancel = new AbortController();
+  const cancelled = assert.rejects(schedule(assert.fail, cancel.signal, 'messages.GetHistory'), { name: 'AbortError' });
+  cancel.abort();
+  const next = schedule(async () => 'ok', undefined, 'messages.GetHistory');
+  gate.resolve();
+  await Promise.all([running, cancelled, assert.doesNotReject(next)]);
+  assert.equal(await next, 'ok');
+});
+
+test('busy accounts reserve a probe slot without interrupting active work or reordering normal calls', async () => {
+  const schedule = createRequestScheduler({ remaining: async () => 0 },
+    { globalGapMs: 0, accountGapMs: 0, maxQueued: 2 })('77', new AbortController().signal);
+  const gate = Promise.withResolvers();
+  const calls = [];
+  const first = schedule(async () => { await gate.promise; calls.push('first'); }, undefined, 'messages.GetHistory');
+  const submit = name => schedule(async () => calls.push(name), undefined, name);
+  const pending = [first, submit('a'), submit('b')];
+  await assert.rejects(submit('overflow'), { code: 'UNAVAILABLE' });
+  pending.push(submit('updates.GetState'));
+  gate.resolve();
+  await Promise.all(pending);
+  assert.deepEqual(calls, ['first', 'updates.GetState', 'a', 'b']);
+});

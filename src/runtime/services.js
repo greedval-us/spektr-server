@@ -4,11 +4,15 @@ import { Reviews } from '../modules/workspace/reviews.ts';
 import { SourceModes, createMonitoring } from '../modules/monitoring/service.ts';
 import { PostgresSources } from '../modules/monitoring/postgres.ts';
 import { createMessageCollector } from '../modules/matches/application/collector.js';
+import { CollectionPressure, WriteLoad } from '../modules/matches/application/write-load.ts';
+import { capturePressure, deferredPressure, deferredBatch } from '../config/database.js';
 import { createHistoryStore } from '../modules/matches/infrastructure/postgres/history-store.ts';
+import { DeferredReplies } from '../modules/matches/infrastructure/postgres/deferred-replies.ts';
+import { RecoverableReplies } from '../modules/matches/application/recoverable-replies.ts';
 import { createCaptureService } from '../modules/capture/index.ts';
 import { listAccountNames } from '../config/index.js';
 import { joinAttemptIntervalSeconds, telegramRequestSchedule } from '../config/telegram.js';
-import { saveMatches } from '../db/index.js';
+import { createMatchWriter } from '../modules/matches/infrastructure/postgres/messages.js';
 import { createMembershipStore } from '../db/memberships.js';
 import { createMembershipDetailsStore } from '../modules/sessions/infrastructure/postgres/membership-details.js';
 import { createCleanupStore } from '../modules/sessions/infrastructure/postgres/cleanup.js';
@@ -36,21 +40,27 @@ import { sessionStatus } from './session-status.ts';
 
 /** @param {import('pg').Pool} pool
  * @param {Pick<ServerConfig, 'directory' | 'apiId' | 'apiHash' | 'matchRules' | 'joinInterval' | 'refreshInterval'> &
- * Partial<Pick<ServerConfig, 'sessionScanConcurrency' | 'sharedChatIds' | 'sharedChatRetryMs' | 'supervision'>>} config */
+ * Partial<Pick<ServerConfig, 'sessionScanConcurrency' | 'sharedChatIds' | 'sharedChatRetryMs' | 'supervision'>>} config
+ * @param {import('../modules/matches/ports/edit-journal.ts').EditJournal} [journal] */
 export function createServices(pool, { directory, apiId, apiHash, matchRules,
   joinInterval = joinAttemptIntervalSeconds, refreshInterval, sessionScanConcurrency, sharedChatIds = [], sharedChatRetryMs,
-  supervision = supervisionConfig() }) {
+  supervision = supervisionConfig() }, journal) {
   const supervisor = new SessionSupervisor(supervision);
   const recordError = createTelegramErrorRecorder(pool);
   const sources = new PostgresSources(pool);
   const modes = new SourceModes(sources);
   const capture = createCaptureService(pool);
+  const captures = new WriteLoad(capturePressure);
+  const replies = new WriteLoad(deferredPressure);
+  const pressure = new CollectionPressure(captures, replies);
+  const storedReplies = new DeferredReplies(pool, replies);
+  const deferred = journal ? new RecoverableReplies(storedReplies, journal, deferredBatch.rows) : storedReplies;
   const collector = createMessageCollector({
     capture,
     loadRules: () => loadStoredRules(pool),
     readRevision: () => readRuleRevision(pool),
     fallbackMatchRules: matchRules,
-    saveMessage: (message, matches) => saveMatches(pool, message, matches),
+    saveMessage: createMatchWriter(pool, captures),
     processed: (message, matched) => monitor.healthFor(message.account, message.details?.sessionUserId)?.processed(matched),
   });
   const monitor = createTelegramMonitor({
@@ -58,7 +68,7 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
     supervision, onRevoked: supervisor.revoked, shouldRead: collector.hasRules, canReadChat: (name, user, chat) =>
       modes.mode(name, user, chat) !== 'off' && capture.canRead(name, user, chat),
     commentsEnabled: (name, user, chat) => modes.mode(name, user, chat) !== 'messages',
-    unreadWaits: createUnreadWaitStore(pool), discussionStore: createDiscussionStore(pool), historyStore: createHistoryStore(pool),
+    pressure, unreadWaits: createUnreadWaitStore(pool), discussionStore: createDiscussionStore(pool), historyStore: createHistoryStore(pool, deferred),
     requestSchedule: telegramRequestSchedule, onMembershipChange: identity => memberships.changed(identity),
   });
   const memberships = createMembershipService({
@@ -90,7 +100,7 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
       const stored = await readRuleRevision(pool);
       const active = collector.activeRevision();
       return { rulesRevision: stored ?? '', activeRevision: active ?? '', rulesStale: stored !== active };
-    }),
+    }, pressure),
     async listSessions() {
       const page = await listSessions();
       return { sessions: page.sessions.map(status.session) };

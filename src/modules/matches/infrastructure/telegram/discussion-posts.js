@@ -1,20 +1,21 @@
 // @ts-check
 /** @import { ThreadOptions, ThreadPage, ThreadState } from './types.ts' */
 /** @import { DiscussionKey, DiscussionState } from '../../ports/history.ts' */
+/** @import { DiscussionPost } from './discussion-post.ts' */
 import { Api, utils } from 'teleproto';
 import { discussionSchedule } from '../../../../config/telegram.js';
 import { excludesCapture, isProtectedChat } from './message-dto.js';
+import { discussionPost } from './discussion-post.ts';
 import { rpcErrorName } from '../../../../telegram/group-errors.js';
 import { acknowledgeDiscussion, isMissingPost } from './discussion-receipts.js';
 
-/** @param {Api.Message[]} candidates @param {DiscussionKey} key */
+/** @param {(Api.Message | DiscussionPost)[]} candidates @param {DiscussionKey} key */
 function discussionPosts(candidates, key) {
-  /** @type {Map<number, Api.Message>} */
+  /** @type {Map<number, DiscussionPost>} */
   const posts = new Map();
-  for (const post of candidates) {
-    if (post instanceof Api.Message && post.post && post.replies?.comments && post.replies.channelId != null && post.replies.replies > 0 &&
-        post.peerId && utils.getPeerId(post.peerId) === key.channelId &&
-        key.groupId === utils.getPeerId(new Api.PeerChannel({ channelId: post.replies.channelId }))) posts.set(post.id, post);
+  for (const candidate of candidates) {
+    const post = candidate instanceof Api.Message ? discussionPost(candidate) : candidate;
+    if (post?.channelId === key.channelId && post.groupId === key.groupId) posts.set(post.id, post);
   }
   return posts;
 }
@@ -41,7 +42,7 @@ async function processThreadPage(options, { post, peer, since, root, origin, pro
   return { cursor, readMaxId, full: page.length === discussionSchedule.commentsPerPage };
 }
 
-/** @param {ThreadOptions} options @param {Api.Message} post @param {ThreadState} thread */
+/** @param {ThreadOptions} options @param {DiscussionPost} post @param {ThreadState} thread */
 async function scanPost(options, post, { key, state, peer, since, previous }) {
   const { store, channel, groupId, invoke, isActive, protectedChat, rememberRestrictedThread } = options;
   const thread = { ...key, postId: post.id };
@@ -51,12 +52,12 @@ async function scanPost(options, post, { key, state, peer, since, previous }) {
     options.budget?.cooldown.postpone(threadKey(groupId, post));
     return false;
   }
-  if (post.replies?.maxId && post.replies.maxId <= cursor) return false;
+  if (post.maxId && post.maxId <= cursor) return false;
   try {
     const discussion = await invoke(new Api.messages.GetDiscussionMessage({ peer, msgId: post.id }));
     const root = discussion.messages.at(-1);
     if (!(root instanceof Api.Message) || utils.getPeerId(root.peerId) !== groupId) return unavailable();
-    const protectedThread = protectedChat || channel.noforwards || excludesCapture(post) ||
+    const protectedThread = protectedChat || channel.noforwards || post.protectedSource ||
       discussion.messages.some(excludesCapture) || discussion.chats?.some(isProtectedChat);
     const origin = { channelId: key.channelId, postId: String(post.id), discussionChatId: groupId, rootId: String(root.id) };
     if (protectedThread) rememberRestrictedThread?.({ ...origin, protectedSource: true });
@@ -75,9 +76,9 @@ async function scanPost(options, post, { key, state, peer, since, previous }) {
   }
 }
 
-/** @param {string} groupId @param {Api.Message} post */
+/** @param {string} groupId @param {DiscussionPost} post */
 function threadKey(groupId, post) {
-  return [groupId, utils.getPeerId(post.peerId), post.id, post.replies?.maxId].join(':');
+  return [groupId, post.channelId, post.id, post.maxId].join(':');
 }
 
 // A channel subscriber can sometimes open individual comment threads while the
@@ -101,7 +102,7 @@ export async function scanDiscussionPosts(options, opened) {
   let more = false;
   let holdRotation = false;
   const candidates = [...posts.values()].filter(post => {
-    if (post.replies?.maxId && post.replies.maxId <= Math.max(state.cursor, cursors.get(post.id) ?? 0)) return false;
+    if (post.maxId && post.maxId <= Math.max(state.cursor, cursors.get(post.id) ?? 0)) return false;
     if (!options.budget || options.budget.cooldown.ready(threadKey(groupId, post))) return true;
     options.budget.unavailable.add(key.channelId);
     return false;

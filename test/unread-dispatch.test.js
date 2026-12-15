@@ -17,7 +17,7 @@ function dialog(entity, unread = 1) {
 
 // Exercise Teleproto's internal getMessages -> invoke calls and the production account queue.
 // Hold the slot immediately ahead of the chosen RPC until the operator pauses the chat.
-async function scheduledScan(t, { method, pauseChat, dialogs, history, discussionStore, gateFailure }) {
+async function scheduledScan(t, { method, pauseChat, dialogs, history, discussionStore, historyStore, gateFailure }) {
   const client = new ScheduledTelegramClient(new StringSession(''), 123, 'x'.repeat(32),
     { floodSleepThreshold: 0, baseLogger: new Logger('none') });
   const sent = [];
@@ -43,14 +43,15 @@ async function scheduledScan(t, { method, pauseChat, dialogs, history, discussio
   client.scheduleRequest = (...args) => {
     if (args[2] !== method) return schedule(...args);
     client.scheduleRequest = schedule;
-    schedule(() => {
+    const preceding = schedule(() => {
       occupied.resolve();
       return release.promise;
     }, undefined, 'messages.CheckChatInvite');
+    if (gateFailure) void assert.rejects(preceding, { code: 'RESOURCE_EXHAUSTED' });
     return schedule(...args);
   };
   let paused;
-  const scan = createUnreadHistory(client, { userId: '923', discussionStore, canReadChat: chatId => chatId !== paused });
+  const scan = createUnreadHistory(client, { userId: '923', discussionStore, historyStore, canReadChat: chatId => chatId !== paused });
   const running = scan({ isActive: () => true, pause: () => undefined, processMessage() {} });
   await Promise.race([occupied.promise, running.then(() => assert.fail('RPC was never queued'))]);
   paused = id(pauseChat);
@@ -58,6 +59,43 @@ async function scheduledScan(t, { method, pauseChat, dialogs, history, discussio
   else release.resolve();
   return { running, sent, errors, postponed };
 }
+
+test('manual checks raise the chosen chat while other history and deferred reads keep their priority', async () => {
+  const priorities = [];
+  const client = {
+    withDispatchCheck(check, run, priority) {
+      check();
+      priorities.push(priority);
+      return run();
+    },
+    invoke: async () => new Api.messages.Dialogs({ dialogs: [dialog(other), dialog(group)], chats: [other, group], users: [], messages: [] }),
+    getMessages: async (peer, options) => [new Api.Message({ id: options.ids?.[0] ?? 41, peerId: utils.getPeer(peer), date: 10 })],
+  };
+  const historyStore = {
+    snapshot: async () => ({ startedAt: 1, visitors: [], cursors: new Map([group, other].map(chat => [id(chat) + ':0', 40])) }),
+    deferred: { due: async () => [{ chatId: id(other), messageId: 3, edited: true }], async settle() {} },
+    async advance() {},
+  };
+  const health = { takeRequests: () => new Set([id(group)]), chat() {}, progress() {}, recordSweep() {} };
+  const scan = createUnreadHistory(client, { historyStore, health });
+  await scan({ isActive: () => true, pause() {}, async processMessage() {} });
+  assert.deepEqual(priorities, ['interactive', 'interactive', 'retry', 'background']);
+});
+
+test('pausing a queued edit prevents dispatch and preserves the attempt budget', async t => {
+  const settled = [];
+  const historyStore = {
+    snapshot: async () => ({ startedAt: 1, visitors: [], cursors: new Map([[id(group) + ':0', 40]]) }),
+    deferred: { due: async () => [{ chatId: id(group), messageId: 3, edited: true }],
+      settle: async (_, item, result) => settled.push(result) },
+  };
+  const { running, sent, errors } = await scheduledScan(t, { method: 'channels.GetMessages',
+    pauseChat: group, dialogs: [dialog(group, 0)], historyStore });
+  await running;
+  assert.deepEqual(sent, []);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(settled, [null]);
+});
 
 test('a pause while queued preserves the account-wide flood deadline from the preceding RPC', async t => {
   const gateFailure = Object.assign(new Error(), { errorMessage: 'FLOOD_WAIT_120' });

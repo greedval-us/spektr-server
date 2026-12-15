@@ -105,4 +105,42 @@ test('workspace preserves original evidence, groups matching accounts and isolat
   await assert.rejects(activity.backup(), { code: 'FAILED_PRECONDITION' });
   assert.equal((await tester.preview({ text: 'test' })).total, 1);
   await assert.rejects(feed.list({ review: { start: '2026-02-31' } }), { code: 'INVALID_ARGUMENT' });
+
+  await t.test('a slow transaction publishes its alert after a faster commit without losing the cursor', async () => {
+    const slow = await db.connect();
+    const baseline = await activity.matchAlerts('bob', '');
+    try {
+      await slow.query('BEGIN');
+      await slow.query(`INSERT INTO captured_messages(account,chat_id,message_id,sender_id,body,sent_at,priority)
+        VALUES ('one',-1001234567890,203,11,'slow',now(),7)`);
+      await saveMatches(db, { ...row, messageId: '204' }, [rule]);
+      const first = await activity.matchAlerts('bob', baseline.lastId);
+      assert.deepEqual(first.priorities, [5]);
+      await slow.query('COMMIT');
+      const second = await activity.matchAlerts('bob', first.lastId);
+      assert.deepEqual(second.priorities, [7]);
+      assert.deepEqual((await activity.matchAlerts('bob', second.lastId)).priorities, []);
+    } finally {
+      await slow.query('ROLLBACK');
+      slow.release();
+    }
+  });
+
+  await t.test('equal-second edits use Telegram pts and stale history cannot revert them', async () => {
+    const edit = (text, editPts, matches = [rule]) => saveMatches(db, {
+      ...row, messageId: '205', text, liveEdit: !!editPts, details: { editedAt: '2026-02-08T00:00:00Z', editPts },
+    }, matches);
+    await edit('first', 11);
+    await edit('second', 12);
+    await edit('late', 11);
+    await edit('history', undefined);
+    const read = async () => (await db.query(`SELECT body, message_details->>'unmatchedEdit' AS removed
+      FROM captured_messages WHERE message_id=205`)).rows[0];
+    assert.deepEqual(await read(), { body: 'second', removed: null });
+    await edit('removed', 14, []);
+    await edit('delayed', 13);
+    assert.ok((await read()).removed);
+    await edit('second', 15);
+    assert.deepEqual(await read(), { body: 'second', removed: null });
+  });
 });

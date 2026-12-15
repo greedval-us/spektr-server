@@ -1,5 +1,7 @@
+import { sourcePageSize } from './ports.ts';
 import type { SourceStore, Identity, Command } from './ports.ts';
 import type { IncomingMessage } from '../matches/domain/message.ts';
+import type { CollectionPressure } from '../matches/application/write-load.ts';
 import type { TelegramMonitor } from '../../telegram/types.ts';
 import { failure } from '../../errors.js';
 import { positiveId, requireAccountName, requireChatId } from '../../request-validation.js';
@@ -42,11 +44,12 @@ export class SourceModes {
 
 export function createMonitoring(store: SourceStore, modes: SourceModes,
   monitor: Pick<TelegramMonitor, 'healthFor' | 'requestCheck'>, hasRules: () => boolean,
-  revisions?: () => Promise<{ rulesRevision: string; activeRevision: string; rulesStale: boolean }>) {
+  revisions?: () => Promise<{ rulesRevision: string; activeRevision: string; rulesStale: boolean }>,
+  writes?: Pick<CollectionPressure, 'snapshot'>) {
   return {
     async list(search: string, offset: number) {
       if (search.length > 120 || search.includes('\0') || !Number.isSafeInteger(offset) || offset < 0) throw failure('INVALID_ARGUMENT');
-      const rows = await store.list(search.trim());
+      const rows = await store.list(search.trim(), offset);
       let incomplete = 0, pending = 0, exhausted = 0, delayed = 0, errors = 0;
       const sources = [];
       const enabled = hasRules();
@@ -64,9 +67,10 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
         exhausted += row.exhausted;
         if (['lagging','stale'].includes(state) || commentsState === 'lagging') delayed++;
         if (state === 'error' || commentsState === 'error') errors++;
-        if (index >= offset && index < offset + 50) sources.push({ ...row, state, commentsState, checkedAt: health?.checkedAt(row.chatId) ?? '' });
+        if (index >= offset && index < offset + sourcePageSize) sources.push({ ...row, state, commentsState, checkedAt: health?.checkedAt(row.chatId) ?? '' });
       }
-      return { ...await revisions?.(), sources, incomplete, total: rows.length, pending, exhausted, delayed, errors };
+      return { ...await revisions?.(), ...(writes && { writes: writes.snapshot() }),
+        sources, incomplete, total: rows.length, pending, exhausted, delayed, errors };
     },
     async control(input: Command) {
       const { accountName, userId, chatId, action, revision } = input;

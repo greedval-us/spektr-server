@@ -10,6 +10,8 @@ import { createUnreadHistory } from '../src/modules/matches/infrastructure/teleg
 import { createRequestScheduler } from '../src/telegram/request-scheduler.js';
 import { SessionHealth } from '../src/modules/sessions/domain/session-health.ts';
 import { DiscussionRotation } from '../src/modules/matches/domain/discussion-rotation.ts';
+import { IdleChecks } from '../src/modules/matches/domain/idle-checks.ts';
+import { unreadSchedule } from '../src/config/telegram.js';
 
 const self = new Api.User({ id: 923n, self: true });
 const group = new Api.Chat({ id: 12n, title: 'Group', date: 1 });
@@ -99,6 +101,25 @@ function durable(startedAt = 500, visitors = []) {
   return { cursors, scanOptions: { account: 'work', userId: '923', historyStore } };
 }
 
+test('a deferred edit and new history share a membership check only within one sweep', async () => {
+  const { cursors, scanOptions } = durable(20);
+  cursors.set('-12:0', 9);
+  scanOptions.historyStore.deferred = {
+    due: async () => [{ chatId: '-12', messageId: 8, edited: true }], settle: async () => {},
+  };
+  const f = fixture({ rows: [row(group, 9, 10)], chats: [group], scanOptions, messages: [msg(group, 10, 21)],
+    intercept(request) {
+      if (request instanceof Api.messages.GetMessages) {
+        return new Api.messages.Messages({ messages: [msg(group, 8, 20)], users: [self], chats: [group] });
+      }
+    } });
+  await f.scan(f.options);
+  assert.deepEqual(f.saved, [['-12', 8], ['-12', 10]]);
+  assert.equal(f.calls.filter(r => r instanceof Api.messages.GetFullChat).length, 1);
+  await f.scan(f.options);
+  assert.equal(f.calls.filter(r => r instanceof Api.messages.GetFullChat).length, 2);
+});
+
 test('local progress survives restart, a phone reading ahead, and a partial write failure', async () => {
   const { cursors, scanOptions } = durable(502);
   const id = utils.getPeerId(channel);
@@ -180,6 +201,136 @@ test('invite previews require an unexpired Telegram grant and stop after the tar
   await f.scan(f.options);
   assert.equal(f.saved.length, 103);
   assert.equal(f.reads.length, 0);
+});
+
+test('quiet check deadlines cap at ten minutes and never apply to an unseen linked group', () => {
+  let now = 0;
+  const checks = new IdleChecks(unreadSchedule.idleIntervalsMs, () => now);
+  const sweep = (linked = true) => {
+    const versions = new Map([['feed', 'a']]);
+    if (linked) versions.set('group', 'b');
+    checks.begin(versions, new Set());
+    return checks.skip('feed');
+  };
+  assert.equal(sweep(), false);
+  for (const minutes of [2, 5, 10, 10]) {
+    checks.empty('feed', 'group');
+    now += minutes * 60000 - 1;
+    assert.equal(sweep(), true);
+    now++;
+    assert.equal(sweep(), false);
+  }
+  checks.empty('feed', 'group');
+  assert.equal(sweep(false), false);
+  checks.empty('feed', 'group');
+  assert.equal(sweep(), false);
+  checks.empty('feed', 'group');
+  checks.changed('group');
+  assert.equal(sweep(), false);
+});
+
+test('quiet forums keep their real check time and react to manual refresh, changes and errors', async () => {
+  let now = 1000, failed = false;
+  const health = new SessionHealth(900000, () => now);
+  const chat = new Api.Channel({ id: 458n, accessHash: 9n, megagroup: true, forum: true, date: 1 });
+  const id = utils.getPeerId(chat);
+  const dialog = row(chat, 30, 30);
+  let checks = 0;
+  const idleChecks = new IdleChecks(unreadSchedule.idleIntervalsMs, () => now);
+  const f = fixture({ scanOptions: { health, idleChecks }, rows: [dialog], chats: [chat], messages: [],
+    intercept(request) {
+      if (request instanceof Api.messages.GetForumTopics) {
+        checks++;
+        if (failed) throw Error('topics unavailable');
+        return { count: 0, topics: [] };
+      }
+    } });
+  async function sweep() {
+    health.begin();
+    await f.scan(f.options);
+    health.finish();
+    return checks;
+  }
+  assert.equal(await sweep(), 1);
+  const checked = health.checkedAt(id);
+  now += 60000;
+  assert.equal(await sweep(), 1);
+  assert.equal(health.summary(true).idleForums, 1);
+  assert.equal(health.checkedAt(id), checked);
+  assert.equal(health.reading(id), 'current');
+  assert.equal(health.hasBacklog, false);
+  now += 60000;
+  assert.equal(await sweep(), 2);
+  now += 240000;
+  assert.equal(await sweep(), 2);
+  health.prioritize(id);
+  assert.equal(await sweep(), 3);
+  assert.equal(health.summary(true).idleForums, 0);
+  dialog.pts = 42;
+  assert.equal(await sweep(), 4);
+  dialog.topMessage++;
+  failed = true;
+  await assert.rejects(sweep());
+  failed = false;
+  assert.equal(await sweep(), 6);
+  assert.equal(f.calls.filter(r => r instanceof Api.messages.GetDialogs).length, 8);
+});
+
+test('short topic lists, live updates and pauses invalidate quiet forum checks', async () => {
+  const chat = new Api.Channel({ id: 508n, accessHash: 9n, megagroup: true, forum: true, date: 1 });
+  const id = utils.getPeerId(chat);
+  const idleChecks = new IdleChecks([60000]);
+  let checks = 0, enabled = true;
+  const f = fixture({ scanOptions: { idleChecks, canReadChat: () => enabled }, rows: [row(chat, 30, 30)],
+    chats: [chat], messages: [], intercept(request) {
+      if (!(request instanceof Api.messages.GetForumTopics)) return;
+      checks++;
+      if (checks === 1) return { count: 1, topics: [new Api.ForumTopic({ id: 3, short: true })] };
+      if (checks === 2) return { count: 2, topics: [] };
+      if (checks === 3) idleChecks.changed(id);
+      return { count: 0, topics: [] };
+    } });
+  for (let i = 0; i < 5; i++) await f.scan(f.options);
+  assert.equal(checks, 4);
+  idleChecks.changed(id);
+  await f.scan(f.options);
+  assert.equal(checks, 5);
+  enabled = false;
+  await f.scan(f.options);
+  enabled = true;
+  await f.scan(f.options);
+  assert.equal(checks, 6);
+});
+
+test('an empty linked timeline frees rotation space only while both dialogs stay unchanged', async () => {
+  const health = new SessionHealth(900000);
+  const feed = new Api.Channel({ id: 721n, accessHash: 9n, broadcast: true, hasLink: true, date: 1 });
+  const linked = new Api.Channel({ id: 722n, accessHash: 10n, megagroup: true, date: 1 });
+  const other = new Api.Channel({ id: 723n, accessHash: 11n, broadcast: true, hasLink: true, date: 1 });
+  const rows = [row(feed, 30, 30), row(linked, 20, 20)];
+  const calls = [];
+  const f = fixture({ scanOptions: { health, discussionPagesPerSweep: 1, discussionStore: {
+    open: async () => ({ startedAt: 10, cursor: 20 }),
+  } }, rows, chats: [feed, linked, other], messages: [], intercept(request) {
+    if (request instanceof Api.channels.GetFullChannel) {
+      const id = request.channel.channelId;
+      calls.push(String(id));
+      return { fullChat: { id, linkedChatId: linked.id }, chats: [feed, linked, other] };
+    }
+  } });
+  const sweep = async () => { health.begin(); await f.scan(f.options); health.finish(); };
+  await sweep();
+  rows.push(row(other, 10, 10));
+  await sweep();
+  await sweep();
+  assert.deepEqual(calls, ['721', '723']);
+  assert.equal(health.summary(true).idleDiscussions, 2);
+  assert.equal(health.summary(true).discussionChannels, 2);
+  assert.equal(health.summary(true).deferredDiscussions, 0);
+  assert.equal(health.commentsState(utils.getPeerId(feed)), 'current');
+  rows[1].pts = 23;
+  await sweep();
+  assert.deepEqual(calls, ['721', '723', '721']);
 });
 
 test('forum replay uses local topic progress even when Telegram has no unread messages', async () => {

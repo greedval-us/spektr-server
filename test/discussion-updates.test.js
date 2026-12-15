@@ -73,14 +73,34 @@ test('live replies inherit their verified thread, and push hints are isolated by
   assert.deepEqual(updates.liveOrigin(delivered), origin);
   assert.equal(updates.liveOrigin({ ...delivered, peerId: channel }), undefined);
   assert.deepEqual(updates.liveOrigin({ ...delivered, fwdFrom: { imported: true } }), origin);
-  const post = { id: 3, post: true, peerId: channel, replies: { comments: true } };
+  const post = new Api.Message({ id: 3, date: 20, post: true, peerId: channel, message: 'post body',
+    replies: new Api.MessageReplies({ comments: true, channelId: group.channelId, replies: 2, maxId: 61 }) });
   assert.ok(updates.postUpdated(post));
   assert.ok(updates.postUpdated(post));
-  assert.deepEqual(updates.hintedPosts(channel), [post]);
+  assert.deepEqual(updates.hintedPosts(channel), [{ id: 3, date: 20, channelId: origin.channelId,
+    groupId: origin.discussionChatId, maxId: 61, protectedSource: false }]);
   assert.deepEqual(updates.hintedPosts(group), []);
-  updates.postUpdated({ ...post, message: 'private body', ttlPeriod: 60 });
+  updates.postUpdated(new Api.Message({ id: post.id, date: post.date, post: true, peerId: channel,
+    replies: post.replies, message: 'private body', ttlPeriod: 60 }));
   assert.deepEqual(updates.hintedPosts(channel), []);
   assert.ok(updates.isProtectedSource(updates.liveOrigin(delivered)));
   updates.postUpdated(post);
   assert.equal(updates.isProtectedSource(updates.liveOrigin(delivered)), false);
+});
+
+test('discussion hints keep plain scalar values and forget posts with closed comments', () => {
+  const updates = createDiscussionUpdates();
+  const peerId = new Api.PeerChannel({ channelId: 333n });
+  const replies = new Api.MessageReplies({ comments: true, channelId: 777n, replies: 5, maxId: 81 });
+  const post = new Api.Message({ id: 10, date: 40, post: true, peerId, replies, message: 'large body',
+    media: new Api.MessageMediaPhoto({}) });
+  updates.postUpdated(post);
+  replies.maxId = 100;
+  const [hint] = updates.hintedPosts(peerId);
+  assert.equal(hint.maxId, 81);
+  assert.equal(Object.values(hint).every(value => ['number', 'string', 'boolean'].includes(typeof value)), true);
+  assert.ok(Object.isFrozen(hint));
+  replies.comments = false;
+  assert.equal(updates.postUpdated(post), false);
+  assert.deepEqual(updates.hintedPosts(peerId), []);
 });

@@ -1,9 +1,19 @@
+import { RpcActivity } from './rpc-activity.ts';
+
 export type Reading = 'current' | 'visitor' | 'paused' | 'unavailable' | 'protected' | 'error' | 'checking' | 'lagging';
 type Chat = { state: Reading; expires?: number | undefined; checked: number };
+type SweepMetrics = {
+  sweepRequests: number;
+  discussionChannels: number;
+  deferredDiscussions: number;
+  idleForums: number;
+  idleDiscussions: number;
+};
 const iso = (time: number) => new Date(time).toISOString();
 
 // One instance per verified connection. No message bodies, credentials or invite links.
 export class SessionHealth {
+  readonly rpc: RpcActivity;
   #now;
   #staleMs;
   #chats = new Map<string, Chat>();
@@ -16,8 +26,7 @@ export class SessionHealth {
   #waitUntil = 0;
   #checked = 0;
   #matched = 0;
-  #discussions: { discussionChannels: number; deferredDiscussions: number } | undefined;
-  lastSweepRequests = 0;
+  #sweep: SweepMetrics | undefined;
   #comments = new Map<string, Reading>();
   commentsState(id: string) { return this.#comments.get(id); }
   comments(id: string, state: Reading) { this.#comments.set(id, state); }
@@ -32,6 +41,7 @@ export class SessionHealth {
   probeFailures = 0;
 
   constructor(staleMs: number, now = Date.now) {
+    this.rpc = new RpcActivity(now);
     this.#now = now;
     this.#staleMs = staleMs;
     this.lastRequest = this.#lastProgress = now();
@@ -46,9 +56,12 @@ export class SessionHealth {
   get waiting() { return this.#waitUntil > this.#now(); }
   begin() { this.#phase = 'scanning'; this.#seen.clear(); this.#comments.clear(); this.#lastProgress = this.#now(); }
   fail() { this.#phase = 'error'; }
-  discussions(total: number, deferred: number) {
-    this.#discussions = { discussionChannels: total, deferredDiscussions: deferred };
+  recordSweep(metrics: SweepMetrics) { this.#sweep = { ...metrics }; }
+  get hasBacklog() {
+    return !!this.#sweep?.deferredDiscussions ||
+      Array.from(this.#chats.values()).some(chat => chat.state === 'lagging' || chat.state === 'checking');
   }
+
   finish() {
     this.#phase = 'current';
     this.#lastSweep = this.#lastProgress = this.#now();
@@ -57,6 +70,9 @@ export class SessionHealth {
       this.#successful.delete(id);
     }
   }
+
+  // Keep the actual check timestamp when an unchanged forum skips topic enumeration.
+  retain(id: string) { this.#seen.add(id); }
 
   chat(id: string, state: Reading, expires?: number) {
     this.#lastProgress = this.#now();
@@ -83,10 +99,10 @@ export class SessionHealth {
     let failedChats = 0;
     for (const row of this.#chats.values()) if (row.state === 'error') failedChats++;
     const stale = this.#now() - this.#lastProgress > this.#staleMs;
-    const behind = this.#phase === 'current' && Array.from(this.#chats.values()).some(chat =>
-      chat.state === 'lagging' || chat.state === 'checking');
+    const behind = this.#phase === 'current' && this.hasBacklog;
     const collectionState = !hasRules ? 'no_rules' : this.waiting ? 'waiting' : stale ? 'stale' : behind ? 'lagging' : this.#phase;
-    return { collectionState, failedChats, sweepRequests: this.lastSweepRequests, ...this.#discussions, checkedMessages: this.#checked, matchedMessages: this.#matched,
+    return { rpcActivity: this.rpc.summary(), collectionState, failedChats, ...this.#sweep,
+      checkedMessages: this.#checked, matchedMessages: this.#matched,
       lastRequestAt: iso(this.lastRequest),
       ...(this.#lastMessage && { lastMessageAt: iso(this.#lastMessage) }),
       ...(this.#lastSweep && { lastSweepAt: iso(this.#lastSweep) }),

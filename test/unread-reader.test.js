@@ -5,8 +5,52 @@ import { startUnreadReader } from '../src/modules/matches/infrastructure/telegra
 import { createUnreadWaitStore } from '../src/modules/matches/infrastructure/postgres/unread-waits.js';
 import { createPool, migrate } from '../src/db/index.js';
 import { randomUUID } from 'node:crypto';
+import { CollectionPressure, WriteLoad } from '../src/modules/matches/application/write-load.ts';
 
 const schedule = { sweepMs: 60000, minimumSweepGapMs: 1000, requestGapMs: 10, retryMs: 3000 };
+
+test('write pressure holds scans and each following RPC, waking only after both queues recover', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const captures = new WriteLoad({ rows: 1 });
+  const replies = new WriteLoad({ rows: 1 });
+  const pressure = new CollectionPressure(captures, replies);
+  const calls = [];
+  captures.admit(20);
+  const reader = startUnreadReader({ userId: '5', schedule: { ...schedule, requestGapMs: 0 },
+    pressure, isActive: () => true, waits: { remaining: async () => { calls.push('wait'); return 0; } },
+    async scan({ pause, isActive }) {
+      calls.push('scan');
+      replies.admit(0);
+      await pause();
+      if (isActive()) calls.push('rpc');
+    } });
+  t.after(reader.stop);
+  t.mock.timers.tick(0);
+  await flush();
+  assert.deepEqual(calls, []);
+  captures.finish(1, 20, 12, true);
+  await flush();
+  assert.deepEqual(calls, ['wait', 'scan']);
+  captures.admit(10);
+  replies.finish(1, 0, 50, true);
+  await flush();
+  assert.deepEqual(calls, ['wait', 'scan']);
+  captures.finish(1, 10, 5, true);
+  await flush();
+  assert.deepEqual(calls, ['wait', 'scan', 'rpc']);
+});
+
+test('stopping a paused reader needs no database recovery or Telegram wait', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pressure = new WriteLoad({ rows: 1 });
+  pressure.admit(0);
+  const reader = startUnreadReader({ userId: '5', schedule, pressure, isActive: () => true,
+    waits: { remaining: assert.fail, postpone: assert.fail }, scan: assert.fail });
+  t.mock.timers.tick(0);
+  await flush();
+  await reader.stop();
+  assert.equal(pressure.paused, true);
+});
 
 test('an early timer waits for the retry deadline without losing the scheduled scan', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -134,4 +178,19 @@ test('wakes coalesce per session, and a Telegram deadline survives a new reader'
   reader.wake();
   await tick(schedule.sweepMs);
   assert.equal(calls, 2);
+});
+
+test('a backlog accelerates only to the minimum sweep interval', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  let scans = 0;
+  const health = { begin() {}, finish() {}, get hasBacklog() { return scans === 1; } };
+  const reader = startUnreadReader({ userId: '5', schedule, health, waits: { remaining: async () => 0 },
+    isActive: () => true, scan: async () => { scans++; } });
+  try {
+    for (const ms of [0, 999, 1, 1000]) {
+      t.mock.timers.tick(ms);
+      await flush();
+      assert.equal(scans, Date.now() < 1000 ? 1 : 2);
+    }
+  } finally { await reader.stop(); }
 });

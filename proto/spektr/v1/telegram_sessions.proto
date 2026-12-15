@@ -195,6 +195,42 @@ message SessionInfo {
   optional uint32 discussion_channels = 20;
   optional uint32 deferred_discussions = 21;
   optional uint32 sweep_requests = 22;
+  optional RpcActivity rpc_activity = 23;
+  // Extra checks skipped during the last successful sweep of unchanged dialogs.
+  optional uint32 idle_forums = 24;
+  optional uint32 idle_discussions = 25;
+}
+
+message RpcActivity {
+  uint32 queued = 1;
+  uint32 minute = 2;
+  uint32 hour = 3;
+  uint32 day = 4;
+  uint32 average_ms = 5;
+  uint32 flood_waits = 6;
+  repeated RpcMethodCount methods = 7;
+  optional RpcUsage usage = 8;
+  // Current local pacing, independent of the global queue and the wait deadline.
+  optional uint32 account_gap_ms = 9;
+  optional bool recovering = 10;
+}
+
+// Per verified connection. Priorities are sampled at dispatch.
+message RpcUsage {
+  uint32 average_queue_ms = 1;
+  uint32 interactive = 2;
+  uint32 live = 3;
+  uint32 background = 4;
+  uint32 retry = 5;
+  uint32 probes = 6;
+  // Subscribers joining a pending read, including later cancellations.
+  uint32 shared_reads = 7;
+}
+
+message RpcMethodCount {
+  string method = 1;
+  uint32 requests = 2;
+  uint32 flood_waits = 3;
 }
 
 message MonitorQuery {
@@ -240,6 +276,23 @@ message MonitorPage {
   string active_revision = 8;
   bool rules_stale = 9;
   uint32 incomplete = 10;
+  CollectionWrites writes = 11;
+}
+
+message CollectionWrites {
+  WriteQueueStats captures = 1;
+  WriteQueueStats replies = 2;
+}
+
+message WriteQueueStats {
+  bool paused = 1;
+  uint32 pending_rows = 2;
+  uint64 pending_bytes = 3;
+  uint64 committed_rows = 4;
+  uint64 failed_rows = 5;
+  uint64 batches = 6;
+  uint32 last_batch_ms = 7;
+  uint64 pauses = 8;
 }
 
 message SessionListRequest {

@@ -1,16 +1,17 @@
 import { utils } from 'teleproto';
 import { telegramRpc } from '../../../../config/telegram.js';
-import type { Invoke, TelegramConnection } from '../../../../telegram/types.ts';
+import type { Invoke, RequestPriority, TelegramConnection } from '../../../../telegram/types.ts';
 import type { HistoryTask } from './types.ts';
 import { previewActive } from './visitor-history.ts';
 
-export function pacedRequests(client: TelegramConnection, pause: () => void | Promise<void>, check: () => void, count?: () => void) {
+export function pacedRequests(client: TelegramConnection, pause: () => void | Promise<void>, check: () => void,
+  count?: () => void, priority: RequestPriority = 'background') {
   async function request<T>(run: () => Promise<T>) {
     check();
     await pause();
     check();
     count?.();
-    const result = await (client.withDispatchCheck ? client.withDispatchCheck(check, run) : run());
+    const result = await (client.withDispatchCheck ? client.withDispatchCheck(check, run, priority) : run());
     check();
     return result;
   }

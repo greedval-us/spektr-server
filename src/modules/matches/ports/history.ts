@@ -1,10 +1,16 @@
 export type Visitor = { id: string; chatId: string; kind: 'username' | 'invite_hash'; value: string; since: number };
 export type Snapshot = { startedAt: number; lastDiscussionId: string | null; lastHistoryChat: string | null; visitors: Visitor[]; cursors: Map<string, number> };
-export type Reply = { edited?: boolean; chatId: string; messageId: number };
+export type Edit = { edited?: boolean; editPts?: number | undefined };
+export type Reply = Edit & { chatId: string; messageId: number };
+export type PendingReply = Reply & { revision: string };
+export interface EditReceipt {
+  finish(retry: boolean): Promise<void>;
+}
 export interface ReplyQueue {
+  beginEdit?(userId: string, item: Reply): Promise<EditReceipt>;
   enqueue(userId: string, item: Reply): Promise<void>;
-  due(userId: string): Promise<Reply[]>;
-  settle(userId: string, item: Reply, resolved: boolean | null): Promise<void>;
+  due(userId: string, priority?: ReadonlySet<string>): Promise<PendingReply[]>;
+  settle(userId: string, item: PendingReply, resolved: boolean | null): Promise<void>;
 }
 export interface HistoryStore {
   deferred: ReplyQueue;

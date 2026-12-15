@@ -82,6 +82,34 @@ test('cancelling a target RPC reaches the SDK and keeps the next scheduled reque
   assert.equal(recordError.mock.callCount(), 0);
 });
 
+test('session usage counts a promoted shared read once at dispatch and isolates the snapshot', async t => {
+  let client;
+  t.mock.method(TelegramClient.prototype, 'connect', async function () {
+    client = this;
+    Object.defineProperty(this, 'connected', { value: true });
+  });
+  t.mock.method(TelegramClient.prototype, 'getMe', async () => new Api.User({ id: 77n }));
+  const gate = Promise.withResolvers();
+  t.mock.method(TelegramClient.prototype, 'invoke', async () => gate.promise);
+  const monitor = createTelegramMonitor({ ...monitorOptions, shouldRead: () => false,
+    unreadWaits: { remaining: async () => 0 }, requestSchedule: { globalGapMs: 0, accountGapMs: 0 } });
+  t.after(() => monitor.stop());
+  await monitor.connect({ name: 'reader', session: fakeSession(1) });
+  const read = (id, priority) => client.withDispatchCheck(() => {},
+    () => client.invoke(new Api.messages.GetFullChat({ chatId: id })), priority);
+  const pending = [read(1n, 'live'), read(2n, 'background'), read(2n, 'interactive'), read(3n, 'retry')];
+  await new Promise(resolve => setImmediate(resolve));
+  gate.resolve({});
+  await Promise.all(pending);
+  const activity = () => monitor.healthFor('reader').summary(true).rpcActivity;
+  const { usage, day } = activity();
+  assert.equal(day, 3);
+  assert.deepEqual({ ...usage, averageQueueMs: 0 },
+    { interactive: 1, background: 0, live: 1, retry: 1, probes: 0, sharedReads: 1, averageQueueMs: 0 });
+  usage.interactive = 100;
+  assert.equal(activity().usage.interactive, 1);
+});
+
 test('a Telegram wait stops other requests for the same account and survives reconnect', async t => {
   const clients = new Map();
   t.mock.method(TelegramClient.prototype, 'connect', async function () {

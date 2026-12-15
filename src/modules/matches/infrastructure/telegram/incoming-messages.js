@@ -1,6 +1,9 @@
 // @ts-check
 /** @import { MessageEntry, MessageHandlerOptions, LoadRoot, FetchRoots } from './types.ts' */
 /** @import { Discussion, IncomingMessage } from '../../domain/message.ts' */
+/** @import { Edit, Reply } from '../../ports/history.ts' */
+import { LiveDeliveries } from '../../application/live-deliveries.ts';
+import { telegramConfig } from '../../../../config/telegram.js';
 import { logEvent } from '../../../../shared/logger.ts';
 import { Api, utils } from 'teleproto';
 import { pendingDiscussionCheck } from './discussion-updates.js';
@@ -49,7 +52,7 @@ function liveRoots(client, chat, chatId, enabled) {
   return ids => {
     check();
     const run = () => client.getMessages(utils.getInputPeer(chat), { ids });
-    return client.withDispatchCheck ? client.withDispatchCheck(check, run) : run();
+    return client.withDispatchCheck ? client.withDispatchCheck(check, run, 'live') : run();
   };
 }
 
@@ -75,12 +78,14 @@ function withOrigin(entry, message, chatId, discussion) {
 }
 
 /** @param {MessageHandlerOptions} options */
-export function createMessageHandler({ deferred, onMessage, shouldRead, canReadChat = () => true, isStopping }) {
-  /** @type {Set<Promise<void>>} */
-  const pending = new Set();
+export function createMessageHandler({ historyEnabled = false, deferred, pressure, onMessage, shouldRead, canReadChat = () => true, isStopping }) {
+  /** @type {LiveDeliveries<MessageEntry>} */
+  const deliveries = new LiveDeliveries(telegramConfig.maxPendingPerAccount, telegramConfig.maxPendingMessages);
+  /** @type {WeakSet<Promise<void>>} */
+  const observedWrites = new WeakSet();
 
-  /** @param {MessageEntry} entry @param {Api.Message} message @param {Discussion} [source] @param {LoadRoot} [loadRoot] @param {string} [visitorId] @param {() => Promise<void>} [defer] @param {boolean} [edited] */
-  async function processMessage(entry, message, source, loadRoot, visitorId, defer, edited = false) {
+  /** @param {MessageEntry} entry @param {Api.Message} message @param {Discussion} [source] @param {LoadRoot} [loadRoot] @param {string} [visitorId] @param {() => Promise<void>} [defer] @param {Edit} [edit] */
+  async function processMessage(entry, message, source, loadRoot, visitorId, defer, edit) {
     if (!isGroupMessage(message)) return;
     /** @type {Discussion | typeof pendingDiscussionCheck | undefined} */
     let discussion = source;
@@ -105,48 +110,91 @@ export function createMessageHandler({ deferred, onMessage, shouldRead, canReadC
     if (entry.discussions?.isProtectedSource(discussion)) return;
     if (discussion && (chatId !== discussion.discussionChatId || !allowed(discussion.channelId))) return;
     const incoming = withOrigin(entry, message, chatId, discussion);
+    if (edit?.edited) {
+      incoming.liveEdit = true;
+      if (incoming.details && edit.editPts) incoming.details.editPts = edit.editPts;
+    }
+    await onMessage(incoming);
+  }
+
+  /** @param {MessageEntry} entry @param {Reply} item */
+  async function deferOverflow(entry, item) {
+    if (!await entry.verified.promise || !entry.userId || !deferred) return;
+    entry.health?.message();
+    if (!shouldRead() || !canReadChat(entry.name, entry.userId, item.chatId)) return;
+    const saved = deferred.enqueue(entry.userId, item);
+    // One queued revision can absorb many edits while PostgreSQL is busy.
+    if (observedWrites.has(saved)) return deferred.beginEdit ? saved : undefined;
+    observedWrites.add(saved);
+    await saved;
+    entry.reader?.wake();
+  }
+
+  /** @param {MessageEntry} entry @param {unknown} error */
+  function failed(entry, error) {
+    if (error === readCancelled || isStopping() || entry.closing) return;
+    entry.reader?.wake();
+    logEvent('telegram.message.failed', { accountName: entry.name });
+  }
+
+  /** @param {MessageEntry} entry @param {Api.Message} message @param {Reply} item */
+  async function prepare(entry, message, item) {
+    if (!await entry.verified.promise) return;
+    entry.health?.message();
+    const userId = entry.userId;
+    if (!item.edited || !deferred || !userId) return {};
+    if (!shouldRead() || !canReadChat(entry.name, userId, item.chatId) || !readableInGroup(message)) return;
+    return { userId, receipt: await deferred.beginEdit?.(userId, item) };
+  }
+
+  /** @param {MessageEntry} entry @param {Api.Message} message @param {Reply} item
+   * @param {Awaited<ReturnType<typeof prepare>>} prepared */
+  async function deliver(entry, message, item, prepared) {
+    if (!prepared) return;
+    const { userId, receipt } = prepared;
+    if (!userId || !deferred) return processMessage(entry, message, undefined, undefined, undefined, undefined, item);
+    let attempted = false;
+    const defer = async () => {
+      attempted = true;
+      if (receipt) await receipt.finish(true);
+      else await deferred.enqueue(userId, item);
+      entry.reader?.wake();
+    };
     try {
-      await onMessage(edited ? { ...incoming, liveEdit: true } : incoming);
+      await processMessage(entry, message, undefined, undefined, undefined, defer, item);
     } catch (error) {
-      if (edited && defer) await defer();
+      if (!attempted && (receipt || (error !== readCancelled && !entry.closing && !isStopping()))) await defer();
       throw error;
     }
+    if (!attempted && receipt) await receipt.finish(Boolean(entry.closing) || isStopping());
   }
 
-  /** @param {MessageEntry} entry @param {{message: Api.TypeMessage, edited?: boolean}} event */
-  async function receive(entry, { message, edited }) {
-    if (isStopping() || entry.closing) return;
-    let work;
+  /** @param {MessageEntry} entry @param {{message: Api.TypeMessage} & Edit} event */
+  async function receive(entry, { message, ...edit }) {
+    if (isStopping() || entry.closing || !isGroupMessage(message) || excludesCapture(message)) return;
     try {
-      if (!isGroupMessage(message)) return;
-      // The sequential reader owns the durable cursor. Under load it will replay
-      // excess updates without holding an unbounded number of message bodies.
-      if (!edited && pending.size >= 128 && entry.reader) {
-        entry.reader.wake();
-        return;
-      }
-      work = entry.verified.promise.then(accepted => {
-        if (accepted) {
-          entry.health?.message();
-          const userId = entry.userId;
-          const retry = edited && deferred && userId ? async () => {
-            await deferred.enqueue(userId, { chatId: utils.getPeerId(message.peerId), messageId: message.id, edited: true });
-            entry.reader?.wake();
-          } : undefined;
-          if (retry && pending.size >= 128) return retry();
-          return processMessage(entry, message, undefined, undefined, undefined, retry, edited);
+      const chatId = utils.getPeerId(message.peerId);
+      if (deliveries.busy(entry) || pressure?.paused) {
+        // New messages can be recovered from the cursor. Edits need a durable marker.
+        if (!edit.edited && (entry.reader || historyEnabled)) {
+          // Before verification the reader is absent. Its first scan starts on activation.
+          entry.reader?.wake();
+          return;
         }
-      });
-      pending.add(work);
-      await work;
+        if (edit.edited && deferred) {
+          const saved = deliveries.track(deferOverflow(entry, { chatId, messageId: message.id, ...edit }));
+          if (deferred.beginEdit) await saved;
+          else void saved.catch(error => failed(entry, error));
+          return;
+        }
+      }
+      const item = { chatId, messageId: message.id, ...edit };
+      await deliveries.run(entry, chatId + ':' + message.id, prepare(entry, message, item),
+        prepared => deliver(entry, message, item, prepared));
     } catch (error) {
-      if (error === readCancelled || isStopping() || entry.closing) return;
-      entry.reader?.wake();
-      logEvent('telegram.message.failed', { accountName: entry.name });
-    } finally {
-      if (work) pending.delete(work);
+      failed(entry, error);
     }
   }
 
-  return { processMessage, receive, drain: () => Promise.allSettled(pending) };
+  return { processMessage, receive, drain: () => deliveries.drain() };
 }

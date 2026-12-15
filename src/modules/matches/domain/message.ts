@@ -19,6 +19,7 @@ export type IncomingMessage = CaptureMessage & MatchInput & {
   details?: {
     discussion?: (Discussion & { postUrl?: string; commentUrl?: string }) | null;
     editedAt?: string | null;
+    editPts?: number;
     protectedContent?: boolean;
     ttlSeconds?: number | null;
     media?: { type?: string; ttlSeconds?: number | null } | null;

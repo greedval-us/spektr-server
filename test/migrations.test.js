@@ -75,9 +75,16 @@ test('PostgreSQL creates the monitoring schema in an empty database', {
     const item = { chatId: '-123', messageId: 7 };
     await history.deferred.enqueue('101', item);
     await history.deferred.enqueue('101', item);
-    assert.deepEqual(await history.deferred.due('101'), [item]);
+    const [first] = await history.deferred.due('101');
+    await history.deferred.enqueue('101', { ...item, edited: true, editPts: 23 });
+    await history.deferred.enqueue('101', { ...item, edited: true, editPts: 22 });
+    await history.deferred.settle('101', first, true);
+    const [edited] = await history.deferred.due('101');
+    assert.equal(edited.edited, true);
+    assert.equal(edited.editPts, 23);
+    assert.notEqual(edited.revision, first.revision);
     assert.deepEqual(await history.deferred.due('102'), []);
-    for (let i = 0; i < 8; i++) await history.deferred.settle('101', item, false);
+    for (let i = 0; i < 8; i++) await history.deferred.settle('101', edited, false);
     const report = await monitoring.list('Source', 0);
     assert.equal(report.incomplete, 1);
     assert.equal(report.sources[0].historyCursor, '');
@@ -85,10 +92,35 @@ test('PostgreSQL creates the monitoring schema in an empty database', {
     assert.equal(report.delayed, 1);
     assert.equal(report.sources[0].mode, 'comments');
     await monitoring.control({ ...command, revision: report.sources[0].revision, action: 'retry' });
-    assert.deepEqual(await history.deferred.due('101'), [item]);
+    const [manual] = await history.deferred.due('101');
+    assert.notEqual(manual.revision, edited.revision);
     assert.equal(wake.length, 2);
-    await history.deferred.settle('101', item, true);
+    await history.deferred.settle('101', manual, true);
     assert.equal((await monitoring.list('', 0)).pending, 0);
+    await t.test('manual retries take up to four early places and leave room for the oldest due items', async () => {
+      for (const chatId of ['-1001', '-1002']) {
+        for (let messageId = 1; messageId <= 12; messageId++) {
+          await history.deferred.enqueue('102', { chatId, messageId });
+        }
+      }
+      const due = await history.deferred.due('102', new Set(['-1002']));
+      assert.equal(due.length, 12);
+      assert.deepEqual(due.slice(0, 4).map(item => item.chatId), Array(4).fill('-1002'));
+      assert.deepEqual(due.slice(4).map(item => item.chatId), Array(8).fill('-1001'));
+      assert.equal(new Set(due.map(item => item.revision)).size, 12);
+      for (const item of due) await history.deferred.settle('102', item, true);
+      const remaining = await history.deferred.due('102', new Set(['-1001']));
+      assert.equal(new Set(remaining.map(item => item.revision)).size, 12);
+      for (const item of remaining) await history.deferred.settle('102', item, true);
+    });
+    await pool.query(`INSERT INTO telegram_memberships(account,chat_id,title,username,kind)
+      SELECT 'reader', -n, 'Page ' || n, '', 'channel' FROM generate_series(301,351) n`);
+    const lastPage = await monitoring.list('Page ', 50);
+    assert.equal(lastPage.total, 51);
+    assert.equal(lastPage.delayed, 51);
+    assert.equal(lastPage.sources.length, 1);
+    assert.equal(lastPage.sources[0].title, 'Page 301');
+    await pool.query("DELETE FROM telegram_memberships WHERE account='reader' AND chat_id BETWEEN -351 AND -301");
     const initial = await history.snapshot('reader', '101', 1000);
     assert.equal(initial.lastDiscussionId, null);
     await history.saveDiscussionPosition('101', '-1001234567890');

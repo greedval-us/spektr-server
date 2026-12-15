@@ -11,7 +11,7 @@ export type MembershipReader = (query: MembershipQuery) => Promise<MembershipPag
 export interface MembershipSource {
   targetAccount(accountName: string): {
     readonly userId: string;
-    listMemberships(): Promise<readonly Membership[]>;
+    listMemberships(requested: () => boolean): Promise<readonly Membership[]>;
     wakeReader?(): void;
   };
 }

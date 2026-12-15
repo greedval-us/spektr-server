@@ -6,7 +6,7 @@ import { timelineTopic } from '../../domain/history-position.ts';
 import { maxTelegramMessageId } from '../../domain/message.ts';
 import { createRootLoader } from './discussion-page.js';
 import { safeError } from '../../../../telegram/group-errors.js';
-import { joinedAt } from './history-membership.js';
+import { SweepMemberships } from './sweep-memberships.ts';
 import { unreadTopicPage } from './unread-dialogs.js';
 import { acknowledgeHistory } from './unread-receipts.js';
 
@@ -75,7 +75,10 @@ async function processPage(chat, { page: messages, peer, start }, { client, requ
 export async function readUnreadPage(chat, options) {
   const { invoke, snapshot, check, eligible, advance } = options;
   const peer = utils.getInputPeer(chat.entity);
-  if (chat.joinedAt === undefined) chat.joinedAt = await joinedAt(chat.entity, peer, invoke);
+  if (chat.joinedAt === undefined) {
+    const memberships = options.memberships ?? new SweepMemberships();
+    chat.joinedAt = await memberships.since(chat.entity, invoke);
+  }
   const start = chat.joinedAt;
   if (start == null) {
     options.unavailable?.();
