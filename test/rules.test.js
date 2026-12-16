@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compileRules } from '../src/modules/rules/domain/index.js';
 
-test('suffixes, overlaps, mixed case and whole Russian stems preserve catalog order and evidence', () => {
+test('suffixes, overlaps, mixed case and Russian lemmas preserve catalog order and evidence', () => {
   const raw = ['he', 'she', 'hers', 'искра', '👩‍💻', 'café', 'искра'].map((value, i) =>
     ({ kind: 'phrase', value, priority: i, ruleId: String(i + 1), collectionId: i < 6 ? '1' : '2' }));
   const match = compileRules(raw, { combineDuplicates: true });
@@ -13,9 +13,9 @@ test('suffixes, overlaps, mixed case and whole Russian stems preserve catalog or
   assert.deepEqual(match({ text: 'суперискра Искрами' })[0].matchedText, 'искра');
 });
 
-test('the Russian stem threshold applies after removing the ending and preserves literal matches', () => {
+test('short Russian words inflect and still respect boundaries', () => {
   const match = value => compileRules([{ kind: 'phrase', value, priority: 0 }]);
-  assert.deepEqual(match('гора')({ text: 'горы' }), []);
+  assert.equal(match('гора')({ text: 'горы' })[0].matchedText, 'горы');
   assert.equal(match('гора')({ text: 'гора' })[0].matchedText, 'гора');
   assert.equal(match('школа')({ text: 'школ' })[0].matchedText, 'школ');
   assert.equal(match('ветка')({ text: 'ветки' })[0].matchedText, 'ветки');
@@ -79,23 +79,45 @@ test('reports the first related Russian word in its original spelling', () => {
   const rule = { kind: 'phrase', value: 'связь', priority: 4 };
   const match = compileRules([rule]);
   for (const [caption, matchedText] of [
-    ['Пришёл СВЯЗИСТ, затем появилась связь', 'СВЯЗИСТ'],
+    ['Пришёл СВЯЗИСТ, затем появилась связь', 'связь'],
     ['Пользуемся Связью', 'Связью'],
     ['Нет связи', 'связи'],
-    ['İ, Cafe\u0301 и СВЯЗИСТ', 'СВЯЗИСТ'],
+    ['İ, Cafe\u0301 и СВЯЗИ', 'СВЯЗИ'],
   ]) {
     assert.deepEqual(match({ caption }), [{ ...rule, matchedText }]);
   }
-  assert.deepEqual(match({ text: 'привязистый, несвязистый, связист2' }), []);
-  assert.deepEqual(compileRules([{ ...rule, value: 'ель' }])({ text: 'ели' }), []);
+  assert.deepEqual(match({ text: 'связист, несвязистый, связист2' }), []);
+  assert.equal(compileRules([{ ...rule, value: 'ель' }])({ text: 'ели' })[0].matchedText, 'ели');
   assert.deepEqual(compileRules([{ ...rule, value: 'школа' }])({ text: 'новой ШКОЛЫ' })[0].matchedText, 'ШКОЛЫ');
 });
 
-test('keeps multiword phrases literal, including internal spaces and punctuation', () => {
+test('inflects every word in order and keeps original evidence once per rule', () => {
+  for (const [value, surface] of [
+    ['окно', 'окон'], ['детей', 'Ребёнком'], ['людям', 'человек'], ['идти', 'ШЁЛ'],
+    ['новая стройка', 'новой стройке'], ['открытые окна', 'ОТКРЫТЫМИ ОКНАМИ'],
+    ['маленькому ребёнку', 'маленьких детей'], ['идут в школу', 'шла в школу'],
+    ['читать книгу', 'читающими книги'], ['красивый', 'красивее'], ['ёлка', 'Е\u0308лками'],
+    ['купить 2 билета', 'купили 2 билета'], ['«синий дом»', '«синими домами»'],
+  ]) {
+    const rule = { kind: 'phrase', value, priority: 2 };
+    const match = compileRules([rule]);
+    assert.deepEqual(match({ caption: 'İ 🌍 ' + surface + ' и ' + value }), [{ ...rule, matchedText: surface }], value);
+  }
+});
+
+test('ambiguous words support every dictionary reading without duplicate hits', () => {
+  const rules = ['сталь', 'стать', 'стали'].map(value => ({ kind: 'phrase', value, priority: 1 }));
+  const match = compileRules(rules);
+  assert.deepEqual(match({ text: 'Стали стали' }).map(m => m.matchedText), ['Стали', 'Стали', 'Стали']);
+});
+
+test('keeps phrase order, internal spaces and punctuation', () => {
   const rule = { kind: 'phrase', value: 'радио связь', priority: 0 };
   const match = compileRules([rule]);
   assert.deepEqual(match({ text: 'Здесь РАДИО СВЯЗЬ есть' }), [{ ...rule, matchedText: 'РАДИО СВЯЗЬ' }]);
-  for (const text of ['радио-связь', 'радио  связь', 'радио и связь']) assert.deepEqual(match({ text }), []);
+  for (const text of ['радио-связь', 'радио  связь', 'радио и связь', 'связью радио', 'радио, связи']) {
+    assert.deepEqual(match({ text }), []);
+  }
 });
 
 test('rejects malformed rules and out-of-range priorities', () => {

@@ -86,10 +86,10 @@ test('passes the metadata and original evidence of each matching catalog entry t
     saveMessage: async (_message, matches) => saved.push(matches),
   });
   await collector.refreshRules();
-  await collector.receive({ caption: 'Ответил Связист', senderId: '123' });
+  await collector.receive({ caption: 'Проблемы со Связью', senderId: '123' });
   assert.deepEqual(saved, [[
-    { ...first, matchedText: 'Связист' },
-    { ...second, matchedText: 'Связист' },
+    { ...first, matchedText: 'Связью' },
+    { ...second, matchedText: 'Связью' },
     { ...sender, matchedText: '123' },
   ]]);
 });

@@ -11,6 +11,9 @@ import grpc from '@grpc/grpc-js';
 import loader from '@grpc/proto-loader';
 import { Api, TelegramClient, utils } from 'teleproto';
 import { createMessageCollector } from '../src/modules/matches/application/collector.js';
+import { dictionaries } from '../src/config/dictionary.ts';
+import { DictionaryCatalog } from '../src/modules/dictionary/catalog.ts';
+import { RuleTester } from '../src/modules/workspace/preview.ts';
 import { listAccountNames } from '../src/config/index.js';
 import { createPool, migrate, saveMatches } from '../src/db/index.js';
 import { createMatchFeed } from '../src/modules/matches/infrastructure/postgres/match-feed.js';
@@ -32,8 +35,8 @@ const proto = fileURLToPath(new URL('../proto/spektr/v1/telegram_sessions.proto'
 const { TelegramSessions } = grpc.loadPackageDefinition(loader.loadSync(proto)).spektr.v1;
 const accountName = 'reader';
 const sender = new Api.User({ id: 9007199254740993n, accessHash: 13n, firstName: 'Автор' });
-const text = 'В группе появился Связист';
-const matchedText = 'Связист';
+const text = 'В группе говорили о Новых нейросетях и чатботах';
+const matchedText = 'Новых нейросетях и чатботах';
 
 async function snapshot(pool) {
   const result = await pool.query(`
@@ -204,6 +207,8 @@ test('one assigned session joins a group, retries its unread suffix, and serves 
   const token = randomUUID();
   server = await startGrpcServer({ host: '127.0.0.1', port: 0, token, handlers: {
     ...sessions, ruleCatalog: createRuleCatalog(pool, collector.rulesChanged),
+    dictionary: new DictionaryCatalog(pool, dictionaries),
+    ruleTester: new RuleTester(pool, collector.preview),
     matchFeed: createMatchFeed(pool), matchViews: createMatchViews(pool),
     async listSessions() { return { sessions: await listSessionInfo(pool, await saved(), monitor.connectedSessions()) }; },
     targets: { ...targets, async add(request) { const added = await targets.add(request); worker.wake(); return added; } },
@@ -212,7 +217,22 @@ test('one assigned session joins a group, retries its unread suffix, and serves 
   const headers = new grpc.Metadata();
   headers.set('authorization', 'Bearer ' + token);
   const rpc = (name, request = {}) => promisify(client[name].bind(client))(request, headers, { deadline: Date.now() + 5000 });
-  await rpc('saveRule', { kind: 'phrase', value: 'связь', priority: 7 });
+  await rpc('saveRule', { kind: 'phrase', value: 'новая нейросеть и чатбот', priority: 7 });
+  const { revision, wikiHash } = await rpc('getDictionary');
+  assert.equal((await rpc('readDictionaryPart', { hash: wikiHash, offset: 0 })).data.length, 1024 * 1024);
+  assert.equal((await rpc('previewRules', { text })).total ?? 0, 0);
+  const change = { revision, lemma: 'Чатбот', forms: ['чатботах', 'чатботами'] };
+  const edited = await rpc('saveDictionaryEntry', change);
+  assert.equal(edited.entries[0].lemma, 'чатбот');
+  await assert.rejects(rpc('saveDictionaryEntry', change), { code: grpc.status.ABORTED });
+  await assert.rejects(rpc('saveDictionaryEntry', { ...change, revision: edited.revision, lemma: 'дубль' }),
+    { code: grpc.status.INVALID_ARGUMENT });
+  assert.equal((await rpc('previewRules', { text })).reasons[0].matchedText, matchedText);
+  const reloaded = await new DictionaryCatalog(pool, dictionaries).read();
+  assert.deepEqual(reloaded.entries, edited.entries);
+  const removed = await rpc('saveDictionaryEntry', { ...change, revision: edited.revision, remove: true });
+  assert.equal((await rpc('previewRules', { text })).total ?? 0, 0);
+  await rpc('saveDictionaryEntry', { ...change, revision: removed.revision });
   await rpc('saveRule', { kind: 'sender', value: String(sender.id), priority: 5 });
   assert.equal(collector.hasRules(), true, 'successful writes activate the matcher before the first poll');
   const data = Buffer.concat([Buffer.from([2, 127, 0, 0, 1, 1, 187]), Buffer.alloc(256, 7)]);

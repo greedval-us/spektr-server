@@ -2,6 +2,38 @@ syntax = "proto3";
 
 package spektr.v1;
 
+message DictionaryEntry {
+  string lemma = 1;
+  repeated string forms = 2;
+}
+
+message DictionaryState {
+  string revision = 1;
+  repeated DictionaryEntry entries = 2;
+  uint32 primary_revision = 3;
+  string wiki_date = 4;
+  string primary_hash = 5;
+  string wiki_hash = 6;
+  bool automatic = 7;
+}
+
+message DictionaryEdit {
+  string revision = 1;
+  string lemma = 2;
+  repeated string forms = 3;
+  bool remove = 4;
+}
+
+message DictionaryOffset {
+  string hash = 1;
+  uint32 offset = 2;
+}
+
+message DictionaryPart {
+  bytes data = 1;
+  bool more = 2;
+}
+
 message RulePageRequest {
   uint32 offset = 1;
   uint32 limit = 2;

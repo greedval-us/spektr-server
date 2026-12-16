@@ -1,4 +1,5 @@
 import { WorkspaceRetention } from './modules/workspace/retention.ts';
+import { dictionaries, primary, wiki } from './config/dictionary.ts';
 import { LocalEditJournal } from './modules/matches/infrastructure/local/edit-journal.ts';
 import { errorCode } from './errors.js';
 import { once } from 'node:events';
@@ -39,6 +40,19 @@ async function main() {
     const removals = await sessions.recoverRemovals();
     const restorableAccounts = removals ? await listAccountNames(directory) : accounts;
     stage = 'загрузка правил сбора';
+    await primary.start(directory,
+      async revision => {
+        await dictionaries.activate();
+        console.info('Загружен словарь OpenCorpora, ревизия ' + revision);
+      },
+      () => console.warn('Не удалось обновить OpenCorpora. Используется ревизия ' + dictionaries.versions().primaryRevision));
+    await wiki.start(directory,
+      async date => {
+        await dictionaries.activate();
+        console.info('Загружен Викисловарь от ' + date);
+      },
+      () => console.warn('Не удалось обновить Викисловарь. Используется версия от ' + dictionaries.versions().wikiDate));
+    await dictionaries.activate();
     await refresh.start();
     stage = 'запуск gRPC';
     rpc = await startGrpcServer({ ...rpcConfig, handlers, clientAccess: createClientAccess(pool) });
@@ -57,6 +71,8 @@ async function main() {
     const code = key && /^[A-Z0-9_]{1,40}$/.test(key) ? ` (${key})` : '';
     throw new Error(`Ошибка на этапе «${stage}»${code}`);
   } finally {
+    primary.stop();
+    wiki.stop();
     stop();
     const pruned = retention.stop();
     const supervised = supervisor.stop();
