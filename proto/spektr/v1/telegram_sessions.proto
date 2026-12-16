@@ -10,6 +10,9 @@ service TelegramSessions {
   rpc Ping(EmptyRequest) returns (EmptyRequest);
   rpc SaveReview(ReviewInput) returns (EmptyRequest);
   rpc PreviewRules(RulePreview) returns (RulePreviewResult);
+  rpc GetDictionary(EmptyRequest) returns (DictionaryState);
+  rpc SaveDictionaryEntry(DictionaryEdit) returns (DictionaryState);
+  rpc ReadDictionaryPart(DictionaryOffset) returns (DictionaryPart);
   rpc ListPriorities(PriorityRequest) returns (PriorityPage);
   rpc ReadMatchAlerts(MatchAlertRequest) returns (MatchAlertBatch);
   rpc GetActivity(EmptyRequest) returns (ActivityPage);

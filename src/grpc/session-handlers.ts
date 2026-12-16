@@ -53,6 +53,9 @@ export function sessionHandlers(
   return {
     saveReview: secured((request, viewer) => handlers.reviews.save(viewer, request)),
     previewRules: secured(request => handlers.ruleTester.preview(request)),
+    getDictionary: secured(() => handlers.dictionary.read()),
+    saveDictionaryEntry: secured(request => handlers.dictionary.save(request)),
+    readDictionaryPart: secured(({ hash = '', offset = 0 }) => handlers.dictionary.readPart(hash, offset)),
     readMatchAlerts: secured(({ afterId = '' }, viewer) => handlers.activity.matchAlerts(viewer, afterId)),
     getActivity: secured((_request, viewer) => handlers.activity.list(viewer)),
     setPreferences: secured((request, viewer) => handlers.activity.preferences(viewer, request)),

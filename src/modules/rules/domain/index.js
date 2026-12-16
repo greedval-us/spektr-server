@@ -2,7 +2,7 @@
 /** @import { Rule, CompiledRule } from './rule.ts' */
 import { phraseKey } from '../../../contracts/text.js';
 import { RuleIndex } from './rule-index.ts';
-import { russianStem } from './russian-words.ts';
+import { dictionaries } from '../../../config/dictionary.ts';
 import { isPositiveId, isRulePriority, MAX_RULE_PRIORITY } from '../../../validation.js';
 
 export { phraseKey };
@@ -65,26 +65,28 @@ function compileEntries(rawRules, combineDuplicates) {
       continue;
     }
     if (anonymous) seen[kind].set(key, rule);
-    compiled.push({ order: index, key, rule, stem: kind === 'phrase' ? russianStem(key) : null });
+    compiled.push({ order: index, key, rule });
   }
   return compiled;
 }
 
 /**
- * Match literal substrings or the start of a Russian word sharing a stem of
- * sufficient length with a single-word rule. Preserve the original text
+ * Match literal substrings or inflected Russian words and phrases. Preserve the original text
  * of the earliest match. Sender IDs are always exact strings.
  * @param {unknown} rawRules
  * @param {{combineDuplicates?: boolean}} [options]
  */
 export function compileRules(rawRules, { combineDuplicates = false } = {}) {
-  const index = new RuleIndex(compileEntries(rawRules, combineDuplicates));
+  const index = new RuleIndex(compileEntries(rawRules, combineDuplicates), dictionaries);
   return Object.assign(index.match, { ruleCount: index.ruleCount });
 }
 
-/** @param {readonly Rule[]} rows */
-export function createCatalogIndex(rows) {
-  const index = new RuleIndex(compileEntries(rows, true));
+/**
+ * @param {readonly Rule[]} rows
+ * @param {import('../../dictionary/live-indexes.ts').DictionarySource} [source]
+ */
+export function createCatalogIndex(rows, source = dictionaries) {
+  const index = new RuleIndex(compileEntries(rows, true), source);
   return {
     get ruleCount() { return index.ruleCount; },
     match: index.match,

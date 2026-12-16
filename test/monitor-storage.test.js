@@ -40,7 +40,7 @@ test('live and unread delivery commit one observation with both reasons before T
 
   const channel = new Api.Channel({ id: 111n, accessHash: 22n, title: 'News', date: 10 });
   const peer = new Api.PeerChannel({ channelId: channel.id });
-  const raw = new Api.Message({ id: 7, peerId: peer, date: 12, message: 'Ответил Связист',
+  const raw = new Api.Message({ id: 7, peerId: peer, date: 12, message: 'Проблемы со Связью',
     fromId: new Api.PeerUser({ userId: BigInt(senderId) }) });
   const acknowledged = Promise.withResolvers();
   let client;
@@ -70,9 +70,9 @@ test('live and unread delivery commit one observation with both reasons before T
   const data = Buffer.concat([Buffer.from([2, 127, 0, 0, 1, 1, 187]), Buffer.alloc(256, 1)]);
   await monitor.connect({ name: 'reader', session: '1' + data.toString('base64') });
   for (const [, handler] of client.listEventHandlers()) await handler({ message: raw });
-  const common = { body: 'Ответил Связист', priority: 7, observer: '77', collection_name: 'Новости' };
+  const common = { body: 'Проблемы со Связью', priority: 7, observer: '77', collection_name: 'Новости' };
   assert.deepEqual(await acknowledged.promise, { maxId: 7, rows: [
-    { ...common, kind: 'phrase', matched_text: 'Связист', comment: 'Тема' },
+    { ...common, kind: 'phrase', matched_text: 'Связью', comment: 'Тема' },
     { ...common, kind: 'sender', matched_text: senderId, comment: 'Автор' },
   ] });
   for (const pts of [11, 13, 12]) {
@@ -113,7 +113,7 @@ test('an already read channel collects a new comment through its unjoined discus
   const root = new Api.Message({ id: 17, date: now - 120, peerId: groupPeer, fromId: channelPeer,
     fwdFrom: new Api.MessageFwdHeader({ date: now - 120, savedFromPeer: channelPeer, savedFromMsgId: 9 }) });
   const comment = new Api.Message({ id: 25, date: now + 60, peerId: groupPeer, fromId: new Api.PeerUser({ userId: 101n }),
-    message: 'Ответил связист', replyTo: new Api.MessageReplyHeader({ replyToMsgId: 20, replyToTopId: root.id }) });
+    message: 'Проблемы со связью', replyTo: new Api.MessageReplyHeader({ replyToMsgId: 20, replyToTopId: root.id }) });
   Object.defineProperty(comment, 'chat', { value: group });
   const done = Promise.withResolvers();
   t.mock.method(TelegramClient.prototype, 'connect', async function () { Object.defineProperty(this, 'connected', { value: true }); });
@@ -141,7 +141,7 @@ test('an already read channel collects a new comment through its unjoined discus
   const { rows, read } = await done.promise;
   assert.equal(read, 25);
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].matched_text, 'связист');
+  assert.equal(rows[0].matched_text, 'связью');
   assert.equal(rows[0].message_details.sessionUserId, '77');
   assert.deepEqual(rows[0].message_details.discussion, { channelId: utils.getPeerId(channel), discussionChatId: utils.getPeerId(group),
     postId: '9', rootId: '17', postUrl: 'https://t.me/c/1987654321/9', commentUrl: 'https://t.me/c/1987654321/9?comment=25' });

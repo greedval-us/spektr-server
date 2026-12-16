@@ -1,4 +1,6 @@
 import { originalOffsets, phraseKey } from '../../../contracts/text.js';
+import type { DictionarySource } from '../../dictionary/live-indexes.ts';
+import { LemmaText } from '../../../contracts/lemma-index.ts';
 import { createPhraseIndex } from './phrase-index.ts';
 import type { CompiledRule, MatchRange, MatchRules, RuleHits } from './rule.ts';
 
@@ -20,7 +22,7 @@ function catalogOrder([{ rule: a }]: Hit, [{ rule: b }]: Hit) {
 
 // Keep at most one automaton per power-of-two size class. A small import
 // doesn't re-index the existing catalog. Each merge moves up a size class.
-function mergePhrases(segments: Segment[], additions: CompiledRule[]) {
+function mergePhrases(segments: Segment[], additions: CompiledRule[], dictionary: DictionarySource) {
   const next = segments.slice();
   let phrases = additions;
   for (let last = next.at(-1); last; last = next.at(-1)) {
@@ -28,7 +30,7 @@ function mergePhrases(segments: Segment[], additions: CompiledRule[]) {
     phrases = last.phrases.concat(phrases);
     next.pop();
   }
-  next.push({ phrases, search: createPhraseIndex(phrases) });
+  next.push({ phrases, search: createPhraseIndex(phrases, dictionary) });
   return next;
 }
 
@@ -39,7 +41,10 @@ export class RuleIndex {
   #count = 0;
   #order = inputOrder;
 
-  constructor(entries: CompiledRule[]) {
+  readonly #dictionary: DictionarySource;
+
+  constructor(entries: CompiledRule[], dictionary: DictionarySource) {
+    this.#dictionary = dictionary;
     this.#add(entries);
   }
 
@@ -53,7 +58,7 @@ export class RuleIndex {
   #add(entries: CompiledRule[]) {
     // Build before publication. A failed compilation leaves the live index intact.
     const phrases = entries.filter(entry => entry.rule.kind === 'phrase');
-    if (phrases.length) this.#segments = mergePhrases(this.#segments, phrases);
+    if (phrases.length) this.#segments = mergePhrases(this.#segments, phrases, this.#dictionary);
     for (const { rule } of phrases) {
       const previous = this.#highest.get(rule.collectionId) ?? -1;
       this.#highest.set(rule.collectionId, Math.max(previous, rule.priority));
@@ -72,7 +77,10 @@ export class RuleIndex {
     const source = readText ? message.text || message.caption || '' : '';
     const body: string = phraseKey(source);
     const hits: RuleHits = new Map();
-    if (body) for (const segment of this.#segments) segment.search(body, hits);
+    if (body) {
+      const text = new LemmaText(body);
+      for (const segment of this.#segments) segment.search(text, hits);
+    }
     if (message.senderId) for (const entry of this.#senders.get(message.senderId) ?? []) hits.set(entry, null);
     if (!hits.size) return [];
     const positional = body.length === source.length && body === source.toLowerCase();

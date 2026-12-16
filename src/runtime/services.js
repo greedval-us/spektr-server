@@ -1,5 +1,7 @@
 import { Activity } from '../modules/workspace/activity.ts';
 import { RuleTester } from '../modules/workspace/preview.ts';
+import { DictionaryCatalog } from '../modules/dictionary/catalog.ts';
+import { dictionaries } from '../config/dictionary.ts';
 import { Reviews } from '../modules/workspace/reviews.ts';
 import { SourceModes, createMonitoring } from '../modules/monitoring/service.ts';
 import { PostgresSources } from '../modules/monitoring/postgres.ts';
@@ -95,6 +97,7 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
     ...sessions,
     reviews: new Reviews(pool),
     ruleTester: new RuleTester(pool, collector.preview),
+    dictionary: new DictionaryCatalog(pool, dictionaries),
     activity: new Activity(pool),
     monitoring: createMonitoring(sources, modes, monitor, collector.hasRules, async () => {
       const stored = await readRuleRevision(pool);
@@ -121,6 +124,7 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
     getSessionMembership: memberships.get,
     targets: createTargetHandlers(targets, worker.wake, status.target),
   };
-  const refresh = createMonitoringRefresh(collector.refreshRules, () => Promise.all([capture.refresh(), modes.refresh()]), refreshInterval);
+  const refresh = createMonitoringRefresh(collector.refreshRules,
+    () => Promise.all([capture.refresh(), modes.refresh(), handlers.dictionary.read()]), refreshInterval);
   return { handlers, cleanupStore, sessions, worker, cleanup, monitor, memberships, refresh, supervisor };
 }
