@@ -19,3 +19,4 @@ config/tls/
 *.p12
 *.pfx
 npm-debug.log*
+/config/updates/

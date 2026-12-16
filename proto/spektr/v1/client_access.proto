@@ -16,3 +16,22 @@ message RequestAccessReply {
     string token = 2;
   }
 }
+
+service ClientUpdates {
+  rpc Latest(UpdateQuery) returns (SignedRelease);
+  rpc Download(UpdateQuery) returns (stream UpdateChunk);
+}
+
+message UpdateQuery {
+  string variant = 1;
+  string version = 2;
+}
+
+message SignedRelease {
+  bytes manifest = 1;
+  bytes signature = 2;
+}
+
+message UpdateChunk {
+  bytes data = 1;
+}
