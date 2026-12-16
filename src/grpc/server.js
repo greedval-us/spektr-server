@@ -1,3 +1,5 @@
+import { ClientReleases } from '../modules/updates/releases.ts';
+import { updateHandlers } from './client-updates.ts';
 import { fileURLToPath } from 'node:url';
 import grpc from '@grpc/grpc-js';
 import loader from '@grpc/proto-loader';
@@ -22,15 +24,17 @@ const { ClientAccess } = enrollment.spektr.v1;
 
 /** @param {{
  * host: string, port: number, token: string,
+ * releases?: ClientReleases,
  * handlers: import('./session-handlers.ts').Handlers,
  * credentials?: grpc.ServerCredentials | undefined,
  * clientAccess?: ReturnType<typeof import('./client-access.js').createClientAccess>,
  * }} options */
-export async function startGrpcServer({ host, port, token, handlers, credentials, clientAccess }) {
+export async function startGrpcServer({ host, port, token, handlers, credentials, clientAccess, releases = new ClientReleases('config/updates') }) {
   const authorize = requireAuthorization(token, clientAccess);
   const logins = createLoginStreams(handlers, authorize, loginChallengeKinds(LoginChallenge));
   const server = new grpc.Server({ 'grpc.max_receive_message_length': grpcLimits.maxRequestBytes });
 
+  server.addService(enrollment.spektr.v1.ClientUpdates.service, updateHandlers(releases, authorize));
   if (clientAccess) {
     /** @type {import('../../.cache/grpc/spektr/v1/ClientAccess.js').ClientAccessHandlers['RequestAccess']} */
     const handle = unary(call => clientAccess.request(call.request, call.getPeer()));
