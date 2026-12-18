@@ -35,7 +35,10 @@ export function startUnreadReader({ userId, waits, scan, health, pressure, isAct
       running = run().finally(() => {
         running = undefined;
         // Successful scans already include the minimum gap. Errors have their own retry deadline.
-        arm(wakeRequested ? earliest : Math.max(earliest, Date.now() + schedule.sweepMs));
+        // A temporary disconnect can cancel a scan without throwing. Recheck
+        // locally, but never shorten an existing Telegram wait or retry deadline.
+        const interval = active() ? schedule.sweepMs : schedule.retryMs;
+        arm(wakeRequested ? earliest : Math.max(earliest, Date.now() + interval));
         wakeRequested = false;
       });
     }, Math.min(maxTimerDelayMs, Math.max(0, at - Date.now())));
@@ -70,8 +73,12 @@ export function startUnreadReader({ userId, waits, scan, health, pressure, isAct
       if (active()) {
         health?.finish();
         if (health?.hasBacklog) wakeRequested = true;
+        earliest = Date.now() + schedule.minimumSweepGapMs;
+      } else {
+        health?.fail();
+        earliest = Date.now() + schedule.retryMs;
+        wakeRequested = true;
       }
-      earliest = Date.now() + schedule.minimumSweepGapMs;
     } catch (error) {
       health?.fail();
       const failure = error && typeof error === 'object' && 'code' in error && error.code === 'RESOURCE_EXHAUSTED'

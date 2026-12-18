@@ -84,6 +84,10 @@ test('PostgreSQL creates the monitoring schema in an empty database', {
     assert.equal(edited.editPts, 23);
     assert.notEqual(edited.revision, first.revision);
     assert.deepEqual(await history.deferred.due('102'), []);
+    await history.deferred.settle('101', edited, 'transient');
+    const { rows: [retry] } = await pool.query(`SELECT attempts, retry_at > now() AS postponed
+      FROM telegram_deferred_replies WHERE telegram_user_id=101 AND revision=$1`, [edited.revision]);
+    assert.deepEqual(retry, { attempts: 0, postponed: true });
     for (let i = 0; i < 8; i++) await history.deferred.settle('101', edited, false);
     const report = await monitoring.list('Source', 0);
     assert.equal(report.incomplete, 1);
@@ -97,6 +101,37 @@ test('PostgreSQL creates the monitoring schema in an empty database', {
     assert.equal(wake.length, 2);
     await history.deferred.settle('101', manual, true);
     assert.equal((await monitoring.list('', 0)).pending, 0);
+    await t.test('recovery stages exhausted replies once and preserves active timers, identities and edits', async () => {
+      const retry = { ...command, revision: report.sources[0].revision, action: 'retry' };
+      await pool.query(`INSERT INTO telegram_deferred_replies(telegram_user_id,chat_id,message_id,attempts,retry_at,last_reason)
+        SELECT 101,-123,n,8,NULL,'unknown' FROM generate_series(10,34) n;
+        INSERT INTO telegram_deferred_replies(telegram_user_id,chat_id,message_id,attempts,retry_at,last_reason)
+        VALUES (101,-123,35,3,now()+interval '1 hour','unknown'),(102,-123,10,8,NULL,'unknown'),(101,-124,10,8,NULL,'unknown')`);
+      const before = await pool.query('SELECT * FROM telegram_deferred_replies WHERE message_id=35 OR telegram_user_id=102 OR chat_id=-124 ORDER BY revision');
+      await Promise.all([monitoring.control(retry), monitoring.control(retry)]);
+      const [row] = (await monitoring.list('Source', 0)).sources;
+      assert.equal(row.recovering, 25);
+      assert.equal(row.dueReplies, 12);
+      assert.equal(row.pending, 26);
+      assert.equal(row.exhausted, 0);
+      assert.deepEqual(row.replyReasons, { unknown: 26 });
+      assert.ok(Date.parse(row.nextReplyAt) > Date.now());
+      assert.deepEqual((await pool.query('SELECT * FROM telegram_deferred_replies WHERE message_id=35 OR telegram_user_id=102 OR chat_id=-124 ORDER BY revision')).rows, before.rows);
+      const batch = await history.deferred.due('101');
+      assert.equal(batch.length, 12);
+      await history.deferred.settle('101', batch[0], 'missing');
+      await history.deferred.settle('101', batch[1], 'transient');
+      await history.deferred.enqueue('101', { ...batch[2], edited: true, editPts: 99 });
+      await history.deferred.settle('101', batch[2], true);
+      await monitoring.control(retry);
+      const [after] = (await monitoring.list('Source', 0)).sources;
+      assert.equal(after.exhausted, 1);
+      assert.equal(after.recovering, 23);
+      assert.deepEqual(after.replyReasons, { missing: 1, transient: 1, queued: 1, unknown: 23 });
+      const fresh = await history.deferred.due('101');
+      assert.ok(fresh.some(row => row.editPts === 99));
+      await pool.query('DELETE FROM telegram_deferred_replies WHERE chat_id IN (-123,-124)');
+    });
     await t.test('manual retries take up to four early places and leave room for the oldest due items', async () => {
       for (const chatId of ['-1001', '-1002']) {
         for (let messageId = 1; messageId <= 12; messageId++) {

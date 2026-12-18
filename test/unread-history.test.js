@@ -698,3 +698,58 @@ test('uses the inbox cursor with hidden legacy members only while the fresh chat
     assert.deepEqual(f.reads.map(([, id]) => id), expected);
   }
 });
+
+test('a full deferred queue schedules catch-up even with quiet dialogs', async () => {
+  const health = new SessionHealth(60_000);
+  const due = Array.from({ length: 12 }, (_, i) => ({ chatId: '-10', messageId: i + 1 }));
+  const historyStore = { snapshot: async () => ({ visitors: [], cursors: new Map() }),
+    deferred: { due: async () => due, settle: async () => {} } };
+  const scan = createUnreadHistory({ invoke: async () => new Api.messages.Dialogs({ dialogs: [] }) },
+    { historyStore, health });
+  for (const expected of [true, false]) {
+    health.begin();
+    await scan({ isActive: () => true, pause() {} });
+    health.finish();
+    assert.equal(health.hasBacklog, expected);
+    due.pop();
+  }
+});
+
+test('a transient deferred error schedules catch-up even for a short batch', async () => {
+  const health = new SessionHealth(60_000);
+  const { scanOptions, cursors } = durable();
+  const chatId = utils.getPeerId(channel);
+  cursors.set(chatId + ':0', 10);
+  const results = [];
+  scanOptions.historyStore.deferred = { due: async () => [{ chatId, messageId: 9 }],
+    settle: async (_, item, result) => results.push(result) };
+  const f = fixture({ rows: [row(channel, 10, 10)], chats: [channel], scanOptions: { ...scanOptions, health },
+    intercept(request) { if (request instanceof Api.channels.GetMessages) throw Error('TIMEOUT'); } });
+  health.begin();
+  await f.scan(f.options);
+  health.finish();
+  assert.deepEqual(results, ['transient']);
+  assert.equal(health.hasBacklog, true);
+});
+
+test('history resumes from the committed page after an offline interval and a phone read', async () => {
+  const { scanOptions, cursors } = durable();
+  const id = utils.getPeerId(channel);
+  cursors.set(id + ':0', 1);
+  const messages = Array.from({ length: 105 }, (_, i) => msg(channel, i + 2, 501 + i));
+  let online = true;
+  const f = fixture({ rows: [row(channel, 1, 106)], chats: [channel], messages, scanOptions,
+    intercept(request) {
+      if (request instanceof Api.messages.GetHistory && cursors.get(id + ':0') === 101) {
+        online = false;
+        throw Error('ECONNRESET');
+      }
+    } });
+  await f.scan({ ...f.options, isActive: () => online });
+  assert.equal(online, false);
+  assert.equal(cursors.get(id + ':0'), 101);
+  const restored = fixture({ rows: [row(channel, 106, 106)], chats: [channel], messages, scanOptions });
+  await restored.scan(restored.options);
+  assert.deepEqual([...f.saved, ...restored.saved].map(([, n]) => n), messages.map(m => m.id));
+  assert.equal(cursors.get(id + ':0'), 106);
+});

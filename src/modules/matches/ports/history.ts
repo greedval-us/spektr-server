@@ -6,11 +6,12 @@ export type PendingReply = Reply & { revision: string };
 export interface EditReceipt {
   finish(retry: boolean): Promise<void>;
 }
+export type ReplyOutcome = boolean | null | 'transient' | 'access' | 'before_join' | 'missing' | 'request_failed';
 export interface ReplyQueue {
   beginEdit?(userId: string, item: Reply): Promise<EditReceipt>;
   enqueue(userId: string, item: Reply): Promise<void>;
   due(userId: string, priority?: ReadonlySet<string>): Promise<PendingReply[]>;
-  settle(userId: string, item: PendingReply, resolved: boolean | null): Promise<void>;
+  settle(userId: string, item: PendingReply, resolved: ReplyOutcome): Promise<void>;
 }
 export interface HistoryStore {
   deferred: ReplyQueue;

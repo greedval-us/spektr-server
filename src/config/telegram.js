@@ -58,6 +58,8 @@ export const joinWorkerSchedule = Object.freeze({
 });
 export const joinAttemptIntervalSeconds = 75 * 60;
 
+export const replyPageSize = 12;
+
 export const unreadSchedule = Object.freeze({
   pageSize: 100,
   sweepMs: 5 * 60_000,

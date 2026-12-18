@@ -194,3 +194,21 @@ test('a backlog accelerates only to the minimum sweep interval', async t => {
     }
   } finally { await reader.stop(); }
 });
+
+test('a mid-sweep disconnect retries after transport recovery without an incoming push', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  let connected = true;
+  let scans = 0;
+  const reader = startUnreadReader({ userId: '5', schedule, isActive: () => connected,
+    waits: { remaining: async () => 0 }, async scan() { if (++scans === 1) connected = false; } });
+  t.after(reader.stop);
+  t.mock.timers.tick(0);
+  await flush();
+  t.mock.timers.tick(schedule.retryMs);
+  await flush();
+  assert.equal(scans, 1);
+  connected = true;
+  t.mock.timers.tick(schedule.retryMs);
+  await flush();
+  assert.equal(scans, 2);
+});

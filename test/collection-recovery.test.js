@@ -107,7 +107,7 @@ test('basic groups replay edits only after checking current membership and join 
       settle: async (_, item, result) => settled.push(result) } } });
   assert.equal(checks, 1);
   assert.deepEqual(seen, [10]);
-  assert.deepEqual(settled, [false, true]);
+  assert.deepEqual(settled, ['before_join', true]);
 });
 
 test('deferred replies reuse roots from the batch and fetch other roots together', async () => {
@@ -137,5 +137,21 @@ test('replay batches member messages by chat and resolves each id separately', a
     store: { deferred: { due: async () => due, settle: async (_, item, done) => settled.push([item.messageId, done]) } } });
   assert.deepEqual(calls, [[11, 12, 13]]);
   assert.deepEqual(seen, [11, 13]);
-  assert.deepEqual(settled, [[11, true], [12, false], [13, true]]);
+  assert.deepEqual(settled, [[11, true], [12, 'missing'], [13, true]]);
+});
+
+test('one transport timeout postpones a shared batch without spending any reply attempts', async () => {
+  const settled = [];
+  let calls = 0;
+  const options = { userId: '7', readable: new Map([[chatId, entity]]), canRead: () => true,
+    due: [11, 12].map(messageId => ({ chatId, messageId })),
+    requestsFor: () => ({ request: fn => fn() }),
+    client: { async getMessages() { calls++; throw new Error('TIMEOUT'); } },
+    store: { deferred: { settle: async (_, item, result) => settled.push(result) } } };
+  await retryReplies(options);
+  assert.equal(calls, 1);
+  assert.deepEqual(settled, ['transient', 'transient']);
+  options.client.getMessages = async () => { throw { errorMessage: 'FLOOD_WAIT_120' }; };
+  await assert.rejects(retryReplies(options), { errorMessage: 'FLOOD_WAIT_120' });
+  assert.equal(settled.length, 2);
 });

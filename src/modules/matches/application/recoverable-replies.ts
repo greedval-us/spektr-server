@@ -1,6 +1,6 @@
 import { logEvent } from '../../../shared/logger.ts';
 import type { EditJournal, RecordedEdit } from '../ports/edit-journal.ts';
-import type { EditReceipt, PendingReply, Reply, ReplyQueue } from '../ports/history.ts';
+import type { EditReceipt, PendingReply, Reply, ReplyOutcome, ReplyQueue } from '../ports/history.ts';
 
 // Ordinary history can be replayed from its cursor. A live edit can be behind
 // that cursor, so keep its coordinates until a durable owner takes over.
@@ -91,7 +91,7 @@ export class RecoverableReplies implements ReplyQueue {
     return this.#target.due(userId, priority);
   }
 
-  settle(userId: string, item: PendingReply, resolved: boolean | null) {
+  settle(userId: string, item: PendingReply, resolved: ReplyOutcome) {
     return this.#target.settle(userId, item, resolved);
   }
 }

@@ -9,7 +9,7 @@ import { SweepMemberships } from './sweep-memberships.ts';
 import { readInRounds } from './history-rounds.ts';
 import { DiscussionRotation } from '../../domain/discussion-rotation.ts';
 import { safeError } from '../../../../telegram/group-errors.js';
-import { discussionSchedule, unreadSchedule } from '../../../../config/telegram.js';
+import { discussionSchedule, replyPageSize, unreadSchedule } from '../../../../config/telegram.js';
 import { IdleChecks } from '../../domain/idle-checks.ts';
 import { scanDiscussionFeed } from './discussion-feed.js';
 import { planChecks, unreadDialogs } from './unread-dialogs.js';
@@ -93,13 +93,17 @@ export function createUnreadHistory(client, { account = '', userId = '', health,
       const idle = planChecks(dialogs, idleChecks, priority, health);
       // Freeze the due revisions before a manual page can enqueue more work.
       const due = snapshot ? await historyStore?.deferred?.due(userId, priority) : undefined;
+      let replyBacklog = due?.length === replyPageSize;
       async function replay() {
         if (!snapshot || !historyStore || !due?.length) return;
         await retryReplies({ client, snapshot, store: historyStore, account, userId, memberships, due,
           requestsFor: (guard, id) => pacedRequests(client, pause, guard, () => budget.request(false),
             priority.has(id) ? 'interactive' : 'retry'),
           readable: dialogs.readable, canRead: canReadChat, processMessage, check,
-          failed: id => health?.chat(id, 'error') });
+          failed(id, transient) {
+            if (transient) replyBacklog = true;
+            health?.chat(id, 'error');
+          } });
       }
       const rotation = new DiscussionRotation(dialogs.discussions.keys(), snapshot ? snapshot.lastDiscussionId : lastDiscussionId,
         discussionPagesPerSweep, priority);
@@ -119,7 +123,7 @@ export function createUnreadHistory(client, { account = '', userId = '', health,
           else lastDiscussionId = id;
         } });
       health?.recordSweep({ sweepRequests: budget.requests, discussionChannels: rotation.total + idle.idleDiscussions,
-        deferredDiscussions: rotation.deferred, ...idle });
+        deferredDiscussions: rotation.deferred, ...idle }, replyBacklog);
     } catch (error) {
       if (error === stopped) return;
       const classified = safeError(error);

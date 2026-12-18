@@ -1,6 +1,7 @@
+import { replyPageSize } from '../../../../config/telegram.js';
 import type { Pool } from 'pg';
 import { deferredBatch } from '../../../../config/database.js';
-import type { PendingReply, Reply, ReplyQueue } from '../../ports/history.ts';
+import type { PendingReply, Reply, ReplyOutcome, ReplyQueue } from '../../ports/history.ts';
 import { WriteBatch } from './write-batch.ts';
 import type { WriteLoad } from '../../application/write-load.ts';
 
@@ -42,7 +43,7 @@ export class DeferredReplies implements ReplyQueue {
     await this.#pool.query(`INSERT INTO telegram_deferred_replies AS q (telegram_user_id, chat_id, message_id, edited, edit_pts)
       SELECT * FROM unnest($1::bigint[], $2::bigint[], $3::integer[], $4::boolean[], $5::integer[])
       ON CONFLICT (telegram_user_id,chat_id,message_id)
-      DO UPDATE SET revision=DEFAULT, edited=true, attempts=0, retry_at=now(),
+      DO UPDATE SET revision=DEFAULT, edited=true, attempts=0, retry_at=now(), last_reason='queued',
         edit_pts=greatest(q.edit_pts, excluded.edit_pts)
       -- A restart after COMMIT can replay the same marker. Preserve its retry
       -- deadline and revision unless a different edit may have arrived.
@@ -58,21 +59,28 @@ export class DeferredReplies implements ReplyQueue {
     const candidates = `SELECT chat_id, message_id, revision, edited, edit_pts, retry_at ${due}`;
     const selection = priority?.size ? `WITH requested AS (
       ${candidates} AND chat_id=ANY($2::bigint[]) ${oldest} LIMIT 4
-    ), batch AS (SELECT * FROM requested UNION (${candidates} ${oldest} LIMIT 12))
+    ), batch AS (SELECT * FROM requested UNION (${candidates} ${oldest} LIMIT ${replyPageSize}))
     ${fields} FROM batch ORDER BY (chat_id,message_id) IN (SELECT chat_id,message_id FROM requested) DESC,
-      retry_at, chat_id, message_id LIMIT 12` : `${fields} ${due} ${oldest} LIMIT 12`;
+      retry_at, chat_id, message_id LIMIT ${replyPageSize}` : `${fields} ${due} ${oldest} LIMIT ${replyPageSize}`;
     const { rows } = await this.#pool.query<ReplyRow>(selection, priority?.size ? [userId, [...priority]] : [userId]);
     return rows.map(({ edited, editPts, ...row }) => ({
       ...row, ...(edited && { edited }), ...(editPts != null && { editPts }),
     }));
   }
 
-  async settle(userId: string, item: PendingReply, resolved: boolean | null) {
-    const sql = resolved === null ? "UPDATE telegram_deferred_replies SET retry_at=now()+interval '15 minutes'" :
-      resolved ? 'DELETE FROM telegram_deferred_replies' :
-      `UPDATE telegram_deferred_replies SET attempts=attempts+1,
-        retry_at=CASE WHEN attempts < 7 THEN now() + interval '5 minutes' * power(2, attempts) END`;
-    await this.#pool.query(sql + ' WHERE telegram_user_id=$1 AND chat_id=$2 AND message_id=$3 AND revision=$4',
-      [userId, item.chatId, item.messageId, item.revision]);
+  async settle(userId: string, item: PendingReply, resolved: ReplyOutcome) {
+    const where = ' WHERE telegram_user_id=$1 AND chat_id=$2 AND message_id=$3 AND revision=$4';
+    const key = [userId, item.chatId, item.messageId, item.revision];
+    if (resolved === true) {
+      await this.#pool.query('DELETE FROM telegram_deferred_replies' + where, key);
+      return;
+    }
+    const reason = resolved === null ? 'paused' : resolved === false ? 'unresolved' : resolved;
+    // A manual recovery gets one more check, not a fresh series of eight retries.
+    const update = reason === 'paused' || reason === 'transient'
+      ? "retry_at=now()+CASE WHEN $5='paused' THEN interval '15 minutes' ELSE interval '1 minute' END"
+      : `attempts=least(attempts+1,8),
+         retry_at=CASE WHEN attempts < 7 THEN now() + interval '5 minutes' * power(2, attempts) END`;
+    await this.#pool.query('UPDATE telegram_deferred_replies SET last_reason=$5, ' + update + where, [...key, reason]);
   }
 }

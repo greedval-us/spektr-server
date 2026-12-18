@@ -1,5 +1,5 @@
 import type { Api } from 'teleproto';
-import type { HistoryStore, PendingReply, Snapshot } from '../../ports/history.ts';
+import type { HistoryStore, PendingReply, ReplyOutcome, Snapshot } from '../../ports/history.ts';
 import type { MessageReader, ProcessMessage } from './types.ts';
 import type { Invoke } from '../../../../telegram/types.ts';
 import { visitorHistory, previewActive, visitorAccessDenied } from './visitor-history.ts';
@@ -11,7 +11,7 @@ import { safeError } from '../../../../telegram/group-errors.js';
 type RetryOptions = Pick<MessageReader, 'client'> & {
   memberships?: SweepMemberships;
   due?: PendingReply[];
-  check?(): void; failed?(chatId: string): void;
+  check?(): void; failed?(chatId: string, transient: boolean): void;
   requestsFor(check: () => void, chatId: string): { invoke: Invoke; request: MessageReader['request'] };
   snapshot: Snapshot; store: HistoryStore; account: string; userId: string;
   readable: Map<string, Api.Channel | Api.Chat>; canRead(id: string): boolean; processMessage: ProcessMessage;
@@ -25,7 +25,7 @@ export async function retryReplies(options: RetryOptions) {
   for (const item of due) {
     options.check?.();
     const { chatId, messageId } = item;
-    const settle = (resolved: boolean | null) => store.deferred.settle(userId, item, resolved);
+    const settle = (resolved: ReplyOutcome) => store.deferred.settle(userId, item, resolved);
     try {
       let expires: number | undefined;
       const guard = () => {
@@ -39,10 +39,10 @@ export async function retryReplies(options: RetryOptions) {
       const visitor = target && await store.eligible(account, userId, target)
         ? (await visitorHistory(invoke, target, snapshot))[0] : undefined;
       const entity = member ?? visitor?.entity;
-      if (!entity) { await settle(false); continue; }
+      if (!entity) { await settle('access'); continue; }
       expires = visitor?.expires;
       const since = visitor ? visitor.joinedAt : await memberships.since(entity, invoke);
-      if (since == null) { await settle(false); continue; }
+      if (since == null) { await settle('access'); continue; }
       const allowed = async () => {
         guard();
         return !target || store.eligible(account, userId, target);
@@ -55,19 +55,21 @@ export async function retryReplies(options: RetryOptions) {
         return message;
       };
       const message = await get(messageId);
-      if (!message || message.date < since) { await settle(false); continue; }
+      if (!message || message.date < since) { await settle(message ? 'before_join' : 'missing'); continue; }
       let resolved = true;
       await processMessage(message, undefined, get, visitor ? chatId : undefined, async () => { resolved = false; }, item);
       options.check?.();
       await settle(await allowed() ? resolved : null);
     } catch (error) {
       if (error === paused) await settle(null);
-      else if (visitorAccessDenied(error)) await settle(false);
+      else if (visitorAccessDenied(error)) await settle('access');
       else {
         options.check?.();
-        if (safeError(error).code === 'RESOURCE_EXHAUSTED') throw error;
-        await settle(false);
-        options.failed?.(chatId);
+        const failure = safeError(error);
+        if (failure.code === 'RESOURCE_EXHAUSTED') throw error;
+        // A failed batch RPC says nothing about the individual replies.
+        await settle(failure.retryable ? 'transient' : failure.code === 'PERMISSION_DENIED' ? 'access' : 'request_failed');
+        options.failed?.(chatId, failure.retryable);
       }
     }
   }
