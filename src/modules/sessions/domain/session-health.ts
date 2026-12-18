@@ -56,9 +56,13 @@ export class SessionHealth {
   get waiting() { return this.#waitUntil > this.#now(); }
   begin() { this.#phase = 'scanning'; this.#seen.clear(); this.#comments.clear(); this.#lastProgress = this.#now(); }
   fail() { this.#phase = 'error'; }
-  recordSweep(metrics: SweepMetrics) { this.#sweep = { ...metrics }; }
+  #replyBacklog = false;
+  recordSweep(metrics: SweepMetrics, replyBacklog = false) {
+    this.#sweep = { ...metrics };
+    this.#replyBacklog = replyBacklog;
+  }
   get hasBacklog() {
-    return !!this.#sweep?.deferredDiscussions ||
+    return this.#replyBacklog || !!this.#sweep?.deferredDiscussions ||
       Array.from(this.#chats.values()).some(chat => chat.state === 'lagging' || chat.state === 'checking');
   }
 

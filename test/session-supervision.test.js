@@ -133,3 +133,15 @@ test('RPC metrics exclude local rejections and queued time and expire by minute'
   now = 86400000;
   assert.equal(rpc.summary().day, 0);
 });
+
+test('a long outage cannot starve later accounts when reconnect slots are busy', async () => {
+  let now = 0;
+  const supervisor = new SessionSupervisor({ ...config, concurrency: 1 }, () => now);
+  for (const name of ['first', 'second', 'third']) await assert.rejects(supervisor.connect(name, fail));
+  const attempts = [];
+  for (let i = 0; i < 3; i++) {
+    now += 60;
+    await supervisor.tick(async name => { attempts.push(name); await fail(); }, assert.fail);
+  }
+  assert.deepEqual(attempts, ['first', 'second', 'third']);
+});

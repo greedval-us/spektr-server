@@ -45,9 +45,12 @@ export class SessionSupervisor {
   async tick(connect: Connect, probe: Probe) {
     if (this.#stopped) return;
     const jobs = [];
-    for (const [name, state] of this.#accounts) {
+    // Slow reconnects can occupy every slot beyond another account's deadline.
+    const now = this.#now();
+    const ready = [...this.#accounts].filter(([name, state]) => state.due <= now && !this.#jobs.has(name));
+    for (const [name, state] of ready.sort((a, b) => a[1].due - b[1].due)) {
       if (this.#jobs.size >= this.#config.concurrency) break;
-      if (this.#jobs.has(name) || state.due > this.#now()) continue;
+      if (this.#accounts.get(name) !== state || state.due > now || this.#jobs.has(name)) continue;
       const job = this.#check(name, state, connect, probe).finally(() => this.#jobs.delete(name));
       this.#jobs.set(name, job);
       jobs.push(job);

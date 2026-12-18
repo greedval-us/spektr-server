@@ -1,6 +1,7 @@
 import type { Pool } from 'pg';
 import { transaction } from '../../db/pool.js';
 import { failure } from '../../errors.js';
+import { replyPageSize } from '../../config/telegram.js';
 import { sourcePageSize } from './ports.ts';
 import type { Command, Setting, Source, SourceStore } from './ports.ts';
 
@@ -24,10 +25,18 @@ export class PostgresSources implements SourceStore {
       WHERE $1='' OR strpos(lower(concat_ws(' ',m.account,m.title,m.username,m.chat_id)), lower($1)) > 0
     ), page AS (
       SELECT * FROM filtered ORDER BY account, chat_id LIMIT $3 OFFSET $2
+    ), reasons AS (
+      SELECT telegram_user_id, chat_id, last_reason, count(*) AS entries,
+        count(retry_at) AS pending, count(*) FILTER (WHERE retry_at <= now()) AS due,
+        count(*) FILTER (WHERE attempts >= 8 AND retry_at IS NOT NULL) AS recovering,
+        min(retry_at) FILTER (WHERE retry_at > now()) AS next_at
+      FROM telegram_deferred_replies GROUP BY telegram_user_id, chat_id, last_reason
     ), replies AS (
-      SELECT telegram_user_id, chat_id, count(retry_at)::int AS pending,
-        count(*) FILTER (WHERE retry_at IS NULL)::int AS exhausted
-      FROM telegram_deferred_replies GROUP BY telegram_user_id, chat_id
+      SELECT telegram_user_id, chat_id, sum(pending)::int AS pending, sum(entries-pending)::int AS exhausted,
+        sum(due)::int AS due, sum(recovering)::int AS recovering,
+        to_char(min(next_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS next_at,
+        jsonb_object_agg(last_reason,entries) AS reasons
+      FROM reasons GROUP BY telegram_user_id, chat_id
     )
     SELECT m.account AS "accountName", m.telegram_user_id::text AS "userId", m.chat_id::text AS "chatId",
       coalesce(o.mode, 'all') AS mode, coalesce(o.ignore_edits,false) AS "ignoreEdits",
@@ -41,6 +50,8 @@ export class PostgresSources implements SourceStore {
             WHERE dc.telegram_user_id=m.telegram_user_id AND dc.channel_id=m.chat_id)
           AND other.collection_id<>p.collection_id) AS conflict,
       CASE WHEN page.account IS NULL THEN '' ELSE coalesce(p.name,'') END AS scenario,
+      coalesce(counts.due,0) AS "dueReplies", coalesce(counts.recovering,0) AS recovering,
+      coalesce(counts.next_at,'') AS "nextReplyAt", coalesce(counts.reasons,'{}') AS "replyReasons",
       coalesce(counts.pending,0) AS pending, coalesce(counts.exhausted,0) AS exhausted, coalesce(h.cursor::text,'') AS "historyCursor"
       FROM filtered m
       LEFT JOIN page USING (account, chat_id, telegram_user_id)
@@ -71,8 +82,18 @@ export class PostgresSources implements SourceStore {
       }
       if (action === 'check') return;
       if (action === 'retry') {
-        await db.query(`UPDATE telegram_deferred_replies SET revision=DEFAULT, attempts=0, retry_at=now()
-          WHERE telegram_user_id=$1 AND chat_id=$2`, [userId, chatId]);
+        // The membership lock serializes operators. A pending manual pass owns
+        // this source until the reader settles its last item, even across restarts.
+        await db.query(`WITH batch AS (
+          SELECT message_id, revision, (row_number() OVER (ORDER BY message_id)-1)/$3::bigint AS slot
+          FROM telegram_deferred_replies
+          WHERE telegram_user_id=$1 AND chat_id=$2 AND retry_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM telegram_deferred_replies
+              WHERE telegram_user_id=$1 AND chat_id=$2 AND attempts>=8 AND retry_at IS NOT NULL)
+        )
+        UPDATE telegram_deferred_replies q SET revision=DEFAULT, retry_at=now()+batch.slot*interval '1 minute'
+        FROM batch WHERE q.telegram_user_id=$1 AND q.chat_id=$2 AND q.message_id=batch.message_id
+          AND q.revision=batch.revision AND q.retry_at IS NULL`, [userId, chatId, replyPageSize]);
         return;
       }
       if (action === 'edits_on' || action === 'edits_off') {

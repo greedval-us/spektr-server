@@ -266,6 +266,10 @@ message SourceMonitor {
   bool conflict = 14;
   bool ignore_edits = 15;
   string history_cursor = 16;
+  uint32 due_replies = 17;
+  uint32 recovering = 18;
+  string next_reply_at = 19;
+  map<string, uint32> reply_reasons = 20;
 }
 
 message MonitorPage {
