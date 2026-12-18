@@ -140,6 +140,28 @@ test('replay batches member messages by chat and resolves each id separately', a
   assert.deepEqual(settled, [[11, true], [12, 'missing'], [13, true]]);
 });
 
+test('a failed root lookup is shared by 48 replies and retried on the next sweep', async () => {
+  const due = Array.from({ length: 48 }, (_, i) => ({ chatId, messageId: 100 + i }));
+  const settled = [];
+  let calls = 0;
+  const options = { userId: '7', readable: new Map([[chatId, entity]]), canRead: () => true, due,
+    requestsFor: () => ({ request: fn => fn() }),
+    client: { async getMessages(_, { ids }) {
+      calls++;
+      if (calls === 2) throw new Error('TIMEOUT');
+      return ids.map(id => new Api.Message({ id, peerId, date: 42,
+        ...(id >= 100 && { replyTo: new Api.MessageReplyHeader({ replyToMsgId: id - 90 }) }) }));
+    } },
+    processMessage: async (msg, _, load) => { await load(msg.id - 90); },
+    store: { deferred: { settle: async (_, item, result) => settled.push(result) } } };
+  await retryReplies(options);
+  assert.equal(calls, 2);
+  assert.deepEqual(settled, Array(48).fill('transient'));
+  await retryReplies(options);
+  assert.equal(calls, 4);
+  assert.deepEqual(settled.slice(48), Array(48).fill(true));
+});
+
 test('one transport timeout postpones a shared batch without spending any reply attempts', async () => {
   const settled = [];
   let calls = 0;
