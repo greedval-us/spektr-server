@@ -120,6 +120,60 @@ test('a deferred edit and new history share a membership check only within one s
   assert.equal(f.calls.filter(r => r instanceof Api.messages.GetFullChat).length, 2);
 });
 
+test('an unread archive cannot expand the monitoring window, even with a stale saved cursor', async () => {
+  const id = utils.getPeerId(channel);
+  const old = Date.UTC(2024, 0, 1) / 1000;
+  const start = Date.UTC(2026, 0, 1) / 1000;
+  for (const cursor of [undefined, 1]) {
+    const { cursors, scanOptions } = durable(start);
+    if (cursor) cursors.set(id + ':0', cursor);
+    const f = fixture({ chats: [channel], rows: [row(channel, 0, 4)], scanOptions,
+      messages: [msg(channel, 1, old), msg(channel, 2, start - 1), msg(channel, 3, start), msg(channel, 4, start + 1)] });
+    await f.scan(f.options);
+    assert.deepEqual(f.saved, [[id, 3], [id, 4]]);
+    assert.equal(cursors.get(id + ':0'), 4);
+  }
+});
+
+test('an entirely old unread archive takes one seek and no page replay', async () => {
+  const { cursors, scanOptions } = durable(5000);
+  const messages = Array.from({ length: 2000 }, (_, i) => msg(channel, i + 1, 500 + i));
+  const seeks = [];
+  const f = fixture({ chats: [channel], rows: [row(channel, 0, messages.length)], scanOptions, messages,
+    intercept(request) {
+      // Teleproto mutates the offset after receiving a page.
+      if (request instanceof Api.messages.GetHistory) seeks.push(request.offsetDate);
+    } });
+  await f.scan(f.options);
+  await f.scan(f.options);
+  assert.deepEqual(f.saved, []);
+  assert.equal(cursors.get(utils.getPeerId(channel) + ':0'), messages.length);
+  assert.deepEqual(seeks, [5000]);
+  assert.deepEqual(f.reads, []);
+});
+
+test('group activation overrides the older session boundary and applies to deferred edits', async () => {
+  const { scanOptions } = durable(20);
+  const store = scanOptions.historyStore;
+  const snapshot = store.snapshot;
+  store.snapshot = async (...args) => ({ ...await snapshot(...args), starts: new Map([['-12', 30]]) });
+  const outcomes = [];
+  store.deferred = {
+    due: async () => [{ chatId: '-12', messageId: 7, edited: true }],
+    settle: async (_, item, result) => outcomes.push(result),
+  };
+  const f = fixture({ chats: [group], rows: [row(group, 0, 10)], scanOptions,
+    messages: [msg(group, 9, 29), msg(group, 10, 30)],
+    intercept(request) {
+      if (request instanceof Api.messages.GetMessages) {
+        return new Api.messages.Messages({ messages: [msg(group, 7, 22)], users: [self], chats: [group] });
+      }
+    } });
+  await f.scan(f.options);
+  assert.deepEqual(f.saved, [['-12', 10]]);
+  assert.deepEqual(outcomes, ['before_join']);
+});
+
 test('local progress survives restart, a phone reading ahead, and a partial write failure', async () => {
   const { cursors, scanOptions } = durable(502);
   const id = utils.getPeerId(channel);
@@ -752,4 +806,21 @@ test('history resumes from the committed page after an offline interval and a ph
   await restored.scan(restored.options);
   assert.deepEqual([...f.saved, ...restored.saved].map(([, n]) => n), messages.map(m => m.id));
   assert.equal(cursors.get(id + ':0'), 106);
+});
+
+test('one paced dialog timeout retry per sweep, without replaying a flood wait', async () => {
+  for (const mode of ['recover', 'timeout', 'rpc', 'socket', 'flood']) {
+    let attempts = 0;
+    const f = fixture({ rows: [], chats: [], intercept(request) {
+      if (!(request instanceof Api.messages.GetDialogs)) return;
+      attempts++;
+      if (mode === 'flood') throw { errorMessage: 'FLOOD_WAIT_120' };
+      if (attempts === 1 && mode === 'rpc') throw { errorMessage: 'TIMEOUT', code: 500 };
+      if (attempts === 1 && mode === 'socket') throw Object.assign(Error(), { code: 'ETIMEDOUT' });
+      if (mode === 'timeout' || attempts === 1) throw Object.assign(Error(), { name: 'TimeoutError' });
+    } });
+    if (['recover', 'rpc', 'socket'].includes(mode)) await f.scan(f.options);
+    else await assert.rejects(f.scan(f.options));
+    assert.equal(attempts, mode === 'flood' ? 1 : 2);
+  }
 });

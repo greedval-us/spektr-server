@@ -20,12 +20,12 @@ export async function insertPendingBatch(pool: Pool, entries: BatchEntry[], canc
   try {
     return await transaction(pool, async client => {
       if (cancelled()) throw failure('CANCELLED');
-      const { rows } = await client.query<ParsedReference & { id: string }>(`
+      const { rows } = await client.query<ParsedReference & { id: string; existing: boolean }>(`
         INSERT INTO telegram_join_targets (target_kind, target_value)
         SELECT kind, value FROM jsonb_to_recordset($1::jsonb) AS input(kind text, value text, ordinal int)
         ORDER BY ordinal
         ON CONFLICT (target_kind, target_value) DO UPDATE SET target_value = EXCLUDED.target_value
-        RETURNING id, target_kind AS kind, target_value AS value`, [JSON.stringify(entries)]);
+        RETURNING id, (xmax <> 0) AS existing, target_kind AS kind, target_value AS value`, [JSON.stringify(entries)]);
       const { rows: conflicts } = await client.query<ParsedReference>(`
         SELECT t.target_kind AS kind, t.target_value AS value
         FROM telegram_join_targets t WHERE t.id = ANY($1::bigint[]) AND (

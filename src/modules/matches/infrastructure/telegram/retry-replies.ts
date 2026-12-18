@@ -1,9 +1,14 @@
 import type { Api } from 'teleproto';
-import type { HistoryStore, PendingReply, ReplyOutcome, Snapshot } from '../../ports/history.ts';
+import type { HistoryStore, PendingReply, ReplyOutcome, RootFailure, Snapshot } from '../../ports/history.ts';
 import type { MessageReader, ProcessMessage } from './types.ts';
 import type { Invoke } from '../../../../telegram/types.ts';
 import { visitorHistory, previewActive, visitorAccessDenied } from './visitor-history.ts';
+import { latestReplies } from '../../domain/reply-revisions.ts';
+import { excludesCapture } from './message-dto.js';
+import { monitoringStart } from '../../domain/history-position.ts';
 import { paused } from './history-access.ts';
+import { ReplyInspection } from './reply-check.ts';
+import { MemberReplyContext } from './member-reply-context.ts';
 import { ReplyBatches } from './reply-batches.ts';
 import { SweepMemberships } from './sweep-memberships.ts';
 import { safeError } from '../../../../telegram/group-errors.js';
@@ -19,13 +24,15 @@ type RetryOptions = Pick<MessageReader, 'client'> & {
 
 export async function retryReplies(options: RetryOptions) {
   const { store, account, userId, snapshot, readable, canRead, processMessage } = options;
-  const due = options.due ?? await store.deferred.due(userId);
+  const due = latestReplies(options.due ?? await store.deferred.due(userId));
+  const context = new MemberReplyContext(readable, canRead);
   const batches = new ReplyBatches(options.client, due);
   const memberships = options.memberships ?? new SweepMemberships();
   for (const item of due) {
     options.check?.();
     const { chatId, messageId } = item;
-    const settle = (resolved: ReplyOutcome) => store.deferred.settle(userId, item, resolved);
+    const check = new ReplyInspection();
+    const settle = (resolved: ReplyOutcome) => store.deferred.settle(userId, item, resolved, check);
     try {
       let expires: number | undefined;
       const guard = () => {
@@ -42,8 +49,9 @@ export async function retryReplies(options: RetryOptions) {
       const entity = member ?? visitor?.entity;
       if (!entity) { await settle('access'); continue; }
       expires = visitor?.expires;
-      const since = visitor ? visitor.joinedAt : await memberships.since(entity, invoke);
-      if (since == null) { await settle('access'); continue; }
+      const joined = visitor ? visitor.joinedAt : await memberships.since(entity, invoke);
+      if (joined == null) { await settle('access'); continue; }
+      const since = Math.max(joined, monitoringStart(snapshot, chatId));
       const allowed = async () => {
         guard();
         const eligible = !target || await store.eligible(account, userId, target);
@@ -51,26 +59,59 @@ export async function retryReplies(options: RetryOptions) {
         return eligible;
       };
       if (!await allowed()) throw paused;
+      check.start('message', 'message_missing');
       const page = await batches.page(entity, request, since, Boolean(visitor));
+      let reason: RootFailure | undefined;
       const get = async (id: number) => {
         if (!await allowed()) throw paused;
-        const message = await (id === messageId ? page.message(id) : page.root(id));
+        if (id === messageId) return page.message(id);
+        check.start('root');
+        check.rootId = id;
+        let message = await page.root(id);
+        if (!message) {
+          if (!await allowed()) throw paused;
+          if (check.parentId === id) check.start('parent');
+          message = await page.parent(id);
+        }
+        check.root(id, chatId, message);
+        reason = !message ? 'root_missing' : excludesCapture(message) ? 'root_restricted' : 'root_unverified';
         if (!await allowed()) throw paused;
         return message;
       };
       const message = await get(messageId);
       if (!message || message.date < since) { await settle(message ? 'before_join' : 'missing'); continue; }
+      check.message(message);
+      if (member) get.recover = async (id: number) => {
+        const root = await get(id);
+        const origin = await context.recover(member, message, id, root, check, sourceId =>
+          options.requestsFor(() => {
+            guard();
+            if (!canRead(sourceId)) throw paused;
+          }, sourceId).invoke);
+        guard();
+        return origin;
+      };
       let resolved = true;
       await processMessage(message, undefined, get, visitor ? chatId : undefined, async () => { resolved = false; }, item);
       options.check?.();
-      await settle(await allowed() ? resolved : null);
+      const outcome = resolved ? true : reason ?? 'root_unverified';
+      if (!await allowed()) throw paused;
+      await settle(outcome);
     } catch (error) {
+      check.failed(error, error === paused ? 'paused' : visitorAccessDenied(error) ? 'denied' : 'failed');
       if (error === paused) await settle(null);
       else if (visitorAccessDenied(error)) await settle('access');
       else {
         options.check?.();
         const failure = safeError(error);
-        if (failure.code === 'RESOURCE_EXHAUSTED') throw error;
+        if (failure.code === 'RESOURCE_EXHAUSTED') {
+          check.result = 'limited';
+          // A diagnostic write must never mask Telegram's account-wide backoff.
+          await store.deferred.recordLimit?.(userId, item, check).catch(() => {});
+          throw error;
+        }
+        if (failure.retryable) check.result = failure.code === 'DEADLINE_EXCEEDED' || check.rpc === 'TIMEOUT' ? 'timeout' : 'temporary';
+        if (failure.code === 'PERMISSION_DENIED') check.result = 'denied';
         // A failed batch RPC says nothing about the individual replies.
         await settle(failure.retryable ? 'transient' : failure.code === 'PERMISSION_DENIED' ? 'access' : 'request_failed');
         options.failed?.(chatId, failure.retryable);

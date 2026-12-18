@@ -36,28 +36,36 @@ export function removalSelection(request: RemoveRequest): Removal {
   return { accountName, chatId, expectedUserId: positiveId(expectedUserId) };
 }
 
+type AddRequest = { reference: string; refreshMemberships?: boolean };
+type ImportResult = { item: Target; existing: boolean };
+
 export function createTargetCommands(repository: TargetCommands, directory: MembershipDirectory) {
-  async function add({ reference, refreshMemberships = false }: { reference: string; refreshMemberships?: boolean }): Promise<Target> {
+  async function save({ reference, refreshMemberships = false }: AddRequest): Promise<ImportResult> {
     return repository.import(parseTargetReference(reference), async (store, row) => {
+      if (row.existing && row.status !== targetStatus.left) return { item: target(row), existing: true };
       const online = directory.online();
       const ready = directory.ready(online, refreshMemberships);
       if (isCovered(row.status) || row.status === targetStatus.left) {
         if (row.status !== targetStatus.left && !ready && online.some(session => session.accountName === row.account)) {
           await store.requestRecheck(row.id);
-          return target(row);
+          return { item: target(row), existing: true };
         }
         row = await store.reopen(row);
       }
-      if (!ready || row.status !== targetStatus.pending) return target(row);
+      if (!ready || row.status !== targetStatus.pending) return { item: target(row), existing: false };
       const sessionNames = await directory.savedAndOnline(online);
       const covered = await store.cover(row, { sessionNames });
       if (covered && await store.cancelRemovedAlias(covered, covered.chat_id)) throw failure('FAILED_PRECONDITION');
-      return target(covered ?? row);
+      return { item: target(covered ?? row), existing: false };
     });
   }
 
   return {
-    add,
+    async importOne(input: AddRequest) {
+      const { item, existing } = await save(input);
+      return { id: item.id, existing };
+    },
+    async add(input: AddRequest) { return (await save(input)).item; },
     async remove(input: RemoveRequest = {}) { return repository.remove(removalSelection(input)); },
     async retry({ id }: { id?: string } = {}) { return target(await repository.retry(positiveId(id))); },
   };

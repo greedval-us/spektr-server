@@ -27,7 +27,7 @@ function replacement(request: SaveRuleRequest__Output, metadata: grpc.Metadata) 
 
 type CatalogHandlers = Pick<ServiceHandlers, 'listPriorities' | 'listRules' | 'streamRules' | 'saveRule' | 'replaceRule' |
   'importRules' | 'deleteRule' | 'saveCollection' | 'deleteCollection' | 'listCaptureScenarios' |
-  'streamCaptureScenarios' | 'saveCaptureScenario' | 'deleteCaptureScenario' | 'getChatCapture' | 'setChatCapture' | 'listMonitoring' | 'controlSource'>;
+  'streamCaptureScenarios' | 'saveCaptureScenario' | 'deleteCaptureScenario' | 'getChatCapture' | 'setChatCapture' | 'listMonitoring' | 'listDeferredReplies' | 'controlSource'>;
 
 export function catalogHandlers({ ruleCatalog, capture, monitoring }: Handlers, secured: Secured,
   authorize: Authorize, service: TelegramSessionsDefinition): CatalogHandlers {
@@ -53,6 +53,8 @@ export function catalogHandlers({ ruleCatalog, capture, monitoring }: Handlers, 
     }),
     deleteCaptureScenario: secured(({ id = '', version = '' }) => capture.remove({ id, version })),
     listMonitoring: secured(({ search = '', offset = 0 }) => monitoring.list(search, offset)),
+    listDeferredReplies: secured(({ accountName = '', userId = '', chatId = '', afterId = 0 }) =>
+      monitoring.deferred({ accountName, userId, chatId }, afterId)),
     controlSource: secured(({ accountName = '', userId = '', chatId = '', action = '', revision = '' }) =>
       monitoring.control({ accountName, userId, chatId, action, revision })),
     getChatCapture: secured(({ accountName = '', userId = '', chatIds = [] }) =>

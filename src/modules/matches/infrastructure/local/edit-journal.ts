@@ -68,11 +68,12 @@ export class LocalEditJournal implements EditJournal {
     });
   }
 
-  async record(userId: string, { chatId, messageId, editPts }: Reply, ready: boolean) {
+  async record(userId: string, { chatId, messageId, editPts, parentId, rootId }: Reply, ready: boolean) {
     if (!isPositiveId(userId) || !isNegativeId(chatId) || !isTelegramMessageId(messageId) ||
-        (editPts != null && !isTelegramMessageId(editPts))) throw Error('Invalid edit coordinates');
+        [editPts, parentId, rootId].some(id => id != null && !isTelegramMessageId(id))) throw Error('Invalid edit coordinates');
     const token = randomUUID();
-    await this.#send({ op: 'record', token, userId, chatId, messageId, pts: editPts ?? null, ready });
+    await this.#send({ op: 'record', token, userId, chatId, messageId, pts: editPts ?? null,
+      parentId: parentId ?? null, rootId: rootId ?? null, ready });
     return token;
   }
 

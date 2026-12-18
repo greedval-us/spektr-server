@@ -194,7 +194,7 @@ test('a failed root lookup queues a live edit exactly once', async () => {
   const handler = createMessageHandler({ onMessage: assert.fail, shouldRead: () => true, isStopping: () => false,
     deferred: { enqueue: async (...args) => queued.push(args) } });
   await handler.receive(entry, { message: reply(), edited: true });
-  assert.deepEqual(queued, [['1', { chatId: groupId, messageId: 61, edited: true }]]);
+  assert.deepEqual(queued, [['1', { chatId: groupId, messageId: 61, parentId: 40, rootId: 40, edited: true }]]);
 });
 
 test('a busy account leaves capacity for another account', async () => {
@@ -254,7 +254,7 @@ test('write pressure bypasses live root lookups, retains edit coordinates and re
   await handler.drain();
   assert.deepEqual(calls, []);
   assert.equal(wakes, 2);
-  assert.deepEqual(queued, [['1', { chatId: groupId, messageId: 62, edited: true, editPts: 90 }]]);
+  assert.deepEqual(queued, [['1', { chatId: groupId, messageId: 62, parentId: 40, rootId: 40, edited: true, editPts: 90 }]]);
   pressure.finish(1, 10, 12, true);
   await handler.receive(entry, { message: reply(63) });
   assert.deepEqual(saved.map(row => row.messageId), ['63']);

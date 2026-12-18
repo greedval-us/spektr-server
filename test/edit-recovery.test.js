@@ -8,7 +8,7 @@ import { LocalEditJournal } from '../src/modules/matches/infrastructure/local/ed
 import { RecoverableReplies } from '../src/modules/matches/application/recoverable-replies.ts';
 
 const user = '9007199254740993';
-const edit = { chatId: '-1001234567890', messageId: 17, edited: true, editPts: 51 };
+const edit = { chatId: '-1001234567890', messageId: 17, parentId: 15, rootId: 8, edited: true, editPts: 51 };
 
 async function fixture(t) {
   const dir = await mkdtemp(join(tmpdir(), 'spektr-edits-'));

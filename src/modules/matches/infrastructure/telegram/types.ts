@@ -1,3 +1,4 @@
+import type { MonitoringWindow } from '../../domain/history-position.ts';
 import type { SweepBudget } from '../../domain/sweep-budget.ts';
 import type { ReadPressure } from '../../application/write-load.ts';
 import type { IdleChecks } from '../../domain/idle-checks.ts';
@@ -5,13 +6,16 @@ import type { Api } from 'teleproto';
 import type { SessionHealth } from '../../../sessions/domain/session-health.ts';
 import type { Invoke, RuntimeEntry, TelegramConnection } from '../../../../telegram/types.ts';
 import type { Discussion, IncomingMessage } from '../../domain/message.ts';
-import type { DiscussionKey, DiscussionState, DiscussionStore, Edit, HistoryStore, Snapshot, UnreadWaitStore, Visitor } from '../../ports/history.ts';
+import type { DiscussionKey, DiscussionState, DiscussionStore, Edit, HistoryStore, ReplyIds, Snapshot, UnreadWaitStore, Visitor } from '../../ports/history.ts';
 import type { createDiscussionUpdates } from './discussion-updates.js';
 import type { SweepMemberships } from './sweep-memberships.ts';
 import type { DiscussionPost } from './discussion-post.ts';
 
-export type MessageEntry = RuntimeEntry & { discussions?: ReturnType<typeof createDiscussionUpdates>; idleChecks?: IdleChecks };
-export type LoadRoot = (id: number) => Promise<Api.Message | undefined>;
+export type MessageEntry = RuntimeEntry & { monitoring?: MonitoringWindow; discussions?: ReturnType<typeof createDiscussionUpdates>; idleChecks?: IdleChecks };
+export type LoadRoot = {
+  (id: number): Promise<Api.Message | undefined>;
+  recover?(id: number): Promise<Discussion | null | undefined>;
+};
 export type FetchRoots = (ids: number[]) => Promise<readonly (Api.Message | null | undefined)[]>;
 export type VerifyPost = (postId: number, rootId: number) => Promise<boolean>;
 export type ProcessMessage = (message: Api.Message, origin?: Discussion, loadRoot?: LoadRoot, visitorId?: string, defer?: () => Promise<void>, edit?: Edit) => Promise<void>;
@@ -44,6 +48,7 @@ type UpdateHooks = {
   rememberRestrictedThread?: ((origin: Discussion) => void) | undefined;
 };
 export type HistoryOptions = UpdateHooks & {
+  onWindow?(window: MonitoringWindow): void;
   idleChecks?: IdleChecks;
   health?: SessionHealth | undefined;
   account?: string;
@@ -80,7 +85,7 @@ export type ReadOptions = MessageReader & {
   snapshot?: Snapshot | undefined;
   advance?: ((topic: number, cursor: number) => Promise<void>) | undefined;
   eligible?: (() => Promise<boolean>) | undefined;
-  defer?: ((id: number) => Promise<void>) | undefined;
+  defer?: ((id: number, ids: ReplyIds) => Promise<void>) | undefined;
   stalled?: () => void;
   unavailable?: () => void;
 };

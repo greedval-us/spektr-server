@@ -18,12 +18,18 @@ export async function recoverJoinedReplies(db: PoolClient, account: string, user
     LEFT JOIN telegram_source_modes o ON o.account=a.account AND o.telegram_user_id=q.telegram_user_id AND o.chat_id=q.chat_id
     LEFT JOIN chat_capture_settings c ON c.account=a.account AND c.telegram_user_id=q.telegram_user_id AND c.chat_id=q.chat_id
     WHERE q.telegram_user_id=$2 AND q.chat_id=ANY($3::bigint[])
-      AND q.retry_at IS NULL AND q.attempts>=8 AND q.last_reason<>'before_join'
+      AND q.last_reason<>'before_join'
+      AND ((q.retry_at IS NULL AND q.attempts>=8)
+        OR (q.attempts<8 AND q.last_reason IN ('unknown','unresolved','access','missing',
+          'root_missing','root_restricted','root_unverified','queued')
+          AND EXISTS (SELECT 1 FROM telegram_join_targets t
+            WHERE t.account=a.account AND t.chat_id=q.chat_id
+              AND t.status IN ('awaiting_approval','joined','already_member'))))
       AND NOT coalesce(c.paused,false) AND coalesce(o.mode,'all')<>'off' AND ${clearance}
   )
-  UPDATE telegram_deferred_replies q SET revision=DEFAULT,
+  UPDATE telegram_deferred_replies q SET revision=DEFAULT, review_pending=false,
     retry_at=clock.first_slot+batch.slot*interval '1 minute'
   FROM batch,clock WHERE q.telegram_user_id=$2 AND q.chat_id=batch.chat_id
-    AND q.message_id=batch.message_id AND q.revision=batch.revision AND q.retry_at IS NULL`,
+    AND q.message_id=batch.message_id AND q.revision=batch.revision`,
   [account, userId, joined, replyPageSize]);
 }

@@ -35,10 +35,10 @@ export function createTargetService({ pool, monitor, isReadyForAssignment = () =
     },
   };
   const repository = new PostgresTargets(pool, joinAttemptIntervalSeconds);
-  const commands = createTargetCommands(repository, directory);
+  const { importOne, ...commands } = createTargetCommands(repository, directory);
   const { join } = new JoinCoordinator(repository, telegramGateway(monitor), directory);
   const batch = new TargetBatchImporter({
-    add: commands.add,
+    add: importOne,
     insertPending: repository.insertPending,
     refresh: force => directory.ready(directory.online(), force),
   });

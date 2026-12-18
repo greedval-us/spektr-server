@@ -7,7 +7,12 @@ export type Source = Setting & {
   historyCursor: string; conflict: boolean; title: string; paused: boolean; scenario: string; pending: number; exhausted: number;
 };
 export type Command = Identity & { revision: string; action: string };
+export type DeferredInfo = {
+  messageId: number; parentId: number; rootId: number; edited: boolean; attempts: number;
+  reason: string; stage: string; result: string; rpc: string; checkedAt: string; retryAt: string;
+};
 export interface SourceStore {
+  deferred(identity: Identity, afterId: number): Promise<{ items: DeferredInfo[]; hasMore: boolean }>;
   list(search: string, offset: number): Promise<Source[]>;
   settings(): Promise<Setting[]>;
   change(input: Command): Promise<void>;

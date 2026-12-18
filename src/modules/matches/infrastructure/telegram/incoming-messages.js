@@ -2,6 +2,8 @@
 /** @import { MessageEntry, MessageHandlerOptions, LoadRoot, FetchRoots } from './types.ts' */
 /** @import { Discussion, IncomingMessage } from '../../domain/message.ts' */
 /** @import { Edit, Reply } from '../../ports/history.ts' */
+import { replyIds } from './reply-check.ts';
+import { monitoringStart } from '../../domain/history-position.ts';
 import { LiveDeliveries } from '../../application/live-deliveries.ts';
 import { telegramConfig } from '../../../../config/telegram.js';
 import { logEvent } from '../../../../shared/logger.ts';
@@ -92,7 +94,7 @@ export function createMessageHandler({ historyEnabled = false, deferred, pressur
     /** @param {string} id */
     const allowed = id => canReadChat(entry.name, entry.userId ?? '', id);
     const enabled = () => !isStopping() && !entry.closing && shouldRead() && allowed(chatId);
-    if (!enabled() || excludesCapture(message)) return;
+    if (!enabled() || excludesCapture(message) || message.date < monitoringStart(entry.monitoring, chatId)) return;
     if (visitorId) {
       if (visitorId !== chatId || (message.chat && 'bannedRights' in message.chat && message.chat.bannedRights?.viewMessages)) return;
     } else if (!discussion && !readableInGroup(message)) return;
@@ -108,6 +110,7 @@ export function createMessageHandler({ historyEnabled = false, deferred, pressur
     }
     if (entry.discussions?.isProtectedSource(discussion)) return;
     if (discussion && (chatId !== discussion.discussionChatId || !allowed(discussion.channelId))) return;
+    if (discussion && message.date < monitoringStart(entry.monitoring, discussion.channelId)) return;
     if (discussion && !visitorId) entry.discussions?.rememberThread(discussion);
     const incoming = withOrigin(entry, message, chatId, discussion);
     if (edit?.edited) {
@@ -142,6 +145,7 @@ export function createMessageHandler({ historyEnabled = false, deferred, pressur
     if (!await entry.verified.promise) return;
     entry.health?.message();
     const userId = entry.userId;
+    if (message.date < monitoringStart(entry.monitoring, item.chatId)) return;
     if (!item.edited || !deferred || !userId) return {};
     if (!shouldRead() || !canReadChat(entry.name, userId, item.chatId) || !readableInGroup(message)) return;
     return { userId, receipt: await deferred.beginEdit?.(userId, item) };
@@ -174,6 +178,7 @@ export function createMessageHandler({ historyEnabled = false, deferred, pressur
     if (isStopping() || entry.closing || !isGroupMessage(message) || excludesCapture(message)) return;
     try {
       const chatId = utils.getPeerId(message.peerId);
+      if (message.date < monitoringStart(entry.monitoring, chatId)) return;
       if (deliveries.busy(entry) || pressure?.paused) {
         // New messages can be recovered from the cursor. Edits need a durable marker.
         if (!edit.edited && (entry.reader || historyEnabled)) {
@@ -182,13 +187,13 @@ export function createMessageHandler({ historyEnabled = false, deferred, pressur
           return;
         }
         if (edit.edited && deferred) {
-          const saved = deliveries.track(deferOverflow(entry, { chatId, messageId: message.id, ...edit }));
+          const saved = deliveries.track(deferOverflow(entry, { chatId, messageId: message.id, ...replyIds(message), ...edit }));
           if (deferred.beginEdit) await saved;
           else void saved.catch(error => failed(entry, error));
           return;
         }
       }
-      const item = { chatId, messageId: message.id, ...edit };
+      const item = { chatId, messageId: message.id, ...replyIds(message), ...edit };
       await deliveries.run(entry, chatId + ':' + message.id, prepare(entry, message, item),
         prepared => deliver(entry, message, item, prepared));
     } catch (error) {

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
 import { PostgresSources } from '../src/modules/monitoring/postgres.ts';
+import { createHistoryStore } from '../src/modules/matches/infrastructure/postgres/history-store.ts';
 import { DeferredReplies } from '../src/modules/matches/infrastructure/postgres/deferred-replies.ts';
 
 const url = process.env.TEST_DATABASE_URL;
@@ -65,4 +66,77 @@ test('membership confirms only its own waiting queues and schedules one paced re
     WHERE attempts=8 AND retry_at IS NOT NULL GROUP BY telegram_user_id,retry_at`);
   assert.equal(Math.max(...slots.rows.map(r => r.n)),12);
   assert.deepEqual(await untouched(),original);
+});
+
+test('approval freezes preview and in-flight retries, then resumes the same 394 markers once', { skip: !url }, async t => {
+  const schema = 'approval_' + randomUUID().replaceAll('-', '');
+  const admin = createPool(url);
+  const scoped = new URL(url);
+  scoped.searchParams.set('options', '-c search_path=' + schema);
+  const pool = createPool(scoped.href);
+  t.after(async () => {
+    await pool.end();
+    await admin.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE');
+    await admin.end();
+  });
+  await admin.query('CREATE SCHEMA ' + schema);
+  await migrate(pool);
+  const history = createHistoryStore(pool);
+  const queue = history.deferred;
+  const members = createMembershipStore(pool);
+  const chats = new Set(['-42']);
+  await pool.query(`
+    INSERT INTO telegram_accounts(account,telegram_user_id) VALUES ('waiting',7);
+    INSERT INTO telegram_join_targets(account,chat_id,target_kind,target_value,status)
+      VALUES ('waiting',-42,'username','public_test','failed');
+    INSERT INTO telegram_deferred_replies(telegram_user_id,chat_id,message_id,attempts,retry_at,last_reason,review_pending)
+      SELECT 7,-42,n,CASE WHEN n<=328 THEN 8 ELSE 7 END,
+        CASE WHEN n=394 THEN now() WHEN n>328 THEN now()+interval '4 hours' END,
+        CASE WHEN n<=332 THEN 'unknown' ELSE 'unresolved' END,n<=328 FROM generate_series(1,394) n`);
+  const [preview] = (await history.snapshot('waiting','7',1)).visitors;
+  const [stale] = await queue.due('7');
+  assert.equal(stale.messageId,394);
+  await pool.query("UPDATE telegram_join_targets SET status='awaiting_approval', approval_requested_at=now()");
+  assert.deepEqual((await history.snapshot('waiting','7',1)).visitors, []);
+  assert.equal(await history.eligible('waiting','7',preview),false);
+  const snapshot = async () => (await pool.query('SELECT * FROM telegram_deferred_replies ORDER BY message_id')).rows;
+  const [waiting] = await new PostgresSources(pool).list('',0);
+  assert.equal(waiting.pending,394);
+  assert.equal(waiting.recovering,0);
+  assert.equal(waiting.dueReplies,0);
+  assert.equal(waiting.nextReplyAt,'');
+  const frozen = await snapshot();
+  await queue.settle('7',stale,'access');
+  assert.deepEqual(await queue.due('7',chats,chats,chats),[]);
+  assert.deepEqual(await queue.due('7'),[]);
+  await members.replace('waiting','7',[]);
+  assert.deepEqual(await snapshot(),frozen);
+  const joined = [{ chatId: '-42', title: 'Group', username: '', kind: 'group' }];
+  await members.replace('waiting','7',joined);
+  const resumed = await snapshot();
+  assert.equal(resumed.length,394);
+  assert.ok(resumed.every(item => !item.review_pending && item.retry_at && item.retry_at < new Date(Date.now()+3600000)));
+  const due = await queue.due('7',undefined,undefined,chats);
+  assert.equal(due.length,12);
+  await queue.settle('7',stale,'access');
+  assert.deepEqual(await snapshot(),resumed);
+  for (const row of due) await queue.settle('7',row,true);
+  const remaining = await snapshot();
+  assert.equal(remaining.length,382);
+  await members.replace('waiting','7',joined);
+  assert.deepEqual(await snapshot(),remaining);
+  // Let all remaining slots elapse without waiting for wall-clock time.
+  await pool.query('UPDATE telegram_deferred_replies SET retry_at=now()');
+  const processed = new Set(due.map(row => row.messageId));
+  for (;;) {
+    const batch = await queue.due('7',undefined,undefined,chats);
+    if (!batch.length) break;
+    for (const row of batch) {
+      assert.ok(!processed.has(row.messageId));
+      processed.add(row.messageId);
+      await queue.settle('7',row,true);
+    }
+  }
+  assert.equal(processed.size,394);
+  assert.deepEqual(await snapshot(),[]);
 });

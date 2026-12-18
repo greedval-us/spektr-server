@@ -65,7 +65,9 @@ export function createAccountUpdates({ onMessage, pressure, unreadWaits, discuss
     }
     if (!unreadWaits) return;
     const idleChecks = entry.idleChecks = new IdleChecks(unreadSchedule.idleIntervalsMs);
+    if (historyStore) entry.monitoring = { startedAt: Math.floor(Date.now() / 1000) };
     const scan = createUnreadHistory(client, {
+      onWindow: window => { entry.monitoring = window; },
       account: name, userId, discussionStore, historyStore, health: entry.health, idleChecks,
       commentsEnabled: id => commentsEnabled(name, userId, id),
       canReadChat: chatId => canReadChat(name, userId, chatId),

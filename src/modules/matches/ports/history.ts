@@ -1,17 +1,23 @@
+import type { MonitoringWindow } from '../domain/history-position.ts';
+
 export type Visitor = { id: string; chatId: string; kind: 'username' | 'invite_hash'; value: string; since: number };
-export type Snapshot = { startedAt: number; lastDiscussionId: string | null; lastHistoryChat: string | null; visitors: Visitor[]; cursors: Map<string, number> };
+export type Snapshot = MonitoringWindow & { lastDiscussionId: string | null; lastHistoryChat: string | null; visitors: Visitor[]; cursors: Map<string, number> };
 export type Edit = { edited?: boolean; editPts?: number | undefined };
-export type Reply = Edit & { chatId: string; messageId: number };
+export type ReplyIds = { parentId?: number; rootId?: number };
+export type ReplyCheck = ReplyIds & { stage: string; result: string; rpc?: string };
+export type Reply = Edit & ReplyIds & { chatId: string; messageId: number };
 export type PendingReply = Reply & { revision: string };
 export interface EditReceipt {
   finish(retry: boolean): Promise<void>;
 }
-export type ReplyOutcome = boolean | null | 'transient' | 'access' | 'before_join' | 'missing' | 'request_failed';
+export type RootFailure = 'root_missing' | 'root_restricted' | 'root_unverified';
+export type ReplyOutcome = RootFailure | boolean | null | 'transient' | 'access' | 'before_join' | 'missing' | 'request_failed';
 export interface ReplyQueue {
   beginEdit?(userId: string, item: Reply): Promise<EditReceipt>;
   enqueue(userId: string, item: Reply): Promise<void>;
-  due(userId: string, priority?: ReadonlySet<string>, members?: ReadonlySet<string>): Promise<PendingReply[]>;
-  settle(userId: string, item: PendingReply, resolved: ReplyOutcome): Promise<void>;
+  due(userId: string, priority?: ReadonlySet<string>, members?: ReadonlySet<string>, readable?: ReadonlySet<string>): Promise<PendingReply[]>;
+  recordLimit?(userId: string, item: PendingReply, check: ReplyCheck): Promise<void>;
+  settle(userId: string, item: PendingReply, resolved: ReplyOutcome, check?: ReplyCheck): Promise<void>;
 }
 export interface HistoryStore {
   deferred: ReplyQueue;

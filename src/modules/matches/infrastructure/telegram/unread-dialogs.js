@@ -1,6 +1,7 @@
 // @ts-check
 /** @import { Forum, Unread, DiscussionDialog } from './types.ts' */
 /** @import { Invoke } from '../../../../telegram/types.ts' */
+import { safeError } from '../../../../telegram/group-errors.js';
 import { dialogRange, historyKey } from '../../domain/history-position.ts';
 import { Api, helpers, utils } from 'teleproto';
 import { unreadSchedule } from '../../../../config/telegram.js';
@@ -54,11 +55,18 @@ async function* dialogPages(invoke) {
   /** @type {Set<string>} */
   const seen = new Set();
   let excludePinned = false;
+  let retried = false;
   while (true) {
     // Omitting folderId includes the main list and the archive.
-    const result = await invoke(new Api.messages.GetDialogs({
+    const read = () => invoke(new Api.messages.GetDialogs({
       ...cursor, excludePinned, limit: unreadSchedule.pageSize, hash: helpers.returnBigInt(0),
     }));
+    const result = await read().catch(error => {
+      // Retry only this read, through the same scheduler and sweep budget.
+      if (retried || safeError(error).code !== 'DEADLINE_EXCEEDED') throw error;
+      retried = true;
+      return read();
+    });
     if (!('dialogs' in result) || !result.dialogs.length) return;
     const entities = dialogEntities(result);
     yield { dialogs: result.dialogs, entities };

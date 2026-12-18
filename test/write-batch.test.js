@@ -99,6 +99,6 @@ test('deferred writes coalesce edits while queued but keep an edit received duri
   assert.equal(load.snapshot().committedRows, 2);
   assert.equal(load.paused, false);
   assert.equal(calls.length, 2);
-  assert.deepEqual(calls[0], [['5'], ['-10'], [9], [true], [500]]);
-  assert.deepEqual(calls[1], [['5'], ['-10'], [9], [true], [501]]);
+  assert.deepEqual(calls[0], [['5'], ['-10'], [9], [true], [500], [undefined], [undefined]]);
+  assert.deepEqual(calls[1], [['5'], ['-10'], [9], [true], [501], [undefined], [undefined]]);
 });

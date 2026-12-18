@@ -4,7 +4,7 @@ import { rpcErrorsDict, rpcErrorsRe } from 'teleproto/errors';
 import { isValidAccountName } from '../../../../config/index.js';
 import { floodWait, GroupOperationError, rpcErrorName } from '../../../../telegram/group-errors.js';
 
-/** @typedef {{method?: string, reason: string, rpcCode?: number, retryAfterSeconds?: number, userId?: string, retryAt?: string}} JournalContext */
+/** @typedef {{method?: string, stage?: string, reason: string, rpcCode?: number, retryAfterSeconds?: number, userId?: string, retryAt?: string}} JournalContext */
 
 /** @param {unknown} value @param {string} name @returns {unknown} */
 function field(value, name) {
@@ -19,7 +19,7 @@ const summaries = Object.freeze({
 });
 
 const expectedOutcomes = new Set(['INVITE_REQUEST_SENT', 'USER_ALREADY_PARTICIPANT']);
-const networkErrors = new Set(['ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'EAI_AGAIN']);
+const networkErrors = new Set(['ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE']);
 const parameterizedErrors = [...rpcErrorsRe.keys()];
 
 /** @param {unknown} method @returns {method is string} */
@@ -48,7 +48,8 @@ export function safeJournalReason(reason) {
 /** @param {unknown} error */
 function diagnostics(error) {
   const name = rpcErrorName(error);
-  const code = field(error, 'code');
+  const code = field(error, 'code') ?? field(field(error, 'cause'), 'code');
+  const message = field(error, 'message');
   /** @type {JournalContext} */
   const context = { reason: 'UNAVAILABLE' };
   const wait = floodWait(error);
@@ -62,7 +63,8 @@ function diagnostics(error) {
     context.reason = name.replace(/_\d+/g, '_X');
   } else if (typeof code === 'string' && networkErrors.has(code)) {
     context.reason = code;
-  } else if (field(error, 'name') === 'TimeoutError') {
+  } else if (field(error, 'name') === 'TimeoutError' ||
+      (typeof message === 'string' && /^Connection to .+ timed out after [\d.]+s$/.test(message))) {
     context.reason = 'TIMEOUT';
   } else {
     context.reason = context.rpcCode ? 'RPC_ERROR' : 'UNAVAILABLE';
@@ -73,7 +75,7 @@ function diagnostics(error) {
 /** @param {import('pg').Pool} pool @returns {import('../../ports/telegram-journal.ts').RecordTelegramError} */
 export function createTelegramErrorRecorder(pool) {
   const seen = new WeakSet();
-  return async function recordError({ operation, error, method, userId, accountName, retryAt }) {
+  return async function recordError({ operation, error, stage, method, userId, accountName, retryAt }) {
     if (!Object.hasOwn(summaries, operation) || expectedOutcomes.has(rpcErrorName(error)) ||
         error instanceof GroupOperationError || field(error, 'name') === 'AbortError') return;
     // Teleproto can report the same exception through both invoke() and onError().
@@ -83,6 +85,7 @@ export function createTelegramErrorRecorder(pool) {
     }
     try {
       const context = diagnostics(error);
+      if (operation === 'connect' && (stage === 'transport' || stage === 'identity')) context.stage = stage;
       if (knownMethod(method)) context.method = method;
       if (typeof userId === 'string' && /^[1-9]\d{0,18}$/.test(userId)) context.userId = userId;
       if (typeof retryAt === 'string' && retryAt.length === 24 && Number.isFinite(Date.parse(retryAt)) &&

@@ -3,7 +3,7 @@ import { transaction } from '../../db/pool.js';
 import { failure } from '../../errors.js';
 import { replyPageSize } from '../../config/telegram.js';
 import { sourcePageSize } from './ports.ts';
-import type { Command, Setting, Source, SourceStore } from './ports.ts';
+import type { DeferredInfo, Identity, Command, Setting, Source, SourceStore } from './ports.ts';
 
 const identity = `m.account AS "accountName", s.telegram_user_id::text AS "userId", m.chat_id::text AS "chatId",
   coalesce(o.ignore_edits,false) AS "ignoreEdits", coalesce(o.mode, 'all') AS mode, coalesce(o.revision,0)::text AS revision`;
@@ -13,6 +13,25 @@ const membership = `FROM telegram_memberships m JOIN telegram_membership_snapsho
 export class PostgresSources implements SourceStore {
   #pool: Pool;
   constructor(pool: Pool) { this.#pool = pool; }
+
+  async deferred({ accountName, userId, chatId }: Identity, afterId: number) {
+    const limit = 20;
+    const { rows } = await this.#pool.query<DeferredInfo>(`SELECT q.message_id AS "messageId",
+        coalesce(q.parent_message_id,0) AS "parentId", coalesce(q.root_message_id,0) AS "rootId",
+        q.edited,q.attempts,q.last_reason AS reason, coalesce(q.check_stage,'') AS stage,
+        coalesce(q.check_result,'') AS result,coalesce(q.telegram_error,'') AS rpc,
+        coalesce(to_char(q.checked_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),'') AS "checkedAt",
+        coalesce(to_char(q.retry_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),'') AS "retryAt"
+      FROM telegram_deferred_replies q JOIN telegram_accounts a USING(telegram_user_id)
+      WHERE a.account=$1 AND q.telegram_user_id=$2 AND q.chat_id=$3 AND q.message_id>$4
+        AND (EXISTS (SELECT FROM telegram_membership_snapshots s JOIN telegram_memberships m USING(account)
+          WHERE s.account=a.account AND s.telegram_user_id=q.telegram_user_id AND m.chat_id=q.chat_id)
+        OR EXISTS (SELECT FROM telegram_join_targets t WHERE t.account=a.account AND t.chat_id=q.chat_id
+          AND t.target_kind IN ('username','invite_hash') AND (t.status IN ('awaiting_approval','failed')
+          OR (t.status='joining' AND t.join_failures>0))))
+      ORDER BY q.message_id LIMIT $5`, [accountName, userId, chatId, afterId, limit + 1]);
+    return { items: rows.slice(0, limit), hasMore: rows.length > limit };
+  }
 
   async settings() {
     return (await this.#pool.query<Setting>(`SELECT ${identity} ${membership} WHERE o.mode IS NOT NULL`)).rows;
@@ -38,8 +57,9 @@ export class PostgresSources implements SourceStore {
       SELECT * FROM filtered ORDER BY account, chat_id LIMIT $3 OFFSET $2
     ), reasons AS (
       SELECT telegram_user_id, chat_id, last_reason, count(*) AS entries,
-        count(retry_at) AS pending, count(*) FILTER (WHERE retry_at <= now()) AS due,
-        count(*) FILTER (WHERE attempts >= 8 AND retry_at IS NOT NULL) AS recovering,
+        count(*) FILTER (WHERE retry_at IS NOT NULL OR review_pending) AS pending,
+        count(*) FILTER (WHERE retry_at <= now()) AS due,
+        count(*) FILTER (WHERE attempts >= 8 AND (retry_at IS NOT NULL OR review_pending)) AS recovering,
         min(retry_at) FILTER (WHERE retry_at > now()) AS next_at
       FROM telegram_deferred_replies GROUP BY telegram_user_id, chat_id, last_reason
     ), replies AS (
@@ -61,8 +81,10 @@ export class PostgresSources implements SourceStore {
             WHERE dc.telegram_user_id=m.telegram_user_id AND dc.channel_id=m.chat_id)
           AND other.collection_id<>p.collection_id) AS conflict,
       CASE WHEN page.account IS NULL THEN '' ELSE coalesce(p.name,'') END AS scenario,
-      coalesce(counts.due,0) AS "dueReplies", coalesce(counts.recovering,0) AS recovering,
-      coalesce(counts.next_at,'') AS "nextReplyAt", coalesce(counts.reasons,'{}') AS "replyReasons",
+      CASE WHEN m.access_status='awaiting_approval' THEN 0 ELSE coalesce(counts.due,0) END AS "dueReplies",
+      CASE WHEN m.access_status='awaiting_approval' THEN 0 ELSE coalesce(counts.recovering,0) END AS recovering,
+      CASE WHEN m.access_status='awaiting_approval' THEN '' ELSE coalesce(counts.next_at,'') END AS "nextReplyAt",
+      coalesce(counts.reasons,'{}') AS "replyReasons",
       coalesce(counts.pending,0) AS pending, coalesce(counts.exhausted,0) AS exhausted, coalesce(h.cursor::text,'') AS "historyCursor"
       FROM filtered m
       LEFT JOIN page USING (account, chat_id, telegram_user_id)
@@ -98,9 +120,9 @@ export class PostgresSources implements SourceStore {
         await db.query(`WITH batch AS (
           SELECT message_id, revision, (row_number() OVER (ORDER BY message_id)-1)/$3::bigint AS slot
           FROM telegram_deferred_replies
-          WHERE telegram_user_id=$1 AND chat_id=$2 AND retry_at IS NULL
+          WHERE telegram_user_id=$1 AND chat_id=$2 AND retry_at IS NULL AND NOT review_pending
             AND NOT EXISTS (SELECT 1 FROM telegram_deferred_replies
-              WHERE telegram_user_id=$1 AND chat_id=$2 AND attempts>=8 AND retry_at IS NOT NULL)
+              WHERE telegram_user_id=$1 AND chat_id=$2 AND attempts>=8 AND (retry_at IS NOT NULL OR review_pending))
         )
         UPDATE telegram_deferred_replies q SET revision=DEFAULT, retry_at=now()+batch.slot*interval '1 minute'
         FROM batch WHERE q.telegram_user_id=$1 AND q.chat_id=$2 AND q.message_id=batch.message_id

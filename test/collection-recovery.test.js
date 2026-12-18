@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { DeferredReplies } from '../src/modules/matches/infrastructure/postgres/deferred-replies.ts';
 import { Api, utils } from 'teleproto';
 import { createMessageHandler } from '../src/modules/matches/infrastructure/telegram/incoming-messages.js';
 import { createDiscussionUpdates } from '../src/modules/matches/infrastructure/telegram/discussion-updates.js';
@@ -16,6 +17,32 @@ const chatId = utils.getPeerId(entity);
 const reply = new Api.Message({ id: 11, peerId, date: 40, message: 'match',
   replyTo: new Api.MessageReplyHeader({ replyToMsgId: 5 }) });
 const page = { entity, cursor: 10, top: 11, joinedAt: 1 };
+
+test('a confirmed out-of-window reply completes only its own revision without backoff', async () => {
+  const queries = [];
+  const queue = new DeferredReplies({ query: async (sql, values) => queries.push({ sql, values }) });
+  await queue.settle('3', { chatId, messageId: 8, revision: '14' }, 'before_join');
+  assert.equal(queries.length, 1);
+  assert.match(queries[0].sql, /DELETE FROM telegram_deferred_replies .*revision=\$4/);
+  assert.deepEqual(queries[0].values, ['3', chatId, 8, '14']);
+});
+
+test('an edit cannot bring a pre-monitoring message into the live feed', async () => {
+  const saved = [];
+  const markers = [];
+  const handler = createMessageHandler({
+    deferred: { beginEdit: async (_, item) => { markers.push(item.messageId); } },
+    shouldRead: () => true, isStopping: () => false,
+    onMessage: async message => saved.push(message.messageId) });
+  const entry = { name: 'work', userId: '7', verified: { promise: Promise.resolve(true) },
+    monitoring: { startedAt: 10, starts: new Map([[chatId, 30]]) } };
+  for (const date of [9, 29, 30]) {
+    const message = new Api.Message({ id: date, peerId, date, editDate: 80, message: 'match' });
+    await handler.receive(entry, { message, edited: true });
+  }
+  assert.deepEqual(saved, ['30']);
+  assert.deepEqual(markers, [30]);
+});
 
 test('unresolved reply is queued before cursor advancement and revalidated on replay', async () => {
   const events = [];
@@ -173,7 +200,15 @@ test('one transport timeout postpones a shared batch without spending any reply 
   await retryReplies(options);
   assert.equal(calls, 1);
   assert.deepEqual(settled, ['transient', 'transient']);
+  const limits = [];
+  options.store.deferred.recordLimit = async (_, item, check) => limits.push([item.messageId,check.result,check.rpc]);
   options.client.getMessages = async () => { throw { errorMessage: 'FLOOD_WAIT_120' }; };
   await assert.rejects(retryReplies(options), { errorMessage: 'FLOOD_WAIT_120' });
+  assert.deepEqual(limits,[[11,'limited','FLOOD_WAIT_120']]);
   assert.equal(settled.length, 2);
+});
+
+test('no readable chat means no deferred SQL work', async () => {
+  const queue = new DeferredReplies({ query: assert.fail });
+  assert.deepEqual(await queue.due('7', undefined, new Set(), new Set()), []);
 });

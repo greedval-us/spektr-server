@@ -1,8 +1,9 @@
 // @ts-check
 /** @import { Forum, Unread, ReadOptions } from './types.ts' */
 import { Api, utils } from 'teleproto';
+import { replyIds } from './reply-check.ts';
 import { unreadSchedule } from '../../../../config/telegram.js';
-import { timelineTopic } from '../../domain/history-position.ts';
+import { monitoringStart, timelineTopic } from '../../domain/history-position.ts';
 import { maxTelegramMessageId } from '../../domain/message.ts';
 import { createRootLoader } from './discussion-page.js';
 import { safeError } from '../../../../telegram/group-errors.js';
@@ -33,10 +34,8 @@ function historyQueries(chat, peer, { client, request }) {
 /** @param {Unread} chat @param {number} start @param {ReturnType<typeof historyQueries>} queries @param {ReadOptions} options */
 async function initialize(chat, start, queries, { advance, eligible, check }) {
   if (!advance || chat.initialSince === undefined) return true;
-  if (chat.top === undefined || chat.cursor > 0) {
-    const prior = await queries.before(Math.max(start, chat.initialSince));
-    chat.cursor = chat.top === undefined ? prior : Math.min(chat.cursor, prior);
-  }
+  const prior = await queries.before(start);
+  chat.cursor = chat.top === undefined ? prior : Math.min(chat.top, prior);
   check();
   if (eligible && !await eligible()) return false;
   await advance(chat.topicId ?? timelineTopic, chat.cursor);
@@ -64,7 +63,7 @@ async function processPage(chat, { page: messages, peer, start }, { client, requ
     if (message.id <= processedThrough || (chat.top !== undefined && message.id > chat.top)) continue;
     if (message instanceof Api.Message && !chat.entity.noforwards && message.date >= start) {
       try {
-        await processMessage(message, undefined, loadRoot, chat.visitor?.chatId, defer && (() => defer(message.id)));
+        await processMessage(message, undefined, loadRoot, chat.visitor?.chatId, defer && (() => defer(message.id, replyIds(message))));
       } catch (error) {
         if (error === paused) throw error;
         writeError = safeError(error);
@@ -85,13 +84,13 @@ export async function readUnreadPage(chat, options) {
     const memberships = options.memberships ?? new SweepMemberships();
     chat.joinedAt = await memberships.since(chat.entity, invoke);
   }
-  const start = chat.joinedAt;
-  if (start == null) {
+  if (chat.joinedAt == null) {
     options.unavailable?.();
     return [];
   }
   if (chat.topics) return unreadTopicPage(chat, peer, invoke, snapshot);
 
+  const start = Math.max(chat.joinedAt, monitoringStart(snapshot, utils.getPeerId(peer)), chat.initialSince ?? 0);
   const queries = historyQueries(chat, peer, options);
   if (!await initialize(chat, start, queries, options)) return [];
   const page = await queries.page();

@@ -98,7 +98,7 @@ export async function scanDiscussionPosts(options, opened) {
   const posts = discussionPosts([...hints, ...recent, ...older], key);
   const cursors = await store.threadCursors({ ...key, postIds: [...posts.keys()] });
   const revisited = new Set([...hints, ...recent].map(post => post?.id));
-  const since = Math.max(state.startedAt, channel.date ?? 0);
+  const since = Math.max(state.startedAt, channel.date ?? 0, options.localProgress ? monitoringStartedAt : 0);
   let more = false;
   let holdRotation = false;
   const candidates = [...posts.values()].filter(post => {

@@ -72,6 +72,13 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
       return { ...await revisions?.(), ...(writes && { writes: writes.snapshot() }),
         sources, incomplete, total: rows.length, pending, exhausted, delayed, errors };
     },
+    async deferred(identity: Identity, afterId: number) {
+      requireAccountName(identity.accountName);
+      positiveId(identity.userId);
+      requireChatId(identity.chatId);
+      if (!Number.isInteger(afterId) || afterId < 0 || afterId > 0x7fffffff) throw failure('INVALID_ARGUMENT');
+      return store.deferred(identity, afterId);
+    },
     async control(input: Command) {
       const { accountName, userId, chatId, action, revision } = input;
       requireAccountName(accountName);

@@ -22,13 +22,16 @@ export function authorizationLost(error) {
 /** @param {RuntimeEntry} entry @param {{isStopping():boolean, recordError?: RecordTelegramError | undefined, timeoutMs?: number}} options */
 export function identifySession(entry, { isStopping, recordError, timeoutMs = telegramConfig.identityTimeoutMs }) {
   let expired = false;
+  /** @type {'transport' | 'identity'} */
+  let stage = 'transport';
   async function identify() {
     try {
       await entry.client.connect();
       if (expired || isStopping() || entry.closing) throw stoppingError();
+      stage = 'identity';
       return await entry.client.getMe();
     } catch (error) {
-      if (!expired && !isStopping() && !entry.closing) await recordError?.({ operation: 'connect', accountName: entry.name, error });
+      if (!expired && !isStopping() && !entry.closing) await recordError?.({ operation: 'connect', accountName: entry.name, stage, error });
       if (authorizationLost(error)) {
         throw invalidSession();
       }
@@ -44,6 +47,9 @@ export function identifySession(entry, { isStopping, recordError, timeoutMs = te
   const deadline = Promise.withResolvers();
   const timer = setTimeout(() => {
     expired = true;
+    const error = new DOMException('Telegram verification deadline', 'TimeoutError');
+    // Diagnostics must not extend the connection deadline.
+    void recordError?.({ operation: 'connect', accountName: entry.name, stage, error }).catch(() => {});
     deadline.reject(new MonitorError('UNAVAILABLE', 'Telegram identity verification timed out.'));
   }, timeoutMs);
   return Promise.race([identify(), entry.cancel.promise, deadline.promise]).finally(() => clearTimeout(timer));

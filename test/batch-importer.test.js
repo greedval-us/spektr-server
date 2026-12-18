@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { createPool, migrate } from '../src/db/index.js';
 import { createMembershipStore } from '../src/db/memberships.js';
+import { createTargetCommands } from '../src/modules/targets/application/commands.ts';
 import { TargetBatchImporter } from '../src/modules/targets/application/batch-importer.ts';
 import { createTargetService } from '../src/modules/targets/index.ts';
 
@@ -134,7 +135,8 @@ test('pending batches commit together, and membership and removal conflicts pres
   assert.equal(new Set(batch.targetIds).size, 100);
   assert.equal(acquisitions, 1);
   assert.equal(scans, 0);
-  assert.deepEqual(await service.addBatch({ references }), batch);
+  assert.deepEqual(await service.addBatch({ references }), { ...batch, duplicateIndexes: references.map((_, i) => i) });
+  assert.deepEqual((await service.addBatch({ references: ['t.me/BATCH_0'] })).duplicateIndexes, [0]);
   const cancel = t.mock.fn(() => cancel.mock.callCount() >= 2);
   await assert.rejects(service.addBatch({ references: ['@cancel_a', '@cancel_b'] }, cancel), { code: 'CANCELLED' });
   assert.equal((await pool.query('SELECT count(*) FROM telegram_join_targets')).rows[0].count, '100');
@@ -150,4 +152,33 @@ test('pending batches commit together, and membership and removal conflicts pres
   assert.equal(interrupted.targetIds.length, 1);
   assert.equal(interrupted.errorCode, 'FAILED_PRECONDITION');
   assert.equal((await pool.query("SELECT 1 FROM telegram_join_targets WHERE target_value='last'")).rowCount, 0);
+});
+
+test('stored references are marked in original order on both import paths', async () => {
+  const importer = new TargetBatchImporter({
+    async add() { return { id: '1', existing: true }; },
+    async insertPending(entries) {
+      return entries.map((entry, i) => ({ ...entry, id: String(i + 1), existing: i === 0 }));
+    },
+  });
+  assert.deepEqual((await importer.run({ references: ['@old'] })).duplicateIndexes, [0]);
+  const result = await importer.run({ references: ['@old', 'bad!', '@new', 't.me/OLD'] });
+  assert.deepEqual(result.duplicateIndexes, [0, 3]);
+});
+
+test('reimporting a joined channel does not reopen it or trigger membership refresh', async () => {
+  const commands = createTargetCommands({
+    import(reference, run) {
+      assert.deepEqual(reference, { kind: 'username', value: 'archive_news' });
+      return run({}, {
+        id: '42', existing: true, status: 'joined', account: 'reader', chat_id: '-10042',
+        target_kind: reference.kind, target_value: reference.value,
+      });
+    },
+  }, { online: assert.fail });
+  const result = await commands.importOne({ reference: 't.me/ARCHIVE_NEWS', refreshMemberships: true });
+  assert.deepEqual(result, { id: '42', existing: true });
+  const target = await commands.add({ reference: '@archive_news' });
+  assert.equal(target.status, 'joined');
+  assert.equal(Object.hasOwn(target, 'existing'), false);
 });

@@ -1,10 +1,12 @@
 import { telegramConfig, unreadSchedule } from './telegram.js';
 
 export type SupervisionConfig = {
+  jitter?: number;
   retryMs: readonly number[]; tickMs: number; probeMs: number; maxFailures: number; staleMs: number; concurrency: number;
 };
 
 const defaults: SupervisionConfig = {
+  jitter: 0.2,
   retryMs: [5_000, 15_000, 30_000, 60_000, 300_000],
   tickMs: 1_000, probeMs: 60_000, maxFailures: 3,
   staleMs: unreadSchedule.sweepMs * 3, concurrency: telegramConfig.maxConcurrentRestores,

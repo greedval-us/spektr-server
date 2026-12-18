@@ -7,7 +7,7 @@ import type { PendingBatch } from '../ports/repository.ts';
 type Batch = { references: string[]; refreshMemberships?: boolean };
 type Segment = { references: string[] } | { reference: string };
 type ImportOperations = {
-  add(input: { reference: string; refreshMemberships: boolean }): Promise<{ id: string }>;
+  add(input: { reference: string; refreshMemberships: boolean }): Promise<ImportEntry>;
   insertPending?(entries: BatchEntry[], cancelled: () => boolean): Promise<PendingBatch>;
   refresh?(force: boolean): void;
 };
@@ -49,6 +49,17 @@ function* segments(references: string[], keys: (string | null)[], conflicts: Par
   if (start < references.length) yield { references: references.slice(start) };
 }
 
+type ImportEntry = { id: string; existing?: boolean };
+
+function reply(entries: ImportEntry[], errorCode = '') {
+  const duplicateIndexes = entries.flatMap((entry, index) => entry.existing ? [index] : []);
+  return {
+    targetIds: entries.map(entry => entry.id),
+    errorCode,
+    ...(duplicateIndexes.length ? { duplicateIndexes } : {}),
+  };
+}
+
 export class TargetBatchImporter {
   readonly #add: ImportOperations['add'];
   readonly #insertPending: ImportOperations['insertPending'];
@@ -66,8 +77,9 @@ export class TargetBatchImporter {
     const rows = entries.length ? await this.#insertPending(entries, cancelled) : [];
     if (!rows) return null;
     if ('reconcile' in rows) return { groups: segments(references, keys, rows.reconcile) };
-    const ids = new Map(rows.map(row => [key(row), row.id]));
-    return { ids: keys.map(id => id ? (ids.get(id) ?? '') : ''), saved: rows.length > 0 };
+    const byKey = new Map(rows.map(row => [key(row), row]));
+    const results = keys.map(id => (id && byKey.get(id)) || { id: '' });
+    return { results, saved: rows.some(row => !row.existing) };
   }
 
   async *#reconcile(groups: Iterable<Segment>, cancelled: () => boolean) {
@@ -80,7 +92,7 @@ export class TargetBatchImporter {
       // Retry each contiguous run at most once. Another conflict or a
       // deadlock reverts to individual writes for just this run.
       const batch = await this.#pending(group.references, cancelled);
-      if (batch?.ids) yield batch;
+      if (batch?.results) yield batch;
       else yield* singles(group.references);
     }
   }
@@ -91,24 +103,24 @@ export class TargetBatchImporter {
     }
     if (cancelled()) throw failure('CANCELLED');
     const first = references.length > 1 ? await this.#pending(references, cancelled) : null;
-    if (!first?.ids) return this.#resume(first?.groups ?? singles(references), refreshMemberships, cancelled);
+    if (!first?.results) return this.#resume(first?.groups ?? singles(references), refreshMemberships, cancelled);
     if (first.saved) this.#refresh?.(refreshMemberships);
-    return { targetIds: first.ids, errorCode: '' };
+    return reply(first.results);
   };
 
   // Only report the committed prefix to the desktop importer. Errors from
   // a later batch never authorize replaying that batch as individual writes.
   async #resume(groups: Iterable<Segment>, refreshMemberships: boolean, cancelled: () => boolean) {
-    const targetIds: string[] = [];
+    const results: ImportEntry[] = [];
     try {
       for await (const item of this.#reconcile(groups, cancelled)) {
         if ('reference' in item) {
           if (cancelled()) throw failure('CANCELLED');
-          const id = await this.#single(item.reference, refreshMemberships);
-          targetIds.push(id);
-          if (id) refreshMemberships = false;
+          const entry = await this.#single(item.reference, refreshMemberships);
+          results.push(entry);
+          if (entry.id && !entry.existing) refreshMemberships = false;
         } else {
-          targetIds.push(...item.ids);
+          results.push(...item.results);
           if (item.saved) {
             this.#refresh?.(refreshMemberships);
             refreshMemberships = false;
@@ -117,16 +129,16 @@ export class TargetBatchImporter {
       }
     } catch (error) {
       if (isOperationError(error) && error.code === 'CANCELLED' && cancelled()) throw error;
-      return { targetIds, errorCode: isOperationError(error) ? error.code : 'INTERNAL' };
+      return reply(results, isOperationError(error) ? error.code : 'INTERNAL');
     }
-    return { targetIds, errorCode: '' };
+    return reply(results);
   }
 
-  async #single(reference: string, refreshMemberships: boolean) {
+  async #single(reference: string, refreshMemberships: boolean): Promise<ImportEntry> {
     try {
-      return (await this.#add({ reference, refreshMemberships })).id;
+      return await this.#add({ reference, refreshMemberships });
     } catch (error) {
-      if (isOperationError(error) && error.code === 'INVALID_ARGUMENT') return '';
+      if (isOperationError(error) && error.code === 'INVALID_ARGUMENT') return { id: '' };
       throw error;
     }
   }

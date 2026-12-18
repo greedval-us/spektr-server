@@ -1,6 +1,7 @@
 // @ts-check
 /** @import { HistoryOptions, HistoryPage, HistoryTask, Scan } from './types.ts' */
 /** @import { TelegramConnection } from '../../../../telegram/types.ts' */
+import { monitoringStart } from '../../domain/history-position.ts';
 import { visitorHistory, visitorAccessDenied } from './visitor-history.ts';
 import { pageAccess, pacedRequests, paused } from './history-access.ts';
 import { SweepBudget, ThreadCooldown } from '../../domain/sweep-budget.ts';
@@ -16,7 +17,7 @@ import { planChecks, unreadDialogs } from './unread-dialogs.js';
 import { readUnreadPage } from './unread-pages.js';
 
 /** @param {TelegramConnection} client @param {HistoryOptions} [options] @returns {Scan} */
-export function createUnreadHistory(client, { account = '', userId = '', health, historyStore, discussionStore,
+export function createUnreadHistory(client, { account = '', userId = '', health, historyStore, discussionStore, onWindow,
   idleChecks = new IdleChecks(unreadSchedule.idleIntervalsMs),
   getHintedPosts, rememberRestrictedThread, canReadChat = () => true,
   commentsEnabled = () => true, discussionPagesPerSweep = discussionSchedule.pagesPerSweep } = {}) {
@@ -29,7 +30,7 @@ export function createUnreadHistory(client, { account = '', userId = '', health,
     const budget = new SweepBudget(cooldown);
     const memberships = new SweepMemberships();
     const priority = health?.takeRequests() ?? new Set();
-    const start = snapshot?.startedAt ?? monitoringStartedAt;
+    if (snapshot) onWindow?.({ startedAt: snapshot.startedAt, ...(snapshot.starts && { starts: snapshot.starts }) });
     const stopped = Symbol('stopped');
     function check() {
       if (!isActive()) throw stopped;
@@ -55,7 +56,7 @@ export function createUnreadHistory(client, { account = '', userId = '', health,
           let unavailable = false;
           let stalled = false;
           const pages = await readUnreadPage(chat, { client, ...requests, memberships, check: checkPage,
-            defer: historyStore?.deferred && (messageId => historyStore.deferred.enqueue(userId, { chatId, messageId })),
+            defer: historyStore?.deferred && ((messageId, ids) => historyStore.deferred.enqueue(userId, { chatId, messageId, ...ids })),
             stalled: () => { stalled = true; },
             unavailable: () => { unavailable = true; }, processMessage, snapshot, eligible,
             advance: historyStore ? (topic, cursor) => historyStore.advance(userId, chatId, topic, cursor) : undefined });
@@ -71,7 +72,7 @@ export function createUnreadHistory(client, { account = '', userId = '', health,
           isActive: () => isActive() && enabled(), onLinkedGroup,
           onEmptyGroup: id => idleChecks.empty(chatId, id),
           processMessage, store: discussionStore, userId, getHintedPosts, localProgress: Boolean(historyStore),
-          monitoringStartedAt: start, rememberRestrictedThread });
+          monitoringStartedAt: snapshot ? monitoringStart(snapshot, chatId) : monitoringStartedAt, rememberRestrictedThread });
         health?.comments(chatId, more ? 'lagging' : more === undefined || budget.unavailable.has(chatId) ? 'unavailable' : 'current');
         return more ? [chat] : [];
       } catch (error) {
@@ -93,7 +94,11 @@ export function createUnreadHistory(client, { account = '', userId = '', health,
       const idle = planChecks(dialogs, idleChecks, priority, health);
       // Freeze the due revisions before a manual page can enqueue more work.
       const members = new Set([...dialogs.readable.keys()].filter(id => canReadChat(id)));
-      const due = snapshot ? await historyStore?.deferred?.due(userId, priority, members) : undefined;
+      const readable = new Set(members);
+      for (const visitor of snapshot?.visitors ?? []) {
+        if (canReadChat(visitor.chatId)) readable.add(visitor.chatId);
+      }
+      const due = snapshot ? await historyStore?.deferred?.due(userId, priority, members, readable) : undefined;
       let replyBacklog = (due?.length ?? 0) >= replyPageSize;
       async function replay() {
         if (!snapshot || !historyStore || !due?.length) return;
