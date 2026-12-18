@@ -68,7 +68,6 @@ function readableInGroup({ chat, date }) {
 /** @param {MessageEntry} entry @param {Api.Message} message @param {string} chatId @param {Discussion} [discussion] @returns {IncomingMessage} */
 function withOrigin(entry, message, chatId, discussion) {
   const normalized = toMessage(entry.name, message, chatId);
-  if (discussion) entry.discussions?.rememberThread(discussion);
   const details = {
     ...normalized.details,
     ...(entry.userId && { sessionUserId: entry.userId }),
@@ -99,7 +98,7 @@ export function createMessageHandler({ historyEnabled = false, deferred, pressur
     } else if (!discussion && !readableInGroup(message)) return;
     if (!discussion && entry.discussions && message.replyTo) {
       const fetch = loadRoot ? undefined : liveRoots(entry.client, message.chat, chatId, enabled);
-      discussion = await entry.discussions.resolveOrigin(message, chatId, loadRoot, fetch);
+      discussion = await entry.discussions.resolveOrigin(message, chatId, loadRoot, fetch, Boolean(visitorId));
       if (!enabled()) return;
     }
     if (discussion === pendingDiscussionCheck) {
@@ -109,6 +108,7 @@ export function createMessageHandler({ historyEnabled = false, deferred, pressur
     }
     if (entry.discussions?.isProtectedSource(discussion)) return;
     if (discussion && (chatId !== discussion.discussionChatId || !allowed(discussion.channelId))) return;
+    if (discussion && !visitorId) entry.discussions?.rememberThread(discussion);
     const incoming = withOrigin(entry, message, chatId, discussion);
     if (edit?.edited) {
       incoming.liveEdit = true;

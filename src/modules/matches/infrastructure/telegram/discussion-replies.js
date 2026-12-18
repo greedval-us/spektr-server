@@ -7,7 +7,7 @@ import { discussionSchedule } from '../../../../config/telegram.js';
 import { discussionRootId, forwardedPost } from './discussion-origin.js';
 import { ReplyRootLoader, threadKey } from './reply-root-loader.ts';
 import { remember } from './discussion-cache.ts';
-import { pendingDiscussionCheck } from './discussion-lookup.js';
+import { pendingDiscussionCheck, verifyReplyRoot } from './discussion-lookup.js';
 
 export { pendingDiscussionCheck };
 
@@ -44,10 +44,15 @@ export class DiscussionReplies {
   };
 
   /** @param {Api.Message} message @param {string} groupId @param {LoadRoot} [loadRoot] @param {FetchRoots} [fetch] */
-  resolve = async (message, groupId, loadRoot, fetch) => {
+  resolve = async (message, groupId, loadRoot, fetch, preview = false) => {
     if (!(message.peerId instanceof Api.PeerChannel)) return;
     const rootId = discussionRootId(message, groupId);
     if (!rootId) return;
+    // Only the caller's guarded page can prove access without membership.
+    if (preview) {
+      if (!loadRoot) return pendingDiscussionCheck;
+      return classify(message, await verifyReplyRoot(await loadRoot(rootId), rootId, groupId, true));
+    }
     const key = threadKey(groupId, rootId);
     if (this.#threads.has(key)) return classify(message, this.#threads.get(key));
     const chat = message.chat;

@@ -270,6 +270,8 @@ message SourceMonitor {
   uint32 recovering = 18;
   string next_reply_at = 19;
   map<string, uint32> reply_reasons = 20;
+  // Non-empty only for non-member sources with a deferred queue. Read-only.
+  optional string access_status = 21;
 }
 
 message MonitorPage {

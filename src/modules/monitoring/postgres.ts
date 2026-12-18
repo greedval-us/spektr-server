@@ -19,9 +19,20 @@ export class PostgresSources implements SourceStore {
   }
 
   async list(search: string, offset: number) {
-    const result = await this.#pool.query<Source>(`WITH filtered AS (
-      SELECT m.account, m.chat_id, m.title, s.telegram_user_id
+    const result = await this.#pool.query<Source>(`WITH sources AS (
+      SELECT m.account, m.chat_id, m.title, m.username, s.telegram_user_id, ''::text AS access_status
       FROM telegram_memberships m JOIN telegram_membership_snapshots s USING (account)
+      UNION ALL
+      SELECT t.account,t.chat_id,CASE WHEN t.target_kind='username' THEN '@'||t.target_value ELSE t.chat_id::text END,
+        '',a.telegram_user_id,t.status
+      FROM telegram_join_targets t JOIN telegram_accounts a USING(account)
+      WHERE t.chat_id IS NOT NULL AND t.target_kind IN ('username','invite_hash')
+        AND (t.status IN ('awaiting_approval','failed') OR (t.status='joining' AND t.join_failures>0))
+        AND EXISTS (SELECT FROM telegram_deferred_replies q WHERE q.telegram_user_id=a.telegram_user_id AND q.chat_id=t.chat_id)
+        AND NOT EXISTS (SELECT FROM telegram_memberships m JOIN telegram_membership_snapshots s USING(account)
+          WHERE m.account=a.account AND s.telegram_user_id=a.telegram_user_id AND m.chat_id=t.chat_id)
+    ), filtered AS (
+      SELECT m.* FROM sources m
       WHERE $1='' OR strpos(lower(concat_ws(' ',m.account,m.title,m.username,m.chat_id)), lower($1)) > 0
     ), page AS (
       SELECT * FROM filtered ORDER BY account, chat_id LIMIT $3 OFFSET $2
@@ -39,7 +50,7 @@ export class PostgresSources implements SourceStore {
       FROM reasons GROUP BY telegram_user_id, chat_id
     )
     SELECT m.account AS "accountName", m.telegram_user_id::text AS "userId", m.chat_id::text AS "chatId",
-      coalesce(o.mode, 'all') AS mode, coalesce(o.ignore_edits,false) AS "ignoreEdits",
+      m.access_status AS "accessStatus", coalesce(o.mode, 'all') AS mode, coalesce(o.ignore_edits,false) AS "ignoreEdits",
       coalesce(o.revision,0)::text AS revision, coalesce(page.title,'') AS title, coalesce(c.paused,false) AS paused,
       EXISTS (SELECT FROM telegram_discussion_cursors v
         JOIN chat_capture_settings linked ON linked.account=m.account AND linked.telegram_user_id=m.telegram_user_id
