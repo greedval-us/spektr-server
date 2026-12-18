@@ -20,7 +20,7 @@ const candidates = `SELECT a.account,q.telegram_user_id,q.chat_id,q.message_id,q
   LEFT JOIN telegram_memberships m ON m.account=s.account AND m.chat_id=q.chat_id
   LEFT JOIN telegram_source_modes o ON o.account=a.account AND o.telegram_user_id=q.telegram_user_id AND o.chat_id=q.chat_id
   LEFT JOIN chat_capture_settings c ON c.account=a.account AND c.telegram_user_id=q.telegram_user_id AND c.chat_id=q.chat_id
-  WHERE a.account=ANY($1::text[]) AND q.attempts>=8 AND q.retry_at IS NULL
+  WHERE a.account=ANY($1::text[]) AND q.attempts>=8 AND q.retry_at IS NULL AND NOT q.review_pending
   ORDER BY a.account,q.message_id,q.chat_id LIMIT 10001`;
 
 export function recoverReplies(pool: Pool, accounts: string[], expected?: string) {

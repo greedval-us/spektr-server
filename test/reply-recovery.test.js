@@ -93,5 +93,5 @@ test('local recovery of 314 exhausted replies isolates 634 active rows and rejec
     assert.equal(calls, 29);
     assert.deepEqual(await active(), before);
     assert.deepEqual((await pool.query(`SELECT attempts,last_reason,retry_at FROM telegram_deferred_replies
-      WHERE attempts>=8`)).rows, [{ attempts: 8, last_reason: 'unresolved', retry_at: null }]);
+      WHERE attempts>=8`)).rows, [{ attempts: 8, last_reason: 'root_unverified', retry_at: null }]);
   });

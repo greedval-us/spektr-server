@@ -1,6 +1,7 @@
 export type TelegramFailure = {
   operation: 'login' | 'connect' | 'rpc' | 'updates';
   error: unknown;
+  stage?: 'transport' | 'identity';
   method?: string | undefined;
   userId?: string | undefined;
   accountName?: string | undefined;

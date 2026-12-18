@@ -10,10 +10,13 @@ export class SessionSupervisor {
   #now;
   #accounts = new Map<string, Recovery>();
   #jobs = new Map<string, Promise<void>>();
+  readonly #restoring = new Set<string>();
+  readonly #random: () => number;
   #timer: NodeJS.Timeout | undefined;
   #stopped = false;
 
-  constructor(config: SupervisionConfig, now = Date.now) {
+  constructor(config: SupervisionConfig, now = Date.now, random = Math.random) {
+    this.#random = random;
     this.#config = config;
     this.#now = now;
   }
@@ -23,7 +26,7 @@ export class SessionSupervisor {
   revoked = (name: string) => this.#accounts.get(name)?.block('login_required');
 
   async connect<T>(name: string, open: () => Promise<T>): Promise<T> {
-    const state = this.#accounts.get(name) ?? new Recovery(this.#config);
+    const state = this.#accounts.get(name) ?? new Recovery(this.#config, this.#random);
     this.#accounts.set(name, state);
     state.begin(this.#now());
     try {
@@ -49,9 +52,16 @@ export class SessionSupervisor {
     const now = this.#now();
     const ready = [...this.#accounts].filter(([name, state]) => state.due <= now && !this.#jobs.has(name));
     for (const [name, state] of ready.sort((a, b) => a[1].due - b[1].due)) {
-      if (this.#jobs.size >= this.#config.concurrency) break;
+      // Bound each class separately. A slow handshake must not suspend live probes.
+      const restoring = state.state === 'recovering';
+      const used = restoring ? this.#restoring.size : this.#jobs.size - this.#restoring.size;
+      if (used >= this.#config.concurrency) continue;
       if (this.#accounts.get(name) !== state || state.due > now || this.#jobs.has(name)) continue;
-      const job = this.#check(name, state, connect, probe).finally(() => this.#jobs.delete(name));
+      if (restoring) this.#restoring.add(name);
+      const job = this.#check(name, state, connect, probe).finally(() => {
+        this.#restoring.delete(name);
+        this.#jobs.delete(name);
+      });
       this.#jobs.set(name, job);
       jobs.push(job);
     }
@@ -75,6 +85,7 @@ export class SessionSupervisor {
       else state.online(this.#now());
     } catch (error) {
       if (state.state !== prior || state.due !== due) return;
+      if (this.#accounts.get(name) !== state) return;
       if (errorCode(error) === 'NOT_FOUND') this.forget(name);
       else state.failed(this.#now(), error);
     }

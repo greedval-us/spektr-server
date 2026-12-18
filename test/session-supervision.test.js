@@ -145,3 +145,40 @@ test('a long outage cannot starve later accounts when reconnect slots are busy',
   }
   assert.deepEqual(attempts, ['first', 'second', 'third']);
 });
+
+test('a busy reconnect slot does not starve a healthy account probe', async () => {
+  let now = 0;
+  const supervisor = new SessionSupervisor({ ...config, concurrency: 1 }, () => now);
+  await assert.rejects(supervisor.connect('lost', fail));
+  await supervisor.connect('healthy', async () => identity);
+  const gate = Promise.withResolvers();
+  const probes = [];
+  now = 11;
+  const tick = supervisor.tick(() => gate.promise, async name => { probes.push(name); return 'online'; });
+  gate.resolve();
+  await tick;
+  assert.deepEqual(probes, ['healthy']);
+});
+
+test('jitter spreads simultaneous failures without shortening the minimum delay', async () => {
+  let next = 0;
+  const supervisor = new SessionSupervisor({ ...config, retryMs: [10000], jitter: 0.2 }, () => 0, () => next);
+  await assert.rejects(supervisor.connect('one', fail));
+  next = 0.5;
+  await assert.rejects(supervisor.connect('two', fail));
+  assert.equal(Date.parse(supervisor.status('one').reconnectAt), 10000);
+  assert.equal(Date.parse(supervisor.status('two').reconnectAt), 11000);
+});
+
+test('identity timeout is journaled once with the failing stage', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const events = [];
+  const entry = { client: { async connect() {}, getMe: () => new Promise(() => {}) }, cancel: Promise.withResolvers() };
+  const attempt = identifySession(entry, { isStopping: () => false, timeoutMs: 50, recordError: async event => events.push(event) });
+  await Promise.resolve();
+  t.mock.timers.tick(50);
+  await assert.rejects(attempt);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].stage, 'identity');
+  assert.equal(events[0].error.name, 'TimeoutError');
+});

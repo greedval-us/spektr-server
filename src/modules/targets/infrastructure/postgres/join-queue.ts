@@ -44,17 +44,22 @@ async function lockAccounts(client: PoolClient, names: string[], ids: string[]) 
 async function lockDueTarget(client: PoolClient, candidates: JoinCandidates, names: string[], ready: () => boolean) {
   const { joinAccounts, approvalAccounts, canCheckNewTargets } = candidates;
   if (!approvalAccounts.length) return;
+  // Paced accounts can still inspect their own outstanding applications.
+  if (!canCheckNewTargets) return lockApproval(client, approvalAccounts);
   const { rows: [due] } = await client.query<DueTarget>(`
     SELECT t.id, t.account, t.status FROM telegram_join_targets t LEFT JOIN telegram_accounts a ON a.account = t.account
     WHERE t.next_join_at <= now() AND ((t.status = 'awaiting_approval' AND t.account = ANY($3::text[]))
-      OR ($4 AND t.status IN ('pending', 'assigned', 'joining') AND (
+      OR (t.status IN ('pending', 'assigned', 'joining') AND (
       t.status = 'pending' OR t.account = ANY($1::text[]) OR (
         t.status = 'assigned' AND (NOT a.accepts_joins OR NOT (t.account = ANY($2::text[])))
         AND NOT a.join_capacity_reached AND (a.join_blocked_until IS NULL OR a.join_blocked_until <= now())
       )
-    ))) ORDER BY t.next_join_at, t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED`, [joinAccounts, names, approvalAccounts, canCheckNewTargets]);
+    ))) ORDER BY t.next_join_at, t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED`, [joinAccounts, names, approvalAccounts]);
   if (!due || due.status === targetStatus.awaitingApproval || ready()) return due;
-  // Approval checks perform no join. Continue polling them while new work waits for a snapshot.
+  return lockApproval(client, approvalAccounts);
+}
+
+async function lockApproval(client: PoolClient, approvalAccounts: readonly string[]) {
   const { rows } = await client.query<DueTarget>(`
     SELECT id, account, status FROM telegram_join_targets WHERE status = 'awaiting_approval'
       AND next_join_at <= now() AND account = ANY($1::text[])

@@ -64,6 +64,21 @@ test('rejects malformed IDs, cursor and pagination before reaching the database 
   await assert.rejects(service.listSession({}), { code: 'INVALID_ARGUMENT' });
 });
 
+test('queue filters are validated and bound outside the union before pagination', async () => {
+  const calls = [];
+  const service = createTargetService({ pool: {
+    async query(sql, values) { calls.push({ sql, values }); return { rows: [] }; },
+  } });
+  for (const invalid of [{ status: 'removed' }, { status: 'other' }, { search: 'x'.repeat(257) }, { search: 4 }]) {
+    await assert.rejects(service.list(invalid), { code: 'INVALID_ARGUMENT' });
+  }
+  const result = await service.list({ search: '  A_%  ', status: 'remove_failed', beforeId: '80', limit: 3 });
+  assert.equal(result.filtersApplied, true);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].values, ['80', 4, 'remove_failed', 'A_%']);
+  assert.match(calls[0].sql, /UNION ALL.*AS queue WHERE status = \$3 AND strpos.*ORDER BY id DESC LIMIT \$2/s);
+});
+
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
 test('target lists accept 100 rows and reject 101 before querying', async () => {
@@ -118,6 +133,10 @@ test('PostgreSQL serializes explicit joins and recovers membership on the verifi
       assert.equal((await service.add({ reference })).id, another.id);
     }
     assert.equal(another.reference, 'https://t.me/+AbCd');
+    const filtered = await service.list({ limit: 1, search: 'PUBLIC_NEWS', status: 'pending' });
+    assert.deepEqual(filtered.targets, [item]);
+    assert.equal(filtered.nextBeforeId, '');
+    assert.deepEqual((await service.list({ search: 'public_news', status: 'failed' })).targets, []);
     assert.deepEqual(await service.list({ limit: 1 }), { targets: [another], nextBeforeId: another.id });
     assert.deepEqual(await service.list({ beforeId: another.id, limit: 1 }), { targets: [item], nextBeforeId: '' });
 

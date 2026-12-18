@@ -61,6 +61,7 @@ service TelegramSessions {
   rpc SaveCaptureScenario(SaveCaptureScenarioRequest) returns (CaptureScenario);
   rpc DeleteCaptureScenario(CaptureScenarioKey) returns (EmptyRequest);
   rpc ListMonitoring(MonitorQuery) returns (MonitorPage);
+  rpc ListDeferredReplies(DeferredReplyQuery) returns (DeferredReplyPage);
   rpc ControlSource(SourceCommand) returns (EmptyRequest);
   rpc GetChatCapture(ChatCaptureSelection) returns (SelectedMemberships);
   rpc SetChatCapture(ChatCaptureRequest) returns (EmptyRequest);
@@ -241,6 +242,32 @@ message MonitorQuery {
   string search = 2;
 }
 
+message DeferredReplyQuery {
+  string account_name = 1;
+  string user_id = 2;
+  string chat_id = 3;
+  uint32 after_id = 4;
+}
+
+message DeferredReplyInfo {
+  uint32 message_id = 1;
+  uint32 parent_id = 2;
+  uint32 root_id = 3;
+  bool edited = 4;
+  uint32 attempts = 5;
+  string reason = 6;
+  string stage = 7;
+  string result = 8;
+  string rpc = 9;
+  string checked_at = 10;
+  string retry_at = 11;
+}
+
+message DeferredReplyPage {
+  repeated DeferredReplyInfo items = 1;
+  bool has_more = 2;
+}
+
 message SourceCommand {
   string account_name = 1;
   string user_id = 2;
@@ -354,11 +381,15 @@ message AddTargetsReply {
   repeated string target_ids = 1;
   // On interruption, only completed rows precede the failing reference.
   string error_code = 2;
+  // Zero-based positions of previously stored references.
+  repeated uint32 duplicate_indexes = 3;
 }
 
 message ListTargetsRequest {
   string before_id = 1;
   uint32 limit = 2;
+  string search = 3;
+  string status = 4;
 }
 
 message TargetIdRequest {
@@ -526,4 +557,5 @@ message JoinTargetInfo {
 message TargetList {
   repeated JoinTargetInfo targets = 1;
   string next_before_id = 2;
+  optional bool filters_applied = 3;
 }

@@ -10,6 +10,7 @@ export type Inspection = { status: 'joined' | 'not_joined'; chatId: string };
 export type Membership = { chatId: string; owner: Session | null };
 
 export type TargetRow = {
+  existing?: boolean;
   id: string;
   status: TargetStatus;
   account: string | null;

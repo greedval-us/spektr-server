@@ -60,10 +60,22 @@ export async function readTargetPage(pool: Pool, request: Page, scope?: Scope) {
   const columns = 'id,target_kind,target_value,chat_id,title,status,account,failure_reason';
   const removals = filter ? '' : `UNION ALL SELECT ${columns}, 0, NULL::timestamptz FROM telegram_target_removals
     WHERE status <> 'removed' AND ($1::bigint IS NULL OR id < $1)`;
-  const result = await pool.query<TargetRow>(`
+  const source = `
     SELECT ${columns}, join_failures,next_join_at FROM telegram_join_targets WHERE ($1::bigint IS NULL OR id < $1)
-      AND (status <> 'left' OR account IS NOT NULL) ${filter} ${removals}
-    ORDER BY id DESC LIMIT $2`, filter ? [cursor, size + 1, accountName] : [cursor, size + 1]);
+      AND (status <> 'left' OR account IS NOT NULL) ${filter} ${removals}`;
+  const values = scope ? [cursor, size + 1, accountName] : [cursor, size + 1];
+  const conditions = [];
+  if (!scope && request.status) conditions.push('status = $' + values.push(request.status));
+  if (!scope && request.search) {
+    const term = '$' + values.push(request.search);
+    conditions.push(`strpos(lower(concat_ws(chr(10), title, account, chat_id::text, target_value,
+      CASE target_kind WHEN 'username' THEN '@' || target_value
+        WHEN 'invite_hash' THEN 'https://t.me/+' || target_value END,
+      CASE target_kind WHEN 'username' THEN 'https://t.me/' || target_value
+        WHEN 'invite_hash' THEN 'https://t.me/joinchat/' || target_value END)), lower(${term})) > 0`);
+  }
+  const query = conditions.length ? `SELECT * FROM (${source}) AS queue WHERE ${conditions.join(' AND ')}` : source;
+  const result = await pool.query<TargetRow>(query + ' ORDER BY id DESC LIMIT $2', values);
   const rows = result.rows.slice(0, size);
   return { rows, nextBeforeId: result.rows.length > size ? rows.at(-1)?.id ?? '' : '' };
 }
@@ -84,7 +96,7 @@ export async function withImportedTarget<T>(pool: Pool, { kind, value }: ParsedR
     const result = await client.query<TargetRow>(`
       INSERT INTO telegram_join_targets (target_kind, target_value) VALUES ($1, $2)
       ON CONFLICT (target_kind, target_value) DO UPDATE SET target_value = EXCLUDED.target_value
-      RETURNING *`, [kind, value]);
+      RETURNING *, (xmax <> 0) AS existing`, [kind, value]);
     const row = result.rows[0];
     if (!row) throw failure('INTERNAL');
     const leaving = await client.query(`SELECT 1 FROM telegram_target_removals WHERE status <> 'removed'

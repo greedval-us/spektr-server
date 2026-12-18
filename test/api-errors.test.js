@@ -135,3 +135,11 @@ test('writes the timestamp, canonical error and verified identity into server_lo
     await admin.query('DROP SCHEMA ' + schema + ' CASCADE');
   }
 });
+
+test('connection diagnostics classify SDK timeouts without endpoint data', async () => {
+  const contexts = [];
+  const record = createTelegramErrorRecorder({ query: async (_, params) => contexts.push(JSON.parse(params[3])) });
+  await record({ operation: 'connect', stage: 'transport', error: Error('Connection to private.example timed out after 10s') });
+  await record({ operation: 'connect', stage: 'identity', error: Object.assign(Error(), { cause: { code: 'ECONNRESET' } }) });
+  assert.deepEqual(contexts, [{ reason: 'TIMEOUT', stage: 'transport' }, { reason: 'ECONNRESET', stage: 'identity' }]);
+});

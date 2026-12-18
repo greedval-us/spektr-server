@@ -5,6 +5,13 @@ export function historyKey(chatId: string, topicId = timelineTopic) {
   return chatId + ':' + topicId;
 }
 
+// Telegram dates have second precision. The first second is inclusive.
+export type MonitoringWindow = { startedAt: number; starts?: ReadonlyMap<string, number> };
+
+export function monitoringStart(window: MonitoringWindow | undefined, chatId: string) {
+  return Math.max(window?.startedAt ?? 0, window?.starts?.get(chatId) ?? 0);
+}
+
 type Inbox = { topMessage: number; unreadCount: number; readInboxMaxId: number };
 type Progress = { cursors: ReadonlyMap<string, number>; startedAt: number };
 
@@ -14,8 +21,8 @@ export function dialogRange(row: Inbox, key: string, progress?: Progress) {
   const saved = progress?.cursors.get(key);
   if (saved !== undefined) return saved < top ? { cursor: saved, top } : undefined;
 
-  // The inbox can only expand the initial window. It cannot skip newer messages.
+  // A managed reader seeks by date. Only legacy readers follow the inbox marker.
+  if (progress) return { cursor: 0, top, initialSince: progress.startedAt };
   const unread = unreadCount > 0 && Number.isInteger(readInboxMaxId) && readInboxMaxId >= 0 && top > readInboxMaxId;
-  if (!progress) return unread ? { cursor: readInboxMaxId, top } : undefined;
-  return { cursor: unread ? readInboxMaxId : top, top, initialSince: progress.startedAt };
+  return unread ? { cursor: readInboxMaxId, top } : undefined;
 }

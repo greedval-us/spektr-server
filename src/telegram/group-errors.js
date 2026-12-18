@@ -105,6 +105,7 @@ export function safeError(error) {
   const code = rpcErrorCode(error);
   const fallback = code !== undefined && codeErrors.get(code);
   if (fallback) return new GroupOperationError(...fallback);
-  const timeout = error && typeof error === 'object' && 'name' in error && error.name === 'TimeoutError';
+  const timeout = name === 'TIMEOUT' || code === 'ETIMEDOUT' ||
+    (error && typeof error === 'object' && 'name' in error && error.name === 'TimeoutError');
   return new GroupOperationError(timeout ? 'DEADLINE_EXCEEDED' : 'UNAVAILABLE');
 }

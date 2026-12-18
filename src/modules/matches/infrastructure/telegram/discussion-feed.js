@@ -71,7 +71,7 @@ export async function scanDiscussionFeed(options) {
   if (!group.megagroup) return;
   const key = { userId, channelId, groupId };
   const state = await store.open(key, options.monitoringStartedAt);
-  const start = Math.max(state.startedAt, channel.date ?? 0);
+  const start = Math.max(state.startedAt, channel.date ?? 0, options.localProgress ? options.monitoringStartedAt : 0);
   const peer = utils.getInputPeer(group);
   const batch = await readGroupPage(options, peer, start, state.cursor);
   if (!batch) return readPosts(state);

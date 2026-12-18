@@ -2,7 +2,7 @@ import type {
   JoinWork, OperationError, ParsedReference, Session, TargetRow, TargetStatus,
 } from '../domain/target.ts';
 
-export type Page = { beforeId?: string; limit?: number };
+export type Page = { beforeId?: string; limit?: number; search?: string; status?: string };
 export type Scope = { category: 'joined' | 'waiting'; accountName: string };
 export type Removal =
   | { id: string; expectedAccountName?: string; expectedChatId?: string }
@@ -10,7 +10,7 @@ export type Removal =
 export type RemovalResult = { id: string; status: TargetStatus };
 // A failed transaction can be retried only after a definite rollback. A
 // deadlock gives no safe partition hints, whereas business conflicts do.
-export type PendingBatch = (ParsedReference & { id: string })[] | { reconcile: ParsedReference[] } | null;
+export type PendingBatch = (ParsedReference & { id: string; existing?: boolean })[] | { reconcile: ParsedReference[] } | null;
 
 export type TargetPage = { rows: TargetRow[]; nextBeforeId: string };
 

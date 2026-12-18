@@ -45,9 +45,9 @@ test('target batches return only confirmed ids, skip invalid rows, and report th
   });
   const result = await rpc('addTargets', { references: ['@one', 'bad!', 't.me/one', '@stop', '@last'], refreshMemberships: true });
   assert.deepEqual(requests, [['@one', true], ['bad!', false], ['t.me/one', false], ['@stop', false]]);
-  assert.deepEqual(result, { targetIds: ['9007199254740993', '', '9007199254740993'], errorCode: 'INTERNAL' });
+  assert.deepEqual(result, { targetIds: ['9007199254740993', '', '9007199254740993'], errorCode: 'INTERNAL', duplicateIndexes: [] });
   const next = await rpc('addTargets', { references: ['@two'] });
-  assert.deepEqual(next, { targetIds: ['9007199254740993'], errorCode: '' });
+  assert.deepEqual(next, { targetIds: ['9007199254740993'], errorCode: '', duplicateIndexes: [] });
   assert.deepEqual(requests.at(-1), ['@two', false]);
 });
 

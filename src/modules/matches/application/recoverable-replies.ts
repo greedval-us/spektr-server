@@ -1,6 +1,6 @@
 import { logEvent } from '../../../shared/logger.ts';
 import type { EditJournal, RecordedEdit } from '../ports/edit-journal.ts';
-import type { EditReceipt, PendingReply, Reply, ReplyOutcome, ReplyQueue } from '../ports/history.ts';
+import type { EditReceipt, PendingReply, Reply, ReplyOutcome, ReplyCheck, ReplyQueue } from '../ports/history.ts';
 
 // Ordinary history can be replayed from its cursor. A live edit can be behind
 // that cursor, so keep its coordinates until a durable owner takes over.
@@ -57,7 +57,8 @@ export class RecoverableReplies implements ReplyQueue {
     }
     // Coalesce only until dispatch. An edit arriving during a disk write must
     // acquire a fresh token, even when its predecessor is still unconfirmed.
-    const row = { chatId: item.chatId, messageId: item.messageId, edited: true, editPts: item.editPts };
+    const row = { chatId: item.chatId, messageId: item.messageId, edited: true, editPts: item.editPts,
+      ...(item.parentId && { parentId: item.parentId }), ...(item.rootId && { rootId: item.rootId }) };
     const saved = Promise.resolve().then(async () => {
       this.#pending.delete(key);
       await this.#record(userId, row, true);
@@ -74,7 +75,7 @@ export class RecoverableReplies implements ReplyQueue {
 
   // Invoked by the single reader of the verified identity. Limit the amount
   // brought back into memory even after a long database outage.
-  async due(userId: string, priority?: ReadonlySet<string>, members?: ReadonlySet<string>) {
+  async due(userId: string, priority?: ReadonlySet<string>, members?: ReadonlySet<string>, readable?: ReadonlySet<string>) {
     let edits: RecordedEdit[] = [];
     try { edits = await this.#journal.pending(userId, this.#limit); }
     catch { this.#reportFailure(); }
@@ -88,10 +89,14 @@ export class RecoverableReplies implements ReplyQueue {
       const failure = writes.find(result => result.status === 'rejected');
       if (failure) throw failure.reason;
     }
-    return this.#target.due(userId, priority, members);
+    return this.#target.due(userId, priority, members, readable);
   }
 
-  settle(userId: string, item: PendingReply, resolved: ReplyOutcome) {
-    return this.#target.settle(userId, item, resolved);
+  async recordLimit(userId: string, item: PendingReply, check: ReplyCheck) {
+    await this.#target.recordLimit?.(userId, item, check);
+  }
+
+  settle(userId: string, item: PendingReply, resolved: ReplyOutcome, check?: ReplyCheck) {
+    return this.#target.settle(userId, item, resolved, check);
   }
 }

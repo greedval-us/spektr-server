@@ -100,7 +100,22 @@ test('PostgreSQL creates the monitoring schema in an empty database', {
     assert.notEqual(manual.revision, edited.revision);
     assert.equal(wake.length, 2);
     await history.deferred.settle('101', manual, true);
+    await history.deferred.enqueue('101', { chatId: '-123', messageId: 8 });
+    const [outside] = await history.deferred.due('101');
+    await history.deferred.settle('101', outside, 'before_join');
+    assert.equal((await pool.query('SELECT 1 FROM telegram_deferred_replies WHERE revision=$1', [outside.revision])).rowCount, 0);
     assert.equal((await monitoring.list('', 0)).pending, 0);
+    await t.test('unreachable chats cannot crowd out members or previews and resume when visible', async () => {
+      const queue = history.deferred;
+      for (let i = 1; i <= 15; i++) await queue.enqueue('401', { chatId: '-40', messageId: i });
+      await queue.enqueue('401', { chatId: '-41', messageId: 16 });
+      await queue.enqueue('401', { chatId: '-42', messageId: 17 });
+      const visible = await queue.due('401', new Set(['-42']), new Set(['-41']), new Set(['-41', '-42']));
+      assert.deepEqual(visible.map(row => row.messageId), [17, 16]);
+      const restored = await queue.due('401', undefined, new Set(['-40']), new Set(['-40']));
+      assert.equal(restored.length, 15);
+      for (const item of [...visible, ...restored]) await queue.settle('401', item, true);
+    });
     await t.test('recovery stages exhausted replies once and preserves active timers, identities and edits', async () => {
       const retry = { ...command, revision: report.sources[0].revision, action: 'retry' };
       await pool.query(`INSERT INTO telegram_deferred_replies(telegram_user_id,chat_id,message_id,attempts,retry_at,last_reason)
@@ -158,6 +173,11 @@ test('PostgreSQL creates the monitoring schema in an empty database', {
     await pool.query("DELETE FROM telegram_memberships WHERE account='reader' AND chat_id BETWEEN -351 AND -301");
     const initial = await history.snapshot('reader', '101', 1000);
     assert.equal(initial.lastDiscussionId, null);
+    const firstSeen = initial.starts.get('-123');
+    assert.ok(firstSeen > 1000);
+    assert.equal(initial.starts.get('-1001234567890'), initial.visitors[0].since);
+    await pool.query("UPDATE telegram_memberships SET title='Source renamed' WHERE account='reader' AND chat_id=-123");
+    assert.equal((await history.snapshot('reader', '101', 2000)).starts.get('-123'), firstSeen);
     await history.saveDiscussionPosition('101', '-1001234567890');
     assert.equal((await history.snapshot('reader-b', '102', 2000)).lastDiscussionId, null);
     assert.equal(initial.visitors.length, 1);

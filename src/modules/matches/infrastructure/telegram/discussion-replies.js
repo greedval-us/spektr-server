@@ -57,7 +57,13 @@ export class DiscussionReplies {
     if (this.#threads.has(key)) return classify(message, this.#threads.get(key));
     const chat = message.chat;
     if (chat && (('broadcast' in chat && chat.broadcast) || ('hasLink' in chat && !chat.min && chat.hasLink === false))) return;
-    const origin = await this.#loader.load(groupId, rootId, loadRoot, fetch);
+    let origin = await this.#loader.load(groupId, rootId, loadRoot, fetch);
+    if (origin === pendingDiscussionCheck && loadRoot?.recover && !this.#threads.has(key)) {
+      const recovered = await loadRoot.recover(rootId);
+      // An unlinked group can gain a channel later. Do not cache this negative result.
+      if (recovered === null && !this.#threads.has(key)) return;
+      if (recovered) origin = recovered;
+    }
     // The channel scan may have learned more while the group request was queued.
     if (this.#threads.has(key)) return classify(message, this.#threads.get(key));
     if (origin !== pendingDiscussionCheck) this.#remember(key, origin);

@@ -9,7 +9,12 @@ export class Recovery {
   #blockedUntil = 0;
   #config;
 
-  constructor(config: SupervisionConfig) { this.#config = config; }
+  readonly #random: () => number;
+
+  constructor(config: SupervisionConfig, random = Math.random) {
+    this.#config = config;
+    this.#random = random;
+  }
 
   begin(now: number) {
     if (this.#blockedUntil > now) throw failure('RESOURCE_EXHAUSTED');
@@ -36,7 +41,9 @@ export class Recovery {
         typeof error.retryAfterSeconds === 'number' && Number.isFinite(error.retryAfterSeconds)) {
       this.#blockedUntil = now + error.retryAfterSeconds * 1000;
     }
-    this.due = Math.max(this.#blockedUntil, now + delay);
+    // A shared outage should not synchronize all accounts on the next tick.
+    const spread = Math.floor(delay * (this.#config.jitter ?? 0) * this.#random());
+    this.due = Math.max(this.#blockedUntil, now + delay + spread);
     this.state = 'recovering';
   }
 

@@ -90,5 +90,77 @@ test('protected previews and foreign roots cannot supply content', async () => {
     : new Api.Message({ id, date: 42, peerId: new Api.PeerChannel({ channelId: 444n }) }));
   await retryReplies(options);
   assert.deepEqual(state.saved, []);
-  assert.deepEqual(state.results.slice(12), Array(12).fill(false));
+  assert.deepEqual(state.results.slice(12), Array(12).fill('root_unverified'));
+});
+
+test('direct replies recover missing parents in one guarded lookup and process the newest revision once', async () => {
+  const { options, state, message, chatId } = fixture();
+  options.due = [
+    { chatId, messageId: 100, revision: '9007199254740993', edited: true, editPts: 20 },
+    { chatId, messageId: 101, revision: '8' },
+    { chatId, messageId: 100, revision: '9007199254740992' },
+  ];
+  const revisions = [];
+  options.store.deferred.settle = async (_, item, result) => revisions.push([item.revision, result]);
+  options.client.getMessages = async (_, { ids }) => {
+    state.calls.push(ids);
+    if (ids[0] instanceof Api.InputMessageReplyTo) return [message(11), message(10)];
+    return ids.filter(id => id >= 100).map(message);
+  };
+  await retryReplies(options);
+  assert.deepEqual(state.saved, ['100', '101']);
+  assert.deepEqual(revisions, [['9007199254740993', true], ['8', true]]);
+  assert.deepEqual(state.calls.slice(0, 2), [[100, 101], [10, 11]]);
+  assert.deepEqual(state.calls[2].map(input => input.id), [100, 101]);
+});
+
+test('a missing parent stays unconfirmed, and a fallback cannot replace it with another ID', async () => {
+  const { options, state, message } = fixture();
+  options.due = options.due.slice(0, 1);
+  options.client.getMessages = async (_, { ids }) => ids[0] === 100 ? [message(100)] : [message(9)];
+  await retryReplies(options);
+  assert.deepEqual(state.saved, []);
+  assert.deepEqual(state.results, ['root_missing']);
+});
+
+test('preview access revoked during parent recovery prevents delivery', async () => {
+  const { options, state, message } = fixture();
+  options.due = options.due.slice(0, 1);
+  options.client.getMessages = async (_, { ids }) => {
+    if (ids[0] instanceof Api.InputMessageReplyTo) {
+      state.active = false;
+      return [message(10)];
+    }
+    return ids[0] === 100 ? [message(100)] : [];
+  };
+  await retryReplies(options);
+  assert.deepEqual(state.saved, []);
+  assert.deepEqual(state.results, [null]);
+});
+
+test('protected parents cannot authorize delivery even when returned by the fallback', async () => {
+  const { options, state, message } = fixture();
+  options.due = options.due.slice(0, 1);
+  options.client.getMessages = async (_, { ids }) => {
+    if (ids[0] instanceof Api.InputMessageReplyTo) return [Object.assign(message(10), { noforwards: true })];
+    return ids[0] === 100 ? [message(100)] : [];
+  };
+  await retryReplies(options);
+  assert.deepEqual(state.saved, []);
+  assert.deepEqual(state.results, ['root_restricted']);
+});
+
+test('nested replies cannot use a direct parent in place of a missing thread root', async () => {
+  const { options, state, message } = fixture();
+  options.due = options.due.slice(0, 1);
+  const reply = message(100);
+  reply.replyTo.replyToTopId = 7;
+  options.client.getMessages = async (_, { ids }) => {
+    state.calls.push(ids);
+    return ids[0] === 100 ? [reply] : [];
+  };
+  await retryReplies(options);
+  assert.deepEqual(state.calls, [[100], [7]]);
+  assert.deepEqual(state.saved, []);
+  assert.deepEqual(state.results, ['root_missing']);
 });
