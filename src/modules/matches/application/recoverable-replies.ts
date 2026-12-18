@@ -74,7 +74,7 @@ export class RecoverableReplies implements ReplyQueue {
 
   // Invoked by the single reader of the verified identity. Limit the amount
   // brought back into memory even after a long database outage.
-  async due(userId: string, priority?: ReadonlySet<string>) {
+  async due(userId: string, priority?: ReadonlySet<string>, members?: ReadonlySet<string>) {
     let edits: RecordedEdit[] = [];
     try { edits = await this.#journal.pending(userId, this.#limit); }
     catch { this.#reportFailure(); }
@@ -88,7 +88,7 @@ export class RecoverableReplies implements ReplyQueue {
       const failure = writes.find(result => result.status === 'rejected');
       if (failure) throw failure.reason;
     }
-    return this.#target.due(userId, priority);
+    return this.#target.due(userId, priority, members);
   }
 
   settle(userId: string, item: PendingReply, resolved: ReplyOutcome) {

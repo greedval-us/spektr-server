@@ -1,4 +1,4 @@
-import { replyPageSize } from '../../../../config/telegram.js';
+import { replyBatchLimit, replyPageSize } from '../../../../config/telegram.js';
 import type { Pool } from 'pg';
 import { deferredBatch } from '../../../../config/database.js';
 import type { PendingReply, Reply, ReplyOutcome, ReplyQueue } from '../../ports/history.ts';
@@ -53,7 +53,7 @@ export class DeferredReplies implements ReplyQueue {
       rows.map(r => r.edited ?? false), rows.map(r => r.editPts)]);
   }
 
-  async due(userId: string, priority?: ReadonlySet<string>) {
+  async due(userId: string, priority?: ReadonlySet<string>, members?: ReadonlySet<string>) {
     // Limit both index scans before merging. At least eight places remain
     // available in chronological order even under constant manual refresh.
     const candidates = `SELECT chat_id, message_id, revision, edited, edit_pts, retry_at ${due}`;
@@ -63,6 +63,19 @@ export class DeferredReplies implements ReplyQueue {
     ${fields} FROM batch ORDER BY (chat_id,message_id) IN (SELECT chat_id,message_id FROM requested) DESC,
       retry_at, chat_id, message_id LIMIT ${replyPageSize}` : `${fields} ${due} ${oldest} LIMIT ${replyPageSize}`;
     const { rows } = await this.#pool.query<ReplyRow>(selection, priority?.size ? [userId, [...priority]] : [userId]);
+    // Keep the fair first page. Only expand existing member batches, never visitor
+    // previews (one RPC per reply) or explicitly paced manual recovery slots.
+    if (rows.length === replyPageSize && members?.size) {
+      const chats = [...new Set(rows.map(row => row.chatId).filter(id => members.has(id)))];
+      if (chats.length) {
+        const extra = await this.#pool.query<ReplyRow>(`${fields} ${due}
+          AND chat_id=ANY($2::bigint[]) AND attempts<8
+          AND (chat_id,message_id) NOT IN (SELECT * FROM unnest($3::bigint[],$4::integer[]))
+          ${oldest} LIMIT $5`, [userId, chats, rows.map(r => r.chatId), rows.map(r => r.messageId),
+          replyBatchLimit - replyPageSize]);
+        rows.push(...extra.rows);
+      }
+    }
     return rows.map(({ edited, editPts, ...row }) => ({
       ...row, ...(edited && { edited }), ...(editPts != null && { editPts }),
     }));

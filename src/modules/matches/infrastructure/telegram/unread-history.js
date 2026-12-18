@@ -92,8 +92,9 @@ export function createUnreadHistory(client, { account = '', userId = '', health,
       for (const id of dialogs.discussions.keys()) if (!commentsEnabled(id)) dialogs.discussions.delete(id);
       const idle = planChecks(dialogs, idleChecks, priority, health);
       // Freeze the due revisions before a manual page can enqueue more work.
-      const due = snapshot ? await historyStore?.deferred?.due(userId, priority) : undefined;
-      let replyBacklog = due?.length === replyPageSize;
+      const members = new Set([...dialogs.readable.keys()].filter(id => canReadChat(id)));
+      const due = snapshot ? await historyStore?.deferred?.due(userId, priority, members) : undefined;
+      let replyBacklog = (due?.length ?? 0) >= replyPageSize;
       async function replay() {
         if (!snapshot || !historyStore || !due?.length) return;
         await retryReplies({ client, snapshot, store: historyStore, account, userId, memberships, due,

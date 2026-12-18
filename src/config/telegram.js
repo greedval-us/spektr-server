@@ -59,6 +59,8 @@ export const joinWorkerSchedule = Object.freeze({
 export const joinAttemptIntervalSeconds = 75 * 60;
 
 export const replyPageSize = 12;
+// Additional IDs for member chats already included in this sweep's Telegram calls.
+export const replyBatchLimit = 48;
 
 export const unreadSchedule = Object.freeze({
   pageSize: 100,

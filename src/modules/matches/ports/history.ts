@@ -10,7 +10,7 @@ export type ReplyOutcome = boolean | null | 'transient' | 'access' | 'before_joi
 export interface ReplyQueue {
   beginEdit?(userId: string, item: Reply): Promise<EditReceipt>;
   enqueue(userId: string, item: Reply): Promise<void>;
-  due(userId: string, priority?: ReadonlySet<string>): Promise<PendingReply[]>;
+  due(userId: string, priority?: ReadonlySet<string>, members?: ReadonlySet<string>): Promise<PendingReply[]>;
   settle(userId: string, item: PendingReply, resolved: ReplyOutcome): Promise<void>;
 }
 export interface HistoryStore {

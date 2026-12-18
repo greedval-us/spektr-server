@@ -10,7 +10,7 @@ export function createRootLoader({ client, request }, { page, peer, start }) {
   const groupId = utils.getPeerId(peer);
   const pageById = new Map(page.map(message => [message.id, message]));
   // Resolve any older roots together; a busy group can contain many independent threads.
-  /** @type {Map<number, Api.Message> | undefined} */
+  /** @type {Promise<Map<number, Api.Message>> | undefined} */
   let olderRoots;
   /** @param {number} id @param {number} cursor */
   return async function loadRoot(id, cursor) {
@@ -22,10 +22,12 @@ export function createRootLoader({ client, request }, { page, peer, start }) {
         const root = discussionRootId(message, groupId);
         if (message.id > cursor && message.date >= start && root && !pageById.has(root)) ids.add(root);
       }
-      const roots = await request(() => client.getMessages(peer, { ids: [...ids] }));
-      olderRoots = new Map(roots.filter(Boolean).map(root => [root.id, root]));
+      // Share the failure too. Repeating a failed lookup per reply can stall
+      // the whole sweep. The next page gets a fresh loader.
+      olderRoots = Promise.resolve().then(() => request(() => client.getMessages(peer, { ids: [...ids] })))
+        .then(roots => new Map(roots.filter(Boolean).map(root => [root.id, root])));
     }
-    return olderRoots.get(id);
+    return (await olderRoots).get(id);
   };
 }
 
