@@ -7,11 +7,11 @@ export const pendingDiscussionCheck = Symbol('pendingDiscussionCheck');
 
 // Missing access leaves a root unresolved. A verified ordinary message can be cached as null.
 /** @param {unknown} root @param {number} rootId @param {string} groupId */
-export async function verifyReplyRoot(root, rootId, groupId) {
+export async function verifyReplyRoot(root, rootId, groupId, preview = false) {
   if (!(root instanceof Api.Message) || root.id !== rootId || !root.peerId ||
       utils.getPeerId(root.peerId) !== groupId) return pendingDiscussionCheck;
   const group = root.chat;
-  if (group && (group instanceof Api.ChannelForbidden || ('left' in group && group.left) ||
+  if (group && (group instanceof Api.ChannelForbidden || (!preview && 'left' in group && group.left) ||
       ('deactivated' in group && group.deactivated) || ('bannedRights' in group && group.bannedRights?.viewMessages))) {
     return pendingDiscussionCheck;
   }

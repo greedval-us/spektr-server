@@ -9,6 +9,7 @@ import { safeError } from '../../../../telegram/group-errors.js';
 import { SweepMemberships } from './sweep-memberships.ts';
 import { unreadTopicPage } from './unread-dialogs.js';
 import { acknowledgeHistory } from './unread-receipts.js';
+import { paused } from './history-access.ts';
 
 export { unreadDialogs } from './unread-dialogs.js';
 
@@ -44,13 +45,17 @@ async function initialize(chat, start, queries, { advance, eligible, check }) {
 }
 
 /** @param {Unread} chat @param {import('./types.ts').GroupPage} batch @param {ReadOptions} options */
-async function processPage(chat, { page: messages, peer, start }, { client, request, check, processMessage, defer }) {
+async function processPage(chat, { page: messages, peer, start }, { client, request, check, processMessage, defer, eligible }) {
   /** @type {ReturnType<typeof createRootLoader> | undefined} */
   let roots;
   /** @param {number} id */
-  const loadRoot = id => {
+  const loadRoot = async id => {
     roots ??= createRootLoader({ client, request }, { page: messages, peer, start });
-    return roots(id, chat.cursor);
+    const root = await roots(id, chat.cursor);
+    check();
+    if (eligible && !await eligible()) throw paused;
+    check();
+    return root;
   };
   let processedThrough = chat.cursor;
   let writeError;
@@ -61,6 +66,7 @@ async function processPage(chat, { page: messages, peer, start }, { client, requ
       try {
         await processMessage(message, undefined, loadRoot, chat.visitor?.chatId, defer && (() => defer(message.id)));
       } catch (error) {
+        if (error === paused) throw error;
         writeError = safeError(error);
         if (writeError.code === 'RESOURCE_EXHAUSTED') throw writeError;
         break;

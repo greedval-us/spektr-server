@@ -63,8 +63,8 @@ export class DeferredReplies implements ReplyQueue {
     ${fields} FROM batch ORDER BY (chat_id,message_id) IN (SELECT chat_id,message_id FROM requested) DESC,
       retry_at, chat_id, message_id LIMIT ${replyPageSize}` : `${fields} ${due} ${oldest} LIMIT ${replyPageSize}`;
     const { rows } = await this.#pool.query<ReplyRow>(selection, priority?.size ? [userId, [...priority]] : [userId]);
-    // Keep the fair first page. Only expand existing member batches, never visitor
-    // previews (one RPC per reply) or explicitly paced manual recovery slots.
+    // Keep the fair first page. Only expand existing member batches. Previews
+    // stay bounded by the first page and recovery keeps its scheduled slots.
     if (rows.length === replyPageSize && members?.size) {
       const chats = [...new Set(rows.map(row => row.chatId).filter(id => members.has(id)))];
       if (chats.length) {

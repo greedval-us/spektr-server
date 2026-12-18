@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from 'pg';
 import { lockMembershipPublication } from '../../../db/membership-lock.ts';
+import { recoverJoinedReplies } from '../../../db/joined-replies.ts';
 import { transaction } from '../../../db/pool.js';
 import { failure } from '../../../errors.js';
 import { positiveId, requireAccountName } from '../../../request-validation.js';
@@ -17,7 +18,7 @@ async function writeSnapshot(client: PoolClient, accountName: string, userId: st
     VALUES ($1, $2, clock_timestamp(), coalesce($3::timestamptz, statement_timestamp()))
     ON CONFLICT (account) DO UPDATE SET telegram_user_id = EXCLUDED.telegram_user_id,
       synced_at = clock_timestamp(), scan_started_at = EXCLUDED.scan_started_at`, [accountName, userId, startedAt]);
-  await client.query(`
+  const joined = await client.query<{ chat_id: string }>(`
     WITH incoming AS (
       SELECT * FROM jsonb_to_recordset($2::jsonb) AS m("chatId" bigint, title text, username text, kind text)
       WHERE NOT EXISTS (SELECT 1 FROM telegram_target_removals r JOIN telegram_membership_snapshots s
@@ -26,13 +27,19 @@ async function writeSnapshot(client: PoolClient, accountName: string, userId: st
     ), departed AS (
       DELETE FROM telegram_memberships m WHERE m.account = $1
         AND NOT EXISTS (SELECT 1 FROM incoming i WHERE i."chatId" = m.chat_id)
+    ), changed AS (
+      INSERT INTO telegram_memberships AS m (account, chat_id, title, username, kind)
+      SELECT $1, "chatId", title, username, kind FROM incoming
+      ON CONFLICT (account, chat_id) DO UPDATE
+        SET title = EXCLUDED.title, username = EXCLUDED.username, kind = EXCLUDED.kind
+        WHERE (m.title, m.username, m.kind) IS DISTINCT FROM (EXCLUDED.title, EXCLUDED.username, EXCLUDED.kind)
+      RETURNING m.chat_id
     )
-    INSERT INTO telegram_memberships AS m (account, chat_id, title, username, kind)
-    SELECT $1, "chatId", title, username, kind FROM incoming
-    ON CONFLICT (account, chat_id) DO UPDATE
-      SET title = EXCLUDED.title, username = EXCLUDED.username, kind = EXCLUDED.kind
-      WHERE (m.title, m.username, m.kind) IS DISTINCT FROM (EXCLUDED.title, EXCLUDED.username, EXCLUDED.kind)`,
+    -- The outer read sees the snapshot before the write, excluding title changes.
+    SELECT chat_id::text FROM changed c WHERE NOT EXISTS
+      (SELECT 1 FROM telegram_memberships previous WHERE previous.account=$1 AND previous.chat_id=c.chat_id)`,
   [accountName, JSON.stringify(memberships)]);
+  return joined.rows.map(row => row.chat_id);
 }
 
 export function createMembershipPublisher(pool: Pool, applySnapshot: ApplySnapshot,
@@ -60,8 +67,9 @@ export function createMembershipPublisher(pool: Pool, applySnapshot: ApplySnapsh
       if (startedAt && (await client.query(`SELECT 1 FROM telegram_membership_snapshots
         WHERE account=$1 AND telegram_user_id=$2 AND last_conflict_exit_at >= $3::timestamptz`,
       [accountName, userId, startedAt])).rowCount) return false;
-      await writeSnapshot(client, accountName, userId, memberships, startedAt);
+      const joined = await writeSnapshot(client, accountName, userId, memberships, startedAt);
       await applySnapshot(client, accountName, userId);
+      if (joined.length) await recoverJoinedReplies(client, accountName, userId, joined);
       return true;
     });
     if (published) await onMembershipsChanged?.(accountName);

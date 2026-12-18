@@ -36,8 +36,9 @@ export async function retryReplies(options: RetryOptions) {
       const { invoke, request } = options.requestsFor(guard, chatId);
       const member = readable.get(chatId);
       const target = !member && snapshot.visitors.find(row => row.chatId === chatId);
-      const visitor = target && await store.eligible(account, userId, target)
-        ? (await visitorHistory(invoke, target, snapshot))[0] : undefined;
+      if (target && !await store.eligible(account, userId, target)) throw paused;
+      const visitor = target
+        ? await batches.preview(chatId, () => visitorHistory(invoke, target, snapshot)) : undefined;
       const entity = member ?? visitor?.entity;
       if (!entity) { await settle('access'); continue; }
       expires = visitor?.expires;
@@ -45,9 +46,12 @@ export async function retryReplies(options: RetryOptions) {
       if (since == null) { await settle('access'); continue; }
       const allowed = async () => {
         guard();
-        return !target || store.eligible(account, userId, target);
+        const eligible = !target || await store.eligible(account, userId, target);
+        guard();
+        return eligible;
       };
-      const page = visitor ? batches.visitor(entity, request) : await batches.member(entity, request, since);
+      if (!await allowed()) throw paused;
+      const page = await batches.page(entity, request, since, Boolean(visitor));
       const get = async (id: number) => {
         if (!await allowed()) throw paused;
         const message = await (id === messageId ? page.message(id) : page.root(id));
