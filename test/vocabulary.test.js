@@ -70,14 +70,14 @@ test('a Wiktionary update survives restart, rollback and damaged downloads', asy
   const file = join(dir, 'test.bin');
   const data = gunzipSync(wiki.archive);
   const old = gzipSync(Buffer.concat([Buffer.from('2025-01-01'), data.subarray(10)]));
-  const updates = new WikiUpdates(old);
+  const updates = new WikiUpdates(old, 768);
   const table = Wiktionary.prepare(wiki.archive);
   const transfer = [table.data.buffer, table.rows.buffer, table.starts.buffer];
   const prepared = structuredClone({ archive: wiki.archive, table }, { transfer });
   assert.equal(await updates.refresh(file, async () => prepared), true);
   assert.equal(await updates.refresh(file, async () => old), false);
   await assert.rejects(updates.refresh(file, async () => Buffer.from('bad')));
-  const restored = new WikiUpdates(old);
+  const restored = new WikiUpdates(old, 768);
   assert.equal(await restored.restore(file), true);
   assert.equal(restored.current.date, wiki.current.date);
   const bad = await readFile(file);

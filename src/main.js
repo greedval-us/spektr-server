@@ -16,7 +16,7 @@ async function main() {
   const config = await loadConfig(process.env);
   const { accounts, directory, host, port } = config;
   const rpcConfig = await grpcConfig(process.env, directory);
-  const pool = createPool(process.env.DATABASE_URL || undefined);
+  const pool = createPool(process.env.DATABASE_URL || undefined, config.poolSize);
   const retention = new WorkspaceRetention(pool, config.retentionDays);
   const server = createHealthServer(pool);
   const journal = new LocalEditJournal(directory);
@@ -61,7 +61,7 @@ async function main() {
     await once(server, 'listening');
     console.info(`Spektr запущен. HTTP ${port}, gRPC ${rpc.port}. Сохранено сессий: ${restorableAccounts.length}.`);
     supervisor.start(name => sessions.connect({ accountName: name }), monitor.probe);
-    restoring = restoreAccounts(restorableAccounts, handlers, shutdown.signal).then(() => {
+    restoring = restoreAccounts(restorableAccounts, handlers, shutdown.signal, config.supervision.concurrency).then(() => {
       if (!shutdown.signal.aborted) worker.start();
     });
     await stopped;

@@ -1,11 +1,11 @@
 import { errorCode } from '../errors.js';
 import { logEvent } from '../shared/logger.ts';
-import { telegramConfig } from '../config/telegram.js';
 
 /** @param {string[]} accounts
  * @param {Pick<ReturnType<typeof import('../modules/sessions/index.ts').createSessionService>, 'connect'>} sessions
- * @param {AbortSignal} signal */
-export async function restoreAccounts(accounts, sessions, signal) {
+ * @param {AbortSignal} signal
+ * @param {number} concurrency */
+export async function restoreAccounts(accounts, sessions, signal, concurrency) {
   const remaining = accounts.values();
   async function worker() {
     for (const accountName of remaining) {
@@ -18,5 +18,5 @@ export async function restoreAccounts(accounts, sessions, signal) {
     }
   }
   // Bound simultaneous MTProto handshakes while the API already accepts requests.
-  await Promise.all(Array.from({ length: Math.min(telegramConfig.maxConcurrentRestores, accounts.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(concurrency, accounts.length) }, worker));
 }

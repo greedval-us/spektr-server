@@ -1,3 +1,4 @@
+import { readPositiveInteger } from './integer.ts';
 import { telegramConfig, unreadSchedule } from './telegram.js';
 
 export type SupervisionConfig = {
@@ -21,6 +22,7 @@ export function supervisionConfig(env: NodeJS.ProcessEnv = {}): SupervisionConfi
   const retry = env.SESSION_RETRY_MS;
   return {
     ...defaults,
+    concurrency: readPositiveInteger(env, 'SESSION_RESTORE_CONCURRENCY', defaults.concurrency, 128),
     retryMs: retry ? retry.split(',').map(value => duration('SESSION_RETRY_MS', value.trim())) : defaults.retryMs,
     probeMs: number('SESSION_PROBE_MS', defaults.probeMs),
     staleMs: number('SESSION_STALE_MS', defaults.staleMs),

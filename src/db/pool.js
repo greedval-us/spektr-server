@@ -3,9 +3,10 @@ import pg from 'pg';
 import { databaseTimeouts } from '../config/database.js';
 import { transactionOnClient } from './transaction-on-client.ts';
 
-/** @param {string} [connectionString] */
-export function createPool(connectionString) {
-  const pool = new pg.Pool({ connectionString, connectionTimeoutMillis: databaseTimeouts.connectionMs });
+/** @param {string} [connectionString]
+ * @param {number} [max] */
+export function createPool(connectionString, max = 10) {
+  const pool = new pg.Pool({ max, connectionString, connectionTimeoutMillis: databaseTimeouts.connectionMs });
   pool.on('error', () => logEvent('database.idle.lost'));
   return pool;
 }
