@@ -15,7 +15,10 @@ export class WikiUpdates {
   #pending: Promise<boolean> | undefined;
   #snapshot;
 
-  constructor(archive: Uint8Array) {
+  readonly #heapMb: number;
+
+  constructor(archive: Uint8Array, heapMb: number) {
+    this.#heapMb = heapMb;
     this.#snapshot = { archive, hash: digest(archive), current: new Wiktionary(archive) };
   }
 
@@ -59,7 +62,7 @@ export class WikiUpdates {
 
   #fetch = (date: string) => new Promise<Download>((resolve, reject) => {
     const worker = this.#worker = new Worker(new URL('./wiki-worker.ts', import.meta.url), {
-      workerData: date, resourceLimits: { maxOldGenerationSizeMb: 768 },
+      workerData: date, resourceLimits: { maxOldGenerationSizeMb: this.#heapMb },
     });
     worker.once('message', resolve);
     worker.once('error', reject);

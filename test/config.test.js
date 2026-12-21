@@ -4,6 +4,24 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { loadConfig } from '../src/config/index.js';
+import { restoreAccounts } from '../src/runtime/restore-accounts.js';
+
+test('startup restoration bounds parallel connections and visits each account once', async () => {
+  const accounts = ['a', 'b', 'c', 'd', 'e'];
+  const seen = [];
+  let active = 0;
+  let peak = 0;
+  await restoreAccounts(accounts, {
+    async connect({ accountName }) {
+      seen.push(accountName);
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setImmediate(resolve));
+      active--;
+    },
+  }, new AbortController().signal, 3);
+  assert.equal(peak, 3);
+  assert.deepEqual(seen, accounts);
+});
 
 test('session scan concurrency and shared chat retry accept only bounded positive integers', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'spektr-settings-'));
@@ -13,9 +31,18 @@ test('session scan concurrency and shared chat retry accept only bounded positiv
   for (const overrides of [{}, { SESSION_SCAN_CONCURRENCY: '', SHARED_CHAT_RETRY_MS: '' }]) {
     const config = await loadConfig({ ...env, ...overrides });
     assert.equal(config.sessionScanConcurrency, 16);
+    assert.equal(config.supervision.concurrency, 2);
+    assert.equal(config.poolSize, 10);
     assert.equal(config.sharedChatRetryMs, 60_000);
     assert.deepEqual(config.sharedChatIds, []);
     assert.equal(config.retentionDays, 0);
+  }
+  const tuned = await loadConfig({ ...env, SESSION_RESTORE_CONCURRENCY: '3', PG_POOL_MAX: '12' });
+  assert.equal(tuned.supervision.concurrency, 3);
+  assert.equal(tuned.poolSize, 12);
+  await assert.rejects(loadConfig({ ...env, PG_POOL_MAX: '3' }), /PG_POOL_MAX/);
+  for (const value of ['0', '129', '1.5']) {
+    await assert.rejects(loadConfig({ ...env, SESSION_RESTORE_CONCURRENCY: value }), /SESSION_RESTORE_CONCURRENCY/);
   }
   const policy = await loadConfig({ ...env, SHARED_CHAT_EXIT_IDS: '-11, -12,-11', WORKSPACE_RETENTION_DAYS: '90' });
   assert.deepEqual(policy.sharedChatIds, ['-11', '-12']);

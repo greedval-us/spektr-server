@@ -1,4 +1,5 @@
 import { logEvent } from '../shared/logger.ts';
+import { readPositiveInteger } from './integer.ts';
 import { supervisionConfig } from './supervision.ts';
 import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { isValidAccountName } from '../contracts/telegram.js';
@@ -8,19 +9,6 @@ import { networkDefaults, readPort } from './network.js';
 import { joinAttemptIntervalSeconds, joinWorkerSchedule, telegramConfig } from './telegram.js';
 
 export const ruleRefreshIntervalMs = 30_000;
-
-/** @param {NodeJS.ProcessEnv} env
- * @param {'JOIN_ATTEMPT_INTERVAL_SECONDS' | 'RULE_REFRESH_INTERVAL_MS' | 'SESSION_SCAN_CONCURRENCY' | 'SHARED_CHAT_RETRY_MS' | 'WORKSPACE_RETENTION_DAYS'} name
- * @param {number} fallback
- * @param {number} [maximum] */
-function readPositiveInteger(env, name, fallback, maximum = 2_147_483_647) {
-  const raw = env[name];
-  if (raw == null || raw === '') return fallback;
-  if (!/^[1-9]\d*$/.test(raw) || Number(raw) > maximum) {
-    throw new Error(`${name} должен быть целым числом от 1 до ${maximum}`);
-  }
-  return Number(raw);
-}
 
 /** @param {NodeJS.ProcessEnv} env */
 export function telegramCredentials(env) {
@@ -86,6 +74,8 @@ export async function loadConfig(env) {
   const joinInterval = readPositiveInteger(env, 'JOIN_ATTEMPT_INTERVAL_SECONDS', joinAttemptIntervalSeconds);
   const refreshInterval = readPositiveInteger(env, 'RULE_REFRESH_INTERVAL_MS', ruleRefreshIntervalMs);
   const sessionScanConcurrency = readPositiveInteger(env, 'SESSION_SCAN_CONCURRENCY', telegramConfig.maxConcurrentSessionReads, 128);
+  const poolSize = readPositiveInteger(env, 'PG_POOL_MAX', 10, 1024);
+  if (poolSize < 4) throw new Error('PG_POOL_MAX должен быть не меньше 4');
   const retentionDays = env.WORKSPACE_RETENTION_DAYS
     ? readPositiveInteger(env, 'WORKSPACE_RETENTION_DAYS', 90, 36500) : 0;
   const sharedChatIds = [...new Set((env.SHARED_CHAT_EXIT_IDS || '').split(',').map(id => id.trim()).filter(Boolean))];
@@ -118,5 +108,5 @@ export async function loadConfig(env) {
   const credentials = env.TELEGRAM_API_ID || env.TELEGRAM_API_HASH
     ? telegramCredentials(env) : { apiId: undefined, apiHash: undefined };
   return { host, port, accounts, directory, matchRules, joinInterval, refreshInterval,
-    sessionScanConcurrency, retentionDays, sharedChatIds, sharedChatRetryMs, supervision: supervisionConfig(env), ...credentials };
+    poolSize, sessionScanConcurrency, retentionDays, sharedChatIds, sharedChatRetryMs, supervision: supervisionConfig(env), ...credentials };
 }
