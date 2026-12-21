@@ -23,7 +23,9 @@ service TelegramSessions {
   // Append collections and same-ID reasons in order. The last frame carries the cursor.
   rpc StreamMatch(MatchFeedRequest) returns (stream MatchFeedPage);
   rpc GetMatchUnreadCount(EmptyRequest) returns (MatchUnreadCount);
+  rpc GetFilteredMatchUnreadCount(MatchFeedRequest) returns (MatchUnreadCount);
   rpc MarkMatchesViewed(MatchViewRequest) returns (MatchUnreadCount);
+  rpc MarkFilteredMatchesViewed(MatchFeedRequest) returns (EmptyRequest);
   rpc ListRules(RulePageRequest) returns (RulePage);
   // One snapshot. The first frame carries total and collections_version.
   // Concatenate repeated fields in order, publish only after a successful end.

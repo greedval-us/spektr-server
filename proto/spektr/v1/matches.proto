@@ -14,6 +14,7 @@ message MatchFeedRequest {
   ReviewFilter review = 8;
   string sort_by = 9;
   bool ascending = 10;
+  bool unread_only = 11;
 }
 
 message ReviewFilter {

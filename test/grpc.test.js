@@ -164,7 +164,21 @@ test('unread count, visible IDs and feed use the same authenticated viewer for e
   const read = (viewer, ids = null) => { calls.push({ viewer, ids }); return counted; };
   const client = await serve(t, {
     matchViews: { count: read, mark: (viewer, { ids }) => read(viewer, ids) },
-    matchFeed: { list: (_request, viewer) => { read(viewer); return { items: [{ id: item, viewed: true }] }; } },
+    matchFeed: {
+      list: (_request, viewer) => { read(viewer); return { items: [{ id: item, viewed: true }] }; },
+      countUnread: (request, viewer) => {
+        assert.equal(request.kind, 'comment');
+        assert.equal(request.review.favorites, true);
+        return read(viewer);
+      },
+      markFiltered: (request, viewer) => {
+        assert.equal(request.unreadOnly, true);
+        assert.equal(request.kind, 'comment');
+        assert.equal(request.review.favorites, true);
+        read(viewer);
+        return {};
+      },
+    },
   }, { accepts: async value => [first, second].includes(value) });
   const invoke = (method, credential, value = {}) => {
     const headers = new grpc.Metadata();
@@ -172,7 +186,7 @@ test('unread count, visible IDs and feed use the same authenticated viewer for e
     return new Promise((resolve, reject) => client[method](value, headers, options(),
       (error, response) => error ? reject(error) : resolve(response)));
   };
-  for (const method of ['markMatchesViewed', 'getMatchUnreadCount']) {
+  for (const method of ['markMatchesViewed', 'getMatchUnreadCount', 'getFilteredMatchUnreadCount', 'markFilteredMatchesViewed']) {
     await assert.rejects(invoke(method), { code: grpc.status.UNAUTHENTICATED });
     await assert.rejects(invoke(method, 'unknown'), { code: grpc.status.UNAUTHENTICATED });
   }
@@ -188,6 +202,11 @@ test('unread count, visible IDs and feed use the same authenticated viewer for e
   assert.notEqual(calls[3].viewer, calls[0].viewer);
   assert.deepEqual(calls[1].ids, [item]);
   assert.deepEqual(calls[4], { viewer: 'server-admin', ids: [] });
+  const query = { kind: 'comment', review: { favorites: true } };
+  assert.deepEqual(await invoke('getFilteredMatchUnreadCount', second, query), counted);
+  assert.equal(calls[5].viewer, calls[3].viewer);
+  await invoke('markFilteredMatchesViewed', second, { ...query, unreadOnly: true });
+  assert.equal(calls[6].viewer, calls[3].viewer);
 });
 
 test('catalog RPCs require access and preserve rule IDs and collection membership', async t => {
