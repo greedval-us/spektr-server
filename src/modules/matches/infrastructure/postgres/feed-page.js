@@ -16,7 +16,7 @@ function labelsVersion(labels) {
 }
 
 /** @param {StoredItem} row */
-function feedItem({ chatId, messageId, chatKind, sourceUsername, sourceKind, discussion, sentAt, detectedAt, viewed, ...item }) {
+function feedItem({ author, avatarSession, avatarSender, chatId, messageId, chatKind, sourceUsername, sourceKind, discussion, sentAt, detectedAt, viewed, ...item }) {
   let postUrl = '';
   let commentUrl = '';
   if (item.kind === matchKinds.comment) {
@@ -24,7 +24,12 @@ function feedItem({ chatId, messageId, chatKind, sourceUsername, sourceKind, dis
   } else if (['channel', 'supergroup', 'channel_or_supergroup'].includes(chatKind ?? '') || sourceKind === 'channel' || sourceUsername) {
     postUrl = telegramPost(chatId, messageId, sourceUsername);
   }
-  return { ...item, detectedAt: detectedAt ? new Date(detectedAt).toISOString() : '', ...(viewed != null && { viewed }), sentAt: new Date(sentAt).toISOString(), postUrl, commentUrl };
+  return {
+    ...item, ...(avatarSession && { avatarSession }), ...(avatarSession && avatarSender && { avatarSender }),
+    ...(author && { author: { ...author, senderId: avatarSender || '', messageId } }),
+    detectedAt: detectedAt ? new Date(detectedAt).toISOString() : '', ...(viewed != null && { viewed }),
+    sentAt: new Date(sentAt).toISOString(), postUrl, commentUrl,
+  };
 }
 
 /** @param {StoredPage} page @param {Labels | undefined} previous @returns {Labels} */

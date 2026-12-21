@@ -1,3 +1,6 @@
+import { Conversation } from '../modules/matches/application/conversation.ts';
+import { conversationOrigin } from '../modules/matches/infrastructure/postgres/conversation-origin.ts';
+import { ConversationHistory } from '../modules/matches/infrastructure/telegram/conversation-history.ts';
 import { Activity } from '../modules/workspace/activity.ts';
 import { RuleTester } from '../modules/workspace/preview.ts';
 import { DictionaryCatalog } from '../modules/dictionary/catalog.ts';
@@ -111,6 +114,7 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
     listSessionErrors,
     ruleCatalog: createRuleCatalog(pool, collector.rulesChanged),
     capture,
+    conversation: new Conversation(conversationOrigin(pool), new ConversationHistory(monitor.conversationClient)),
     matchFeed: createMatchFeed(pool),
     matchViews: createMatchViews(pool),
     cleanup,

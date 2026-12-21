@@ -145,7 +145,15 @@ export function createTelegramMonitor(options) {
     return true;
   }
 
-  return { requestCheck, connect, connectedSessions, releaseInactive, withRemovalLock, targetAccount, stop, probe, healthFor };
+  /** @param {string} name @param {string} userId */
+  function conversationClient(name, userId) {
+    const entry = sessions.get(name);
+    if (!active(entry) || entry.userId !== userId) throw invalidSession();
+    requireClient(entry);
+    return entry.client;
+  }
+
+  return { conversationClient, requestCheck, connect, connectedSessions, releaseInactive, withRemovalLock, targetAccount, stop, probe, healthFor };
 }
 
 /** Keep successful accounts online when another saved session fails at startup.
