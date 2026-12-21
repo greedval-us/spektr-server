@@ -18,6 +18,9 @@ service TelegramSessions {
   rpc GetActivity(EmptyRequest) returns (ActivityPage);
   rpc SetPreferences(WorkspaceSettings) returns (EmptyRequest);
   rpc RequestBackup(EmptyRequest) returns (EmptyRequest);
+  rpc ReadConversation(ConversationQuery) returns (ConversationPage);
+  rpc ReadAvatar(AvatarQuery) returns (ConversationAttachment);
+  rpc ReadAttachment(AttachmentQuery) returns (ConversationAttachment);
   rpc ListMatches(MatchFeedRequest) returns (MatchFeedPage);
   // Only when one item or the collection picker exceeds the unary budget.
   // Append collections and same-ID reasons in order. The last frame carries the cursor.

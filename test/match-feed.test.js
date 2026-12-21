@@ -21,6 +21,7 @@ test('validates both Telegram link paths and the signed 32-bit message ID range'
 test('rejects malformed filters, oversized limits and out-of-range decimal identifiers before querying', async () => {
   const feed = createMatchFeed({});
   for (const options of [
+    { review: { senderId: '1%' } }, { review: { senderId: '0' } }, { review: { senderId: '9223372036854775808' } },
     { sortBy: 'sql' }, { ascending: 1 }, { sortBy: 'priority', beforeId: '1' }, { kind: 'channel' }, { search: '\ud800' }, { collection: 'x\0y' }, { minPriority: 0 },
     { minPriority: '-1' }, { minPriority: '2147483648' }, { minPriority: '1.5' }, { beforeId: '0' },
     { beforeId: '01' }, { beforeId: '9223372036854775808' }, { beforeId: 123 },
@@ -93,6 +94,9 @@ test('pages captures once, searches sources and snapshots literally and returns 
     await saveMatches(pool, group, [first, second]);
     await saveMatches(pool, { ...message, messageId: '10', text: 'Unrelated' }, [{ ...first, collectionId: '10' }]);
 
+    const senderPage = await feed.list({ review: { senderId: message.senderId } }, 'viewer');
+    assert.deepEqual(senderPage.items.map(row => row.account), ['primary', 'secondary', 'primary']);
+    assert.deepEqual((await feed.list({ review: { senderId: '900719925474099' } }, 'viewer')).items, []);
     const collections = ['Archive', 'Authors'];
     const page = await feed.list({ limit: 2 });
     assert.deepEqual(page.collections, collections);
@@ -161,7 +165,9 @@ test('pages captures once, searches sources and snapshots literally and returns 
       assert.deepEqual(filtered.items.map(item => item.id), [page.nextBeforeId]);
     }
     assert.ok(Date.parse(page.items[1].detectedAt));
-    const comment = { senderId: message.senderId, detectedAt: page.items[1].detectedAt, id: page.nextBeforeId, account: 'secondary', chatTitle: 'Depot', sender: 'Alex River',
+    const comment = {
+      author: { senderId: message.senderId, username: 'alexriver', senderKind: '', signature: '', verified: false, messageId: '9' },
+      senderId: message.senderId, detectedAt: page.items[1].detectedAt, id: page.nextBeforeId, account: 'secondary', chatTitle: 'Depot', sender: 'Alex River',
       text: group.text, sentAt: sentAt.toISOString(), kind: 'comment', postUrl: 'https://t.me/c/456/7',
       commentUrl: 'https://t.me/c/456/7?comment=9', priority: 12, reasons: [
         { kind: 'sender', value: second.value, matchedText: second.value, priority: 12, collection: 'Authors', comment: 'Source note' },

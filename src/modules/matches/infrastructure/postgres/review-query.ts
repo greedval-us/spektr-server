@@ -1,4 +1,5 @@
 import type { ReviewFilter } from '../../../../../.cache/grpc/spektr/v1/ReviewFilter.js';
+import { isNegativeId, isPositiveId } from '../../../../contracts/validation.js';
 import { failure } from '../../../../errors.js';
 import { statuses } from '../../domain/review.ts';
 
@@ -10,11 +11,12 @@ function validDay(value: string) {
 
 export function reviewFilter(input: ReviewFilter) {
   const { account = '', source = '', start = '', end = '', status = '', tag = '', favorites = false,
-    grouping = '', thread = '' } = input;
+    grouping = '', thread = '', senderId = '' } = input;
+  if (senderId !== '' && !isPositiveId(senderId) && !isNegativeId(senderId)) throw failure('INVALID_ARGUMENT');
   if (![account, source, tag, thread].every(value => value.length <= 120 && !value.includes('\0')) ||
       !validDay(start) || !validDay(end) || (start && end && start > end) ||
       (status && !statuses.has(status)) || !['', 'copies', 'post'].includes(grouping)) throw failure('INVALID_ARGUMENT');
-  return { account, source, start, end, status, tag, favorites, grouping, thread };
+  return { account, source, start, end, status, tag, favorites, grouping, thread, senderId };
 }
 
 const thread = (alias: string) => `coalesce(${alias}.message_details#>>'{discussion,channelId}' || ':' ||
@@ -26,6 +28,7 @@ export function reviewQuery(index: number, grouping: string) {
   const lower = (value: string) => `lower((${value}) COLLATE pg_catalog.pg_c_utf8)`;
   const source = lower(field('source'));
   const conditions = `
+    AND (${field('senderId')}='' OR coalesce(c.message_details#>>'{sender,id}', c.sender_id::text)=${field('senderId')})
     AND (${field('account')}='' OR c.account=${field('account')})
     AND (${field('source')}='' OR c.chat_id::text=${field('source')} OR
       c.message_details#>>'{discussion,channelId}'=${field('source')} OR

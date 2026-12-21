@@ -162,6 +162,16 @@ export function pageQuery(search, indexed = true, headerOnly = false, review = f
     THEN ARRAY(SELECT name FROM collection_labels ORDER BY name) END AS collections,
     coalesce((SELECT json_agg(json_build_object(
       ${sortBy === 'viewed' ? `'sortKey', ((${viewedCutoff}) * 10 + p.sort_key)::text,` : sortBy ? "'sortKey', p.sort_key::text," : ''}
+      'author', CASE WHEN p.message_details->'sender' IS NOT NULL THEN json_build_object(
+        'username', coalesce(p.message_details#>>'{sender,username}', CASE
+          WHEN p.message_details#>>'{sender,id}' = p.chat_id::text THEN p.message_details#>>'{chat,username}' END, ''),
+        'senderKind', CASE WHEN p.message_details#>>'{sender,isBot}' = 'true' THEN 'bot'
+          ELSE coalesce(p.message_details#>>'{sender,kind}', '') END,
+        'verified', coalesce(p.message_details#>>'{sender,verified}' = 'true', false),
+        'signature', coalesce(p.message_details->>'postAuthor', '')
+      ) END,
+      'avatarSession', p.message_details->>'sessionUserId',
+      'avatarSender', coalesce(p.message_details#>>'{sender,id}', p.sender_id::text),
       'detectedAt', p.detected_at, 'senderId', coalesce(p.sender_id::text,''),
       'id', p.id::text, 'account', p.account, 'chatTitle', p.chat_title, 'sender', p.sender,
       'text', p.body, 'sentAt', p.sent_at, 'kind', p.kind, 'priority', p.priority,

@@ -2,6 +2,57 @@ syntax = "proto3";
 
 package spektr.v1;
 
+message ConversationQuery {
+  string id = 1;
+  int32 cursor = 2;
+  bool newer = 3;
+  bool whole_chat = 4;
+}
+
+message ConversationMessage {
+  int32 id = 1;
+  string sender = 2;
+  string text = 3;
+  int32 date = 4;
+  bool photo = 5;
+  string filename = 6;
+  uint64 size = 7;
+  int32 reply = 8;
+  bool outgoing = 9;
+  string sender_id = 10;
+  string username = 11;
+  string sender_kind = 12;
+  bool verified = 13;
+  string signature = 14;
+  int32 edited_at = 15;
+  string avatar_key = 16;
+}
+
+message AvatarQuery {
+  string id = 1;
+  string key = 2;
+}
+
+message ConversationPage {
+  repeated ConversationMessage items = 1;
+  int32 anchor = 2;
+  ConversationMessage post = 3;
+  bool discussion = 4;
+  int32 oldest = 5;
+  int32 newest = 6;
+}
+
+message AttachmentQuery {
+  string id = 1;
+  int32 message_id = 2;
+  bool photo = 3;
+}
+
+message ConversationAttachment {
+  string base64 = 1;
+  string avatar_key = 2;
+}
+
 message MatchFeedRequest {
   string search = 1;
   string kind = 2;
@@ -27,6 +78,7 @@ message ReviewFilter {
   bool favorites = 7;
   string grouping = 8;
   string thread = 9;
+  string sender_id = 10;
 }
 
 message ReviewInput {
@@ -120,6 +172,18 @@ message MatchObservation {
   ReviewInfo review = 13;
   string detected_at = 14;
   string sender_id = 15;
+  string avatar_sender = 16;
+  string avatar_session = 17;
+  MatchAuthor author = 18;
+}
+
+message MatchAuthor {
+  string sender_id = 1;
+  string username = 2;
+  string sender_kind = 3;
+  string signature = 4;
+  bool verified = 5;
+  string message_id = 6;
 }
 
 message MatchViewRequest {

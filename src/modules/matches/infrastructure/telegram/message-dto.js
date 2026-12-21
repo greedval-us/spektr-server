@@ -115,6 +115,7 @@ function captureSender({ sender, fromId, post, peerId }, senderId) {
     lastName: sender && 'lastName' in sender ? sender.lastName ?? null : null,
     title: sender && 'title' in sender ? sender.title ?? null : null,
     username: username(sender),
+    ...(sender && 'verified' in sender && sender.verified && { verified: true }),
     isBot: sender instanceof Api.User ? Boolean(sender.bot) : null,
   };
 }
