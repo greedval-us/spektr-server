@@ -6,6 +6,15 @@ import { maxMatchViewIds } from '../../../../config/telegram.js';
 import { failure } from '../../../../errors.js';
 import { isPositiveId } from '../../../../validation.js';
 
+/** @param {MatchViewRequest} request */
+function viewIds(request) {
+  const ids = request?.ids;
+  if (!Array.isArray(ids) || ids.length > maxMatchViewIds || !ids.every(isPositiveId)) {
+    throw failure('INVALID_ARGUMENT', 'Invalid match view IDs');
+  }
+  return ids;
+}
+
 // Read both versions and the unseen suffix from one PostgreSQL snapshot. Even
 // an older response racing a newer one can only seed a version-checked count.
 const countQuery = `
@@ -51,11 +60,18 @@ export function createMatchViews(pool) {
     /** @param {string} viewer */
     count: viewer => read(viewer, checkpoints.get(viewer)),
     /** @param {string} viewer @param {MatchViewRequest} request */
-    async mark(viewer, request) {
-      const ids = request?.ids;
-      if (!Array.isArray(ids) || ids.length > maxMatchViewIds || !ids.every(isPositiveId)) {
-        throw failure('INVALID_ARGUMENT', 'Invalid match view IDs');
+    async unmark(viewer, request) {
+      const ids = viewIds(request);
+      if (ids.length) {
+        // The views_changed trigger invalidates cached counts across server processes.
+        await pool.query('DELETE FROM match_views WHERE viewer = $1 AND captured_message_id = ANY($2::bigint[])',
+          [viewer, ids]);
       }
+      return read(viewer, checkpoints.get(viewer));
+    },
+    /** @param {string} viewer @param {MatchViewRequest} request */
+    async mark(viewer, request) {
+      const ids = viewIds(request);
       let previous = checkpoints.get(viewer);
       if (ids.length) {
         /** @type {{rows: {captured_message_id:string}[]}} */

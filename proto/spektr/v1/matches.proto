@@ -2,6 +2,15 @@ syntax = "proto3";
 
 package spektr.v1;
 
+message MatchLinkQuery {
+  string id = 1;
+  string kind = 2; // post or comment
+}
+
+message MatchLink {
+  string url = 1;
+}
+
 message ConversationQuery {
   string id = 1;
   int32 cursor = 2;

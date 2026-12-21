@@ -4,6 +4,7 @@ import test from 'node:test';
 import { createPool, migrate, saveMatches } from '../src/db/index.js';
 import { createRuleCatalog } from '../src/modules/rules/infrastructure/postgres/rule-catalog.js';
 import { createMatchFeed } from '../src/modules/matches/infrastructure/postgres/match-feed.js';
+import { conversationOrigin } from '../src/modules/matches/infrastructure/postgres/conversation-origin.ts';
 import { discussionLinks, telegramPost } from '../src/modules/matches/domain/telegram-links.ts';
 
 test('validates both Telegram link paths and the signed 32-bit message ID range', () => {
@@ -95,6 +96,11 @@ test('pages captures once, searches sources and snapshots literally and returns 
     await saveMatches(pool, { ...message, messageId: '10', text: 'Unrelated' }, [{ ...first, collectionId: '10' }]);
 
     const senderPage = await feed.list({ review: { senderId: message.senderId } }, 'viewer');
+    const lookup = conversationOrigin(pool);
+    const linked = await lookup(senderPage.items[1].id);
+    assert.deepEqual(linked.discussion, group.details.discussion);
+    assert.equal(linked.anchor, 9);
+    assert.equal((await lookup(senderPage.items[0].id)).discussion, null);
     assert.deepEqual(senderPage.items.map(row => row.account), ['primary', 'secondary', 'primary']);
     assert.deepEqual((await feed.list({ review: { senderId: '900719925474099' } }, 'viewer')).items, []);
     const collections = ['Archive', 'Authors'];

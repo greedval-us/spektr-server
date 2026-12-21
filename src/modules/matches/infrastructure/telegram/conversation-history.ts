@@ -1,13 +1,12 @@
-import { Api, utils, type TelegramClient } from 'teleproto';
+import { Api } from 'teleproto';
+import type { TelegramConnection } from '../../../../telegram/types.ts';
+import { ConversationReads } from './conversation-reads.ts';
 import { ConversationAvatars } from './conversation-avatars.ts';
 import { conversationAuthor } from './conversation-author.ts';
 import { failure } from '../../../../errors.js';
-import type { Origin } from '../../application/conversation.ts';
-import { excludesCapture, isProtectedChat } from './message-dto.js';
-
-function visible(message: Api.Message, chatId: string) {
-  return message instanceof Api.Message && utils.getPeerId(message.peerId) === chatId && !excludesCapture(message);
-}
+import type { Origin, LinkTarget } from '../../application/conversation.ts';
+import { conversationChat, visible } from './conversation-access.ts';
+import { TelegramMatchLinks } from './telegram-match-links.ts';
 
 function describe(message: Api.Message) {
   const document = message.media instanceof Api.MessageMediaDocument && message.media.document;
@@ -24,21 +23,24 @@ function describe(message: Api.Message) {
 
 export class ConversationHistory {
   private readonly avatars = new ConversationAvatars();
+  private readonly reads: ConversationReads<Awaited<ReturnType<ConversationHistory['loadPage']>>>;
   private readonly session;
-  constructor(session: (account: string, user: string) => TelegramClient) {
+  constructor(session: (account: string, user: string) => TelegramConnection) {
     this.session = session;
+    this.reads = new ConversationReads(session);
   }
 
-  private async connect({ account, userId, chatId }: Origin) {
-    const client = this.session(account, userId);
-    const chat = await client.getEntity(utils.getPeer(BigInt(chatId)));
-    if (!(chat instanceof Api.Channel || chat instanceof Api.Chat) ||
-        utils.getPeerId(chat) !== chatId || isProtectedChat(chat)) throw failure('PERMISSION_DENIED');
-    return { client, chat };
+  async link(origin: Origin, target: LinkTarget) {
+    return this.reads.interactive(origin, client => new TelegramMatchLinks(client).resolve(origin, target));
   }
 
   async page(origin: Origin, cursor: number, newer: boolean, wholeChat: boolean) {
-    const { client, chat } = await this.connect(origin);
+    return this.reads.page(origin, cursor, newer, wholeChat,
+      client => this.loadPage(client, origin, cursor, newer, wholeChat));
+  }
+
+  private async loadPage(client: TelegramConnection, origin: Origin, cursor: number, newer: boolean, wholeChat: boolean) {
+    const chat = await conversationChat(client, origin.chatId);
     const { anchor, root, chatId } = origin;
     const thread = !wholeChat && root;
     const rows = await client.getMessages(chat, {
@@ -47,12 +49,20 @@ export class ConversationHistory {
     });
     const messages = rows.filter(m => m && (!cursor || (newer ? m.id > cursor : m.id < cursor)))
       .sort((a, b) => a.id - b.id);
+    // Telegram can return neighbours of a deleted message for the same offset.
+    // Validate the anchor before registering avatars or requesting the parent post.
+    const available = messages.filter(message => visible(message, chatId));
+    if (!cursor && !available.some(message => message.id === anchor)) throw failure('NOT_FOUND');
     const present = (message: Api.Message) => {
       const item = describe(message);
       return { ...item, avatarKey: this.avatars.register(client, chat, message, item.senderId) };
     };
-    const items = messages.filter(m => visible(m, chatId)).map(present);
-    const [post] = thread && !cursor ? await client.getMessages(chat, { ids: [thread] }) : [];
+    const items = available.map(present);
+    let post: Api.Message | undefined;
+    if (thread && !cursor) {
+      try { [post] = await client.getMessages(chat, { ids: [thread] }); }
+      catch { /* The scheduler records RPC errors. Keep the replies if the original is unavailable. */ }
+    }
     return { anchor, discussion: !!root, items, oldest: messages.at(0)?.id ?? 0, newest: messages.at(-1)?.id ?? 0,
       ...(post && post.id === root && visible(post, chatId) && { post: present(post) }) };
   }
@@ -64,19 +74,19 @@ export class ConversationHistory {
     // the captured message, never a peer or message supplied by the renderer.
     if (key.endsWith('/0')) {
       if (!avatarSender || key !== avatarSender + '/0') throw failure('INVALID_ARGUMENT');
-      key = await this.avatars.resolve(client, chatId, avatarSender, async () => {
-        const { chat } = await this.connect(origin);
-        const [message] = await client.getMessages(chat, { ids: [anchor] });
-        if (!message || message.id !== anchor || !visible(message, chatId) ||
-            conversationAuthor(message).senderId !== avatarSender) return '';
-        return this.avatars.register(client, chat, message, avatarSender);
+      key = await this.avatars.resolve(client, chatId, avatarSender, anchor, async ids => {
+        if (this.session(account, userId) !== client) throw failure('UNAVAILABLE');
+        const chat = await conversationChat(client, chatId);
+        const rows = await client.getMessages(chat, { ids });
+        return rows.filter(m => m && visible(m, chatId)).map(message => ({ id: message.id, message, chat }));
       });
     }
     return { avatarKey: key, base64: key ? await this.avatars.read(client, chatId, key) : '' };
   }
 
   async attachment(origin: Origin, id: number, photo: boolean) {
-    const { client, chat } = await this.connect(origin);
+    const client = this.session(origin.account, origin.userId);
+    const chat = await conversationChat(client, origin.chatId);
     const [message] = await client.getMessages(chat, { ids: [id] });
     if (!message || message.id !== id || !visible(message, origin.chatId)) throw failure('NOT_FOUND');
     const info = describe(message);

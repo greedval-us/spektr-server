@@ -12,6 +12,7 @@ test('rejects malformed view batches and capture IDs before querying', async () 
     ['1', ''], Array(101).fill('1'),
   ]) {
     await assert.rejects(views.mark('server-admin', { ids }), { code: 'INVALID_ARGUMENT' });
+    await assert.rejects(views.unmark('server-admin', { ids }), { code: 'INVALID_ARGUMENT' });
   }
 });
 
@@ -73,6 +74,16 @@ test('counts unseen captures per viewer and marks only delivered capture IDs', {
       views.mark(otherReader, { ids: [second.id, first.id] }),
     ]);
     assert.deepEqual(marks, [{ count: '0' }, { count: '0' }]);
+    await t.test('unread is idempotent, scoped to the viewer and invalidates counts across processes', async () => {
+      const otherProcess = createMatchViews(pool);
+      assert.deepEqual(await otherProcess.count(reader), { count: '1' });
+      assert.deepEqual(await views.unmark(reader, { ids: [first.id, first.id] }), { count: '2' });
+      assert.deepEqual(await views.unmark(reader, { ids: [first.id] }), { count: '2' });
+      assert.deepEqual(await otherProcess.count(reader), { count: '2' });
+      assert.deepEqual(await views.count(otherReader), { count: '0' });
+      assert.deepEqual((await feed.list({ unreadOnly: true }, reader)).items.map(row => row.id), [second.id, first.id]);
+      assert.deepEqual(await views.mark(reader, { ids: [first.id] }), { count: '1' });
+    });
     assert.deepEqual(await views.mark(reader, { ids: [first.id] }), { count: '1' });
     await pool.query('DELETE FROM captured_messages WHERE id = $1', [first.id]);
     assert.deepEqual(await views.mark(reader, { ids: [first.id] }), { count: '1' });
