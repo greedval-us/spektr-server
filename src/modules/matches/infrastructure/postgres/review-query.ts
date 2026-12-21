@@ -23,16 +23,19 @@ const thread = (alias: string) => `coalesce(${alias}.message_details#>>'{discuss
 export function reviewQuery(index: number, grouping: string) {
   const filter = '$' + index + '::jsonb';
   const field = (name: string) => '(' + filter + "->>'" + name + "')";
+  const lower = (value: string) => `lower((${value}) COLLATE pg_catalog.pg_c_utf8)`;
+  const source = lower(field('source'));
   const conditions = `
     AND (${field('account')}='' OR c.account=${field('account')})
     AND (${field('source')}='' OR c.chat_id::text=${field('source')} OR
       c.message_details#>>'{discussion,channelId}'=${field('source')} OR
-      strpos(lower(c.message_details#>>'{chat,title}'),lower(${field('source')}))>0)
+      strpos(${lower("c.message_details#>>'{chat,title}'")}, ${source})>0 OR
+      strpos(${lower("'@' || (c.message_details#>>'{chat,username}')")}, ${source})>0)
     AND (${field('thread')}='' OR ${thread('c')}=${field('thread')})
     AND (${field('start')}='' OR c.sent_at >= nullif(${field('start')},'')::date::timestamp AT TIME ZONE 'UTC')
     AND (${field('end')}='' OR c.sent_at < (nullif(${field('end')},'')::date+1)::timestamp AT TIME ZONE 'UTC')
     AND (${field('status')}='' OR coalesce(w.status,'new')=${field('status')})
-    AND (${field('tag')}='' OR lower(w.tag)=lower(${field('tag')}))
+    AND (${field('tag')}='' OR ${lower('w.tag')}=${lower(field('tag'))})
     AND (${field('favorites')}='false' OR w.favorite)`;
   const key = grouping === 'post' ? thread('s') : "s.chat_id::text || ':' || s.message_id::text";
   const grouped = `SELECT max(s.id) AS id, count(*)::int AS copies,

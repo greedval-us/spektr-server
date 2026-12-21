@@ -71,14 +71,58 @@ function reasonsFor(captureId) {
 
 export const declareReasons = 'DECLARE feed_reasons NO SCROLL CURSOR FOR ' + reasonsFor('$1');
 
-/** @param {string} search */
-export function pageQuery(search, indexed = true, headerOnly = false, review = false, grouping = '', sortBy = '', ascending = false) {
-  const work = reviewQuery(headerOnly ? 9 : 10, grouping);
+const kind = `CASE WHEN jsonb_typeof(message_details->'discussion') = 'object'
+        THEN '${matchKinds.comment}' ELSE '${matchKinds.message}' END AS kind`;
+
+/** @param {string} search @param {boolean} indexed @param {ReturnType<typeof reviewQuery>} work @param {string} grouping */
+function selectionQuery(search, indexed, work, grouping, unreadOnly = false) {
   const filtered = candidates(search, indexed, true);
-  const grouped = grouping ? `, grouped AS MATERIALIZED (
+  const grouped = grouping ? `, representatives AS MATERIALIZED (
     ${work.grouped} FROM (${filtered}) s
     GROUP BY ${work.key}, CASE WHEN s.chat_id > -1000000000000 THEN s.account ELSE '' END
+  ), grouped AS (
+    SELECT * FROM representatives g ${unreadOnly ? 'WHERE ' + unseen('g.id', '$7') : ''}
   )` : '';
+  return { filtered, grouped };
+}
+
+/** @param {string} search @param {boolean} indexed @param {string} grouping */
+function unreadSelection(search, indexed, grouping) {
+  const work = reviewQuery(6, grouping);
+  const { filtered, grouped } = selectionQuery(search, indexed, work, grouping);
+  // Test the representative shown in the table, after grouping and before pagination.
+  return `WITH sources AS NOT MATERIALIZED (
+    SELECT c.*, ${kind} FROM visible_captured_messages c
+    LEFT JOIN match_reviews w ON w.capture_id=c.id AND w.viewer=$5
+    WHERE true ${work.conditions}
+  )${grouped}
+  SELECT matches.id FROM ${grouping ? 'grouped' : '(' + filtered + ')'} matches
+  WHERE ${unseen('matches.id', '$5')}`;
+}
+
+/** @param {string} id @param {string} viewer */
+function unseen(id, viewer) {
+  return `NOT EXISTS (SELECT FROM match_views v WHERE v.viewer=${viewer} AND v.captured_message_id=${id})`;
+}
+
+/** @param {string} search @param {boolean} indexed @param {string} grouping */
+export function unreadQuery(search, indexed, grouping) {
+  return `SELECT count(*)::text AS count FROM (${unreadSelection(search, indexed, grouping)}) unseen`;
+}
+
+/** @param {string} search @param {boolean} indexed @param {string} grouping */
+export function markFilteredQuery(search, indexed, grouping) {
+  return `INSERT INTO match_views (viewer, captured_message_id)
+    SELECT $5, c.id FROM captured_messages c
+    JOIN (${unreadSelection(search, indexed, grouping)}) unread USING (id)
+    ORDER BY c.id FOR KEY SHARE OF c
+    ON CONFLICT (viewer, captured_message_id) DO NOTHING`;
+}
+
+/** @param {string} search */
+export function pageQuery(search, indexed = true, headerOnly = false, review = false, grouping = '', sortBy = '', ascending = false, unreadOnly = false) {
+  const work = reviewQuery(headerOnly ? 9 : 10, grouping);
+  const { filtered, grouped } = selectionQuery(search, indexed, work, grouping, unreadOnly);
   const custom = !!sortBy || ascending;
   const sorted = feedOrder(sortBy, ascending, grouping
     ? 'sources s JOIN grouped USING (id)' : `(${filtered}) s`);
@@ -86,8 +130,6 @@ export function pageQuery(search, indexed = true, headerOnly = false, review = f
     : candidates(search, indexed);
   const selection = headerOnly ? 'selected AS (SELECT id FROM page WHERE position = 1)' : budgetedIds;
   const reasons = headerOnly ? "'[]'::json" : `(SELECT json_agg(reason) FROM (${reasonsFor('p.id')}) reason)`;
-  const kind = `CASE WHEN jsonb_typeof(message_details->'discussion') = 'object'
-        THEN '${matchKinds.comment}' ELSE '${matchKinds.message}' END AS kind`;
   return `
   WITH RECURSIVE collection_labels(name) AS (
     (SELECT collection_name FROM message_matches r JOIN visible_captured_messages c ON c.id=r.captured_message_id
@@ -104,6 +146,7 @@ export function pageQuery(search, indexed = true, headerOnly = false, review = f
     SELECT c.*, ${kind} FROM visible_captured_messages c
     ${review ? 'LEFT JOIN match_reviews w ON w.capture_id=c.id AND w.viewer=$7' : ''}
     WHERE ${grouping || custom ? 'true' : '($5::bigint IS NULL OR c.id < $5)'} ${review ? work.conditions : ''}
+    ${unreadOnly && !grouping ? 'AND ' + unseen('c.id', '$7') : ''}
   )${grouped}, page AS MATERIALIZED (
     SELECT id${sortBy ? ', sort_key' : ''}, row_number() OVER (ORDER BY ${custom ? sorted.order : 'id DESC'}) AS position FROM (${chosen}) candidates
   ), ${selection}, details AS (

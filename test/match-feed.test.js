@@ -130,8 +130,36 @@ test('pages captures once, searches sources and snapshots literally and returns 
       } while (beforeId);
       assert.equal(new Set(seen).size, 3);
     }
+    const query = { kind: 'comment', collection: 'Authors', search: '30%_today', minPriority: '12',
+      review: { source: '@depotnews', account: 'secondary', status: 'new', grouping: 'post' } };
+    assert.deepEqual(await feed.countUnread({ limit: 1, beforeId: '1' }, 'reader'), { count: '3' });
+    assert.deepEqual(await feed.countUnread(query, 'reader'), { count: '1' });
+    assert.deepEqual(await feed.countUnread({ ...query, collection: 'Archive' }, 'reader'), { count: '0' });
+    assert.deepEqual(await feed.countUnread({ review: { favorites: true } }, 'reader'), { count: '0' });
+    await pool.query('INSERT INTO match_views(viewer,captured_message_id) VALUES ($1,$2)', ['counter', page.nextBeforeId]);
+    assert.deepEqual(await feed.countUnread(query, 'counter'), { count: '0' });
+    assert.deepEqual(await feed.countUnread({ search: 'Depot' }, 'reader'), { count: '1' });
+    await assert.rejects(feed.markFiltered({}, 'bulk'), { code: 'INVALID_ARGUMENT' });
+    const unread = { unreadOnly: true, review: {}, kind: 'message' };
+    const firstPage = await feed.list({ ...unread, limit: 1 }, 'bulk');
+    assert.ok(firstPage.nextBeforeId);
+    await feed.markFiltered(unread, 'bulk');
+    assert.equal((await feed.list(unread, 'bulk')).items.length, 0);
+    assert.deepEqual(await feed.countUnread({}, 'bulk'), { count: '1' });
+    assert.deepEqual(await feed.countUnread({}, 'reader'), { count: '3' });
+    const groupedUnread = { ...query, unreadOnly: true, sortBy: 'priority' };
+    assert.equal((await feed.list(groupedUnread, 'bulk')).items.length, 1);
+    await feed.markFiltered(groupedUnread, 'bulk');
+    await feed.markFiltered(groupedUnread, 'bulk');
+    assert.equal((await feed.list(groupedUnread, 'bulk')).items.length, 0);
+    assert.deepEqual(await feed.countUnread({}, 'bulk'), { count: '0' });
+    assert.equal((await feed.list({}, 'bulk')).items.length, 3);
     const grouped = await feed.list({ sortBy: 'kind', review: { grouping: 'copies' }, search: 'Depot' }, 'reader');
     assert.equal(grouped.items[0].id, page.nextBeforeId);
+    for (const source of ['@DEPOTNEWS', 'depotnews', 'Dep', '-100456']) {
+      const filtered = await feed.list({ review: { source }, kind: 'comment', collection: 'Authors' }, 'reader');
+      assert.deepEqual(filtered.items.map(item => item.id), [page.nextBeforeId]);
+    }
     assert.ok(Date.parse(page.items[1].detectedAt));
     const comment = { senderId: message.senderId, detectedAt: page.items[1].detectedAt, id: page.nextBeforeId, account: 'secondary', chatTitle: 'Depot', sender: 'Alex River',
       text: group.text, sentAt: sentAt.toISOString(), kind: 'comment', postUrl: 'https://t.me/c/456/7',

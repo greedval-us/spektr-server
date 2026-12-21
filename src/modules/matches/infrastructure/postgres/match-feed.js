@@ -6,7 +6,7 @@
 /** @import { MatchReason } from '../../../../../.cache/grpc/spektr/v1/MatchReason.js' */
 import { reviewFilter } from './review-query.ts';
 import { resolveLabels, feedPage } from './feed-page.js';
-import { declareReasons, pageQuery } from './match-query.js';
+import { declareReasons, markFilteredQuery, pageQuery, unreadQuery } from './match-query.js';
 import { transaction } from '../../../../db/pool.js';
 import { matchFeedConfig } from '../../../../config/database.js';
 import { grpcLimits } from '../../../../config/network.js';
@@ -20,6 +20,11 @@ function parameters(request) {
   if (!value) throw failure('INVALID_ARGUMENT', 'Invalid match feed request');
   const { search, kind, collection, minPriority, beforeId, limit } = value;
   return { search: search.trim(), kind, collection, minPriority, beforeId, size: (limit || telegramPages.defaultSize) + 1 };
+}
+
+/** @param {string} search */
+function searchPattern(search) {
+  return search ? '%' + search.replace(/[\\%_]/g, '\\$&') + '%' : '';
 }
 
 class MatchFeed {
@@ -36,17 +41,44 @@ class MatchFeed {
   async #read(db, request, viewer, headerOnly) {
     const { search, kind, collection, minPriority, beforeId, size } = parameters(request);
     const previous = this.#labels;
-    const pattern = search ? '%' + search.replace(/[\\%_]/g, '\\$&') + '%' : '';
+    const pattern = searchPattern(search);
     const params = [pattern, kind, collection, minPriority || null, beforeId || null, size, viewer ?? null, previous?.version];
     if (!headerOnly) params.push(grpcLimits.maxFeedPageBytes);
     const review = request.review && reviewFilter(request.review);
     if (review) params.push(JSON.stringify(review));
-    const query = pageQuery(search, previous?.indexed, headerOnly, !!review, review?.grouping, request.sortBy, request.ascending);
+    const query = pageQuery(search, previous?.indexed, headerOnly, !!review, review?.grouping, request.sortBy, request.ascending, request.unreadOnly);
     /** @type {{rows: StoredPage[]}} */
     const { rows: [page] } = await db.query(query, params);
     if (!page) throw failure('INTERNAL');
     this.#labels = resolveLabels(page, previous);
     return feedPage(page, this.#labels, request);
+  }
+
+  /** @param {MatchFeedRequest} request @param {string} viewer */
+  #unread(request, viewer) {
+    const { search, kind, collection, minPriority } = parameters(request);
+    const review = reviewFilter(request.review ?? {});
+    const args = /** @type {const} */ ([search, this.#labels?.indexed ?? true, review.grouping]);
+    const params = [searchPattern(search), kind, collection, minPriority || null, viewer, JSON.stringify(review)];
+    return { args, params };
+  }
+
+  /** @param {MatchFeedRequest} request @param {string} viewer */
+  async countUnread(request, viewer) {
+    const { args, params } = this.#unread(request, viewer);
+    /** @type {{ rows: { count: string }[] }} */
+    const { rows: [result] } = await this.#pool.query(unreadQuery(...args), params);
+    if (!result) throw failure('INTERNAL');
+    return result;
+  }
+
+  /** @param {MatchFeedRequest} request @param {string} viewer */
+  async markFiltered(request, viewer) {
+    // Refuse an absent selection rather than treating a missing payload as all messages.
+    if (!request.review || !request.unreadOnly || request.beforeId || request.limit) throw failure('INVALID_ARGUMENT');
+    const { args, params } = this.#unread(request, viewer);
+    await this.#pool.query(markFilteredQuery(...args), params);
+    return {};
   }
 
   /** @param {MatchFeedRequest} [request] @param {string} [viewer] */

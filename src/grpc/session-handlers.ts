@@ -64,6 +64,8 @@ export function sessionHandlers(
     listMatches: secured(async (request, viewer) => boundedPage(await handlers.matchFeed.list(request, viewer), serializePage)),
     streamMatch: streamMatch(authorize, handlers.matchFeed, serializePage),
     getMatchUnreadCount: secured((_request, viewer) => handlers.matchViews.count(viewer)),
+    getFilteredMatchUnreadCount: secured((request, viewer) => handlers.matchFeed.countUnread(request, viewer)),
+    markFilteredMatchesViewed: secured((request, viewer) => handlers.matchFeed.markFiltered(request, viewer)),
     markMatchesViewed: secured(({ ids = [] }, viewer) => handlers.matchViews.mark(viewer, { ids })),
     ...catalogHandlers(handlers, secured, authorize, service),
     ...targetHandlers(handlers, secured),
