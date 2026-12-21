@@ -163,7 +163,11 @@ test('unread count, visible IDs and feed use the same authenticated viewer for e
   const counted = { count: '9007199254741001' };
   const read = (viewer, ids = null) => { calls.push({ viewer, ids }); return counted; };
   const client = await serve(t, {
-    matchViews: { count: read, mark: (viewer, { ids }) => read(viewer, ids) },
+    matchViews: { count: read, mark: (viewer, { ids }) => read(viewer, ids), unmark: (viewer, { ids }) => read(viewer, ids) },
+    conversation: { resolveLink(request) {
+      assert.deepEqual(request, { id: item, kind: 'comment' });
+      return { url: 'https://t.me/c/123/7?comment=9' };
+    } },
     matchFeed: {
       list: (_request, viewer) => { read(viewer); return { items: [{ id: item, viewed: true }] }; },
       countUnread: (request, viewer) => {
@@ -186,7 +190,8 @@ test('unread count, visible IDs and feed use the same authenticated viewer for e
     return new Promise((resolve, reject) => client[method](value, headers, options(),
       (error, response) => error ? reject(error) : resolve(response)));
   };
-  for (const method of ['markMatchesViewed', 'getMatchUnreadCount', 'getFilteredMatchUnreadCount', 'markFilteredMatchesViewed']) {
+  for (const method of ['resolveMatchLink', 'markMatchesViewed', 'markMatchesUnread', 'getMatchUnreadCount',
+    'getFilteredMatchUnreadCount', 'markFilteredMatchesViewed']) {
     await assert.rejects(invoke(method), { code: grpc.status.UNAUTHENTICATED });
     await assert.rejects(invoke(method, 'unknown'), { code: grpc.status.UNAUTHENTICATED });
   }
@@ -207,6 +212,10 @@ test('unread count, visible IDs and feed use the same authenticated viewer for e
   assert.equal(calls[5].viewer, calls[3].viewer);
   await invoke('markFilteredMatchesViewed', second, { ...query, unreadOnly: true });
   assert.equal(calls[6].viewer, calls[3].viewer);
+  assert.deepEqual(await invoke('markMatchesUnread', second, { ids: [item] }), counted);
+  assert.deepEqual(calls[7], { viewer: calls[3].viewer, ids: [item] });
+  assert.deepEqual(await invoke('resolveMatchLink', first, { id: item, kind: 'comment' }),
+    { url: 'https://t.me/c/123/7?comment=9' });
 });
 
 test('catalog RPCs require access and preserve rule IDs and collection membership', async t => {

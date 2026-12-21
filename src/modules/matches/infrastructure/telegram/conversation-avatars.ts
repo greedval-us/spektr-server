@@ -1,4 +1,9 @@
 import { Api, utils, type TelegramClient } from 'teleproto';
+import { MessageBatcher } from './message-batcher.ts';
+import { conversationAuthor } from './conversation-author.ts';
+
+type AvatarSource = { id: number; message: Api.Message; chat: Api.Channel | Api.Chat };
+type LoadSources = (ids: number[]) => Promise<AvatarSource[]>;
 
 type Entry = {
   key: string;
@@ -13,9 +18,10 @@ type Entry = {
 export class ConversationAvatars {
   private readonly sessions = new WeakMap<TelegramClient, Map<string, Entry>>();
 
+  private readonly sources = new WeakMap<TelegramClient, MessageBatcher<AvatarSource>>();
   private readonly pending = new WeakMap<TelegramClient, Map<string, Promise<string>>>();
 
-  async resolve(client: TelegramClient, chatId: string, sender: string, lookup: () => Promise<string>) {
+  async resolve(client: TelegramClient, chatId: string, sender: string, anchor: number, load: LoadSources) {
     const prefix = chatId + '/' + sender;
     const entry = this.sessions.get(client)?.get(prefix);
     if (entry && Date.now() - entry.observedAt < 300000) return entry.key;
@@ -23,7 +29,13 @@ export class ConversationAvatars {
     this.pending.set(client, tasks);
     let task = tasks.get(prefix);
     if (!task) {
-      task = lookup().finally(() => tasks.delete(prefix));
+      // Allow adjacent feed rows to arrive over separate RPCs before looking up their authors.
+      const batch = this.sources.get(client) ?? new MessageBatcher<AvatarSource>(30);
+      this.sources.set(client, batch);
+      task = batch.load(chatId, anchor, load).then(source => {
+        if (!source || conversationAuthor(source.message).senderId !== sender) return '';
+        return this.register(client, source.chat, source.message, sender);
+      }).finally(() => tasks.delete(prefix));
       tasks.set(prefix, task);
     }
     return task;

@@ -4,7 +4,7 @@ import { type Discussion, isTelegramMessageId } from './message.ts';
 // Shared with PostgreSQL. A marked channel ID includes -100 and at most 16 more digits.
 export const channelPeer = /^-100[1-9][0-9]{0,15}$/;
 
-function validMessage(peerId: string, messageId: string): boolean {
+export function validMessage(peerId: string, messageId: string): boolean {
   return typeof peerId === 'string' && channelPeer.test(peerId) && typeof messageId === 'string' &&
     /^[1-9]\d{0,9}$/.test(messageId) && isTelegramMessageId(Number(messageId));
 }

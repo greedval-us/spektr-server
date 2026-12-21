@@ -1,11 +1,11 @@
 import type { Api } from 'teleproto';
 import type { FetchRoots, LoadRoot } from './types.ts';
-import { DiscussionRootBatcher } from './discussion-root-batcher.ts';
+import { MessageBatcher } from './message-batcher.ts';
 import { pendingDiscussionCheck, verifyReplyRoot } from './discussion-lookup.js';
 
 // Share in-flight lookups across live delivery and history replay for one account.
 export class ReplyRootLoader {
-  #batcher = new DiscussionRootBatcher<Api.Message>();
+  #batcher = new MessageBatcher<Api.Message>();
   #pending = new Map<string, ReturnType<typeof verifyReplyRoot>>();
 
   load(groupId: string, rootId: number, loadRoot?: LoadRoot, fetch?: FetchRoots) {

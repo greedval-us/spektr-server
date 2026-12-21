@@ -10,6 +10,95 @@ const peerId = utils.getPeer(chat);
 const origin = { account: 'source', userId: '50', chatId: utils.getPeerId(chat), anchor: 12, root: 5 };
 const message = (id, extra = {}) => new Api.Message({ id, date: 40, message: 'text', peerId, ...extra });
 
+test('a missing, protected or wrong-chat anchor cannot open unrelated history or trigger a post read', async () => {
+  for (const rows of [[], [message(11), message(13)], [new Api.MessageEmpty({ id: 12 })],
+    [message(12, { noforwards: true })], [message(12, { peerId: new Api.PeerChat({ chatId: 1n }) })]]) {
+    let reads = 0;
+    const client = { getEntity: () => chat, getMessages: () => { reads++; return rows; } };
+    const history = new ConversationHistory(() => client);
+    await assert.rejects(history.page(origin, 0, false, false), { code: 'NOT_FOUND' });
+    assert.equal(reads, 1);
+    await assert.rejects(history.page(origin, 0, false, true), { code: 'NOT_FOUND' });
+    const page = await history.page(origin, 12, false, true);
+    assert.deepEqual(page.items.map(item => item.id), rows.length === 2 ? [11] : []);
+  }
+});
+
+test('deleted and inaccessible chats stop before requesting messages', async () => {
+  for (const entity of [undefined, new Api.ChannelForbidden({ id: chat.id }),
+    new Api.Chat({ id: 2n, deactivated: true })]) {
+    const history = new ConversationHistory(() => ({
+      getEntity: () => entity, getMessages: () => assert.fail('unexpected history request'),
+    }));
+    await assert.rejects(history.page({ ...origin, chatId: entity ? utils.getPeerId(entity) : origin.chatId },
+      0, false, false), { code: 'PERMISSION_DENIED' });
+  }
+});
+
+test('maps Telegram lookup failures without exposing peer details or misclassifying network errors', async () => {
+  for (const [errorMessage, code] of [['CHANNEL_PRIVATE', 'PERMISSION_DENIED'], ['CHANNEL_INVALID', 'PERMISSION_DENIED'],
+    ['PEER_ID_INVALID', 'PERMISSION_DENIED'], ['MSG_ID_INVALID', 'NOT_FOUND'], ['TOPIC_ID_INVALID', 'NOT_FOUND']]) {
+    const client = { getEntity: () => chat, getMessages() { throw { errorMessage }; } };
+    const history = new ConversationHistory(() => client);
+    await assert.rejects(history.page(origin, 0, false, false), { code, message: code });
+  }
+  const history = new ConversationHistory(() => ({
+    getEntity() { throw Error('Could not find the input entity for private details'); },
+  }));
+  await assert.rejects(history.page(origin, 0, false, false), { code: 'PERMISSION_DENIED', message: 'PERMISSION_DENIED' });
+});
+
+test('interactive conversation shares only concurrent reads and recovers after a failed page or missing post', async () => {
+  let pages = 0;
+  const priorities = [];
+  const client = {
+    withDispatchCheck(check, run, priority) { priorities.push(priority); check(); return run(); },
+    getEntity: () => chat,
+    async getMessages(_, options) {
+      if (options.ids) throw Error('original unavailable');
+      if (!pages++) throw Error('timeout');
+      return [message(12)];
+    },
+  };
+  const history = new ConversationHistory(() => client);
+  const read = () => history.page(origin, 0, false, false);
+  await assert.rejects(Promise.all([read(), read()]), /timeout/);
+  const [first, second] = await Promise.all([read(), read()]);
+  assert.equal(first, second);
+  assert.equal(first.items[0].id, 12);
+  assert.equal(first.post, undefined);
+  assert.equal(pages, 2);
+  await read();
+  assert.deepEqual(priorities, ['interactive', 'interactive', 'interactive']);
+});
+
+test('avatar lookup batches same-chat IDs per connection and checks each returned author independently', async () => {
+  const calls = [];
+  function createClient(account) {
+    return {
+      getEntity: () => chat,
+      getMessages(_, { ids }) {
+        calls.push([account, ids]);
+        return ids.toReversed().map(id => {
+          const user = new Api.User({ id: BigInt(id), accessHash: 1n,
+            photo: new Api.UserProfilePhoto({ photoId: BigInt(100 + id), dcId: 2 }) });
+          const row = message(id, { fromId: utils.getPeer(user), noforwards: id === 14 });
+          row._finishInit({}, new Map([[String(id), user]]));
+          return row;
+        });
+      },
+      downloadFile: () => Buffer.from('image'),
+    };
+  }
+  const clients = { a: createClient('a'), b: createClient('b') };
+  const history = new ConversationHistory(account => clients[account]);
+  const read = (anchor, account = 'a', avatarSender = String(anchor)) =>
+    history.avatar({ ...origin, account, anchor, avatarSender }, avatarSender + '/0');
+  const results = await Promise.all([read(12), read(13), read(14), read(15, 'a', '99'), read(12, 'b')]);
+  assert.deepEqual(results.map(result => result.avatarKey), ['12/112', '13/113', '', '', '12/112']);
+  assert.deepEqual(calls, [['a', [12, 13, 14, 15]], ['b', [12]]]);
+});
+
 test('formats the actual author, keeping signatures separate from sender identity', () => {
   const user = new Api.User({ id: 83n, firstName: 'Иван', lastName: 'Петров', username: 'ivan_p', verified: true });
   const item = message(15, { fromId: utils.getPeer(user) });
