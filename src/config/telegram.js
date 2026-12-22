@@ -77,10 +77,20 @@ export const unreadSchedule = Object.freeze({
 
 export const telegramRequestSchedule = Object.freeze({
   globalGapMs: 300,
+  adaptive: true,
   accountGapMs: 1_000,
 });
 
-export const dialogTimeoutBackoff = Object.freeze({ initialMs: 2_000, maxMs: 30_000 });
+// Conservative local tuning, independent of Telegram's per-account deadlines.
+export const globalPacing = Object.freeze({
+  windowMs: 30_000,
+  busyStarts: 50,
+  stepMs: 75,
+  maxSteps: 4,
+  recoveryStepMs: 15_000,
+});
+
+export const dialogReadBackoff = Object.freeze({ initialMs: 2_000, maxMs: 30_000 });
 
 export const telegramPacing = Object.freeze({
   burstRequests: 12,

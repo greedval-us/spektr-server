@@ -662,3 +662,35 @@ test('one invalid session leaves the other account running and shutdown drains i
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(messages.length, 1);
 });
+
+test('a successful data RPC makes its queued health probe redundant', async t => {
+  let client;
+  t.mock.method(TelegramClient.prototype, 'connect', async function () {
+    client = this;
+    Object.defineProperty(this, 'connected', { value: true });
+  });
+  t.mock.method(TelegramClient.prototype, 'getMe', async () => new Api.User({ id: 123n }));
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const calls = t.mock.method(TelegramClient.prototype, 'invoke', async () => {
+    entered.resolve();
+    return gate.promise;
+  });
+  const monitor = createTelegramMonitor({ ...monitorOptions, shouldRead: () => false,
+    unreadWaits: { remaining: async () => 0 }, requestSchedule: { globalGapMs: 0, accountGapMs: 0 },
+    supervision: { probeMs: 60000, maxFailures: 2, staleMs: 100 } });
+  t.after(() => monitor.stop());
+  await monitor.connect({ name: 'work', session: fakeSession(1) });
+  const health = monitor.healthFor('work');
+  health.lastRequest = 0;
+  const data = client.invoke(new Api.messages.GetFullChat({ chatId: 12n }));
+  await entered.promise;
+  const probe = monitor.probe('work');
+  await new Promise(resolve => setImmediate(resolve));
+  gate.resolve(true);
+  await data;
+  assert.equal(await probe, 'online');
+  assert.equal(calls.mock.callCount(), 1);
+  assert.equal(health.probeFailures, 0);
+  assert.equal(health.rpc.summary().usage.probes, 0);
+});

@@ -10,37 +10,39 @@ import { excludesCapture } from './message-dto.js';
 export { pendingDiscussionCheck } from './discussion-replies.js';
 
 export function createDiscussionUpdates() {
-  /** @type {Map<string, import('./discussion-post.ts').DiscussionPost | null>} */
+  /** @type {Map<string, { hint: import('./discussion-post.ts').DiscussionPost | null, pts: number | undefined }>} */
   const posts = new Map();
   const replies = new DiscussionReplies();
   return {
-    /** @param {Api.TypeMessage} post */
-    postUpdated(post) {
+    /** @param {Api.TypeMessage} post @param {number} [pts] */
+    postUpdated(post, pts) {
       if (!(post instanceof Api.Message) || !post.post || !(post.peerId instanceof Api.PeerChannel)) return false;
       const key = utils.getPeerId(post.peerId) + ':' + post.id;
+      const previous = posts.get(key);
+      if (pts && previous?.pts && pts <= previous.pts) return false;
       const hint = discussionPost(post);
       if (hint?.protectedSource ?? excludesCapture(post)) {
         // Preserve the restriction for cached discussion links without retaining the post.
-        remember(posts, key, null, discussionSchedule.maxPendingPostUpdates);
+        remember(posts, key, { hint: null, pts }, discussionSchedule.maxPendingPostUpdates);
         return false;
       }
       if (!hint) {
-        if (posts.get(key)) posts.delete(key);
+        if (previous?.hint) posts.delete(key);
         return false;
       }
-      remember(posts, key, hint, discussionSchedule.maxPendingPostUpdates);
+      remember(posts, key, { hint, pts }, discussionSchedule.maxPendingPostUpdates);
       return true;
     },
     /** @param {Api.Channel} channel */
     hintedPosts(channel) {
       const id = utils.getPeerId(channel);
       const hints = [];
-      for (const post of posts.values()) if (post?.channelId === id) hints.push(post);
+      for (const { hint: post } of posts.values()) if (post?.channelId === id) hints.push(post);
       return hints;
     },
     /** @param {Discussion} [origin] */
     isProtectedSource(origin) {
-      return Boolean(origin && (origin.protectedSource || posts.get(origin.channelId + ':' + origin.postId) === null));
+      return Boolean(origin && (origin.protectedSource || posts.get(origin.channelId + ':' + origin.postId)?.hint === null));
     },
     rememberThread: replies.rememberThread,
     liveOrigin: replies.liveOrigin,

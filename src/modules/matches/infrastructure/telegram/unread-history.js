@@ -26,6 +26,8 @@ export function createUnreadHistory(client, { account = '', userId = '', health,
   const monitoringStartedAt = Math.floor(Date.now() / 1000);
   /** @type {string | null} */
   let lastDiscussionId = null;
+  /** @type {string | null} */
+  let lastHistoryChat = null;
   return async function scan({ processMessage, isActive, pause, trace = new SweepTrace(), retryPause, signal }) {
     const reads = new SweepReads(trace, retryPause);
     trace.stage = 'snapshot';
@@ -96,13 +98,18 @@ export function createUnreadHistory(client, { account = '', userId = '', health,
       }
     }
 
+    let indexed = false;
     try {
-      const count = () => budget.request(false);
+      const count = () => {
+        budget.request(false);
+        health?.progress();
+      };
       const { invoke } = pacedRequests(client, pause, check, {
         signal, count, priority: priority.size ? 'interactive' : 'background',
       });
       trace.stage = 'dialogs';
       const dialogs = await unreadDialogs(invoke, Boolean(discussionStore), canReadChat, snapshot, health, reads);
+      indexed = true;
       for (const id of dialogs.discussions.keys()) if (!commentsEnabled(id)) dialogs.discussions.delete(id);
       const idle = planChecks(dialogs, idleChecks, priority, health);
       // Freeze the due revisions before a manual page can enqueue more work.
@@ -129,9 +136,12 @@ export function createUnreadHistory(client, { account = '', userId = '', health,
       }
       const rotation = new DiscussionRotation(dialogs.discussions.keys(), snapshot ? snapshot.lastDiscussionId : lastDiscussionId,
         discussionPagesPerSweep, priority);
-      await readInRounds(dialogs, { priority, replay, after: snapshot?.lastHistoryChat ?? null,
+      await readInRounds(dialogs, { priority, replay, after: snapshot?.lastHistoryChat ?? lastHistoryChat,
         availableHistory: () => budget.available(false),
-        saveHistory: async id => { await historyStore?.saveHistoryPosition?.(userId, id); },
+        saveHistory: async id => {
+          await historyStore?.saveHistoryPosition?.(userId, id);
+          lastHistoryChat = id;
+        },
         available(chat) {
           if (chat.discussion && budget.postponed(pageAccess(chat, canReadChat, check).chatId)) return false;
           if (budget.available(!!chat.discussion)) return true;
@@ -147,6 +157,8 @@ export function createUnreadHistory(client, { account = '', userId = '', health,
       health?.recordSweep({ sweepRequests: budget.requests, discussionChannels: rotation.total + idle.idleDiscussions,
         deferredDiscussions: rotation.deferred, ...idle }, replyBacklog || dialogs.stalled);
     } catch (error) {
+      // Merge with manual requests received while the index was loading.
+      if (!indexed) for (const id of priority) health?.prioritize(id);
       if (error === stopped) return;
       trace.failed(error);
       const classified = safeError(error);

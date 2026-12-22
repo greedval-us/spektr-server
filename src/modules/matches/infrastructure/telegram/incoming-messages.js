@@ -183,7 +183,7 @@ export function createMessageHandler({ historyEnabled = false, deferred, pressur
         // New messages can be recovered from the cursor. Edits need a durable marker.
         if (!edit.edited && (entry.reader || historyEnabled)) {
           // Before verification the reader is absent. Its first scan starts on activation.
-          entry.reader?.wake();
+          if (entry.userId && shouldRead() && canReadChat(entry.name, entry.userId, chatId)) entry.reader?.wake();
           return;
         }
         if (edit.edited && deferred) {

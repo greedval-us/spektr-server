@@ -1,5 +1,5 @@
-import { dialogTimeoutBackoff as policy } from '../config/telegram.js';
-import { safeError } from './group-errors.js';
+import { dialogReadBackoff as policy } from '../config/telegram.js';
+import { transientReason } from './read-failures.ts';
 
 // One per account queue. Count failed RPCs, never the number of subscribers.
 export class DialogBackoff {
@@ -9,7 +9,7 @@ export class DialogBackoff {
   readyAt = () => this.#until;
 
   failure(error: unknown) {
-    if (safeError(error).code !== 'DEADLINE_EXCEEDED') return;
+    if (!transientReason(error)) return;
     this.#delay = Math.min(policy.maxMs, this.#delay * 2 || policy.initialMs);
     this.#until = performance.now() + this.#delay;
   }

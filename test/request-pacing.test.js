@@ -1,3 +1,5 @@
+import { probeSession } from '../src/modules/sessions/infrastructure/telegram/session-probe.ts';
+import { SessionHealth } from '../src/modules/sessions/domain/session-health.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate as turn } from 'node:timers/promises';
@@ -184,3 +186,182 @@ test('the shared queue samples promotions at dispatch and drops closed candidate
   await Promise.all(pending);
   assert.deepEqual(starts, [['a', 0], ['c', 300], ['b', 600]]);
 });
+
+test('a late flood from a closing connection blocks its queued replacement without consuming a global slot', async t => {
+  const { account, tick, starts } = fixture(t);
+  const closed = new AbortController();
+  const old = account('a', closed);
+  const gate = Promise.withResolvers();
+  const result = assert.rejects(old('live', { send: () => gate.promise }), blocked);
+  await turn();
+  closed.abort();
+  const replacement = account('a');
+  const pending = replacement('interactive').catch(error => error);
+  await turn();
+  gate.reject({ errorMessage: 'FLOOD_WAIT_30' });
+  await result;
+  await tick(1000);
+  assert.equal((await pending)?.code, 'RESOURCE_EXHAUSTED');
+  await account('b')();
+  assert.deepEqual(starts, [['a', 0], ['b', 1000]]);
+});
+
+test('a burst behind a flood cannot hammer a failed store or refresh write restrictions', async t => {
+  const postpone = t.mock.fn(async () => { throw Error('offline'); });
+  const restrictions = t.mock.fn(async () => []);
+  t.mock.method(console, 'warn', () => {});
+  const { account, tick, starts } = fixture(t, telegramRequestSchedule, { postpone, restrictions });
+  const a = account('a');
+  await assert.rejects(a('live', { send: flood }), blocked);
+  await Promise.all(Array.from({ length: 100 }, () =>
+    assert.rejects(a('background', { method: 'channels.JoinChannel' }), blocked)));
+  assert.equal(starts.length, 1);
+  assert.equal(postpone.mock.callCount(), 1);
+  assert.equal(restrictions.mock.callCount(), 1);
+  await tick(1000);
+  await assert.rejects(a(), { retryAfterSeconds: 29 });
+  assert.equal(postpone.mock.callCount(), 2);
+});
+
+test('mass disconnect drops queued accounts and keeps the next global slot for a survivor', async t => {
+  const { account, tick, starts } = fixture(t);
+  await account('first')();
+  const controllers = Array.from({ length: 300 }, () => new AbortController());
+  const pending = controllers.map((closed, i) =>
+    assert.rejects(account(String(i), closed)('interactive'), { name: 'AbortError' }));
+  const survivor = account('survivor')('background');
+  await turn();
+  for (const closed of controllers) closed.abort();
+  await Promise.all(pending);
+  await tick(299);
+  assert.equal(starts.length, 1);
+  await tick(1);
+  await survivor;
+  assert.deepEqual(starts, [['first', 0], ['survivor', 300]]);
+});
+
+test('a longer persisted deadline survives a reconnect even with a stale read replica', async t => {
+  const { account, tick, starts } = fixture(t, telegramRequestSchedule, {
+    postpone: async () => ({ remainingMs: 90000, retryAt: new Date(190000).toISOString() }),
+  });
+  const closed = new AbortController();
+  await assert.rejects(account('a', closed)('live', { send: flood }), blocked);
+  closed.abort();
+  await tick(31000);
+  const restored = account('a');
+  await assert.rejects(restored(), { retryAfterSeconds: 59 });
+  await tick(59000);
+  await restored();
+  assert.deepEqual(starts, [['a', 0], ['a', 90000]]);
+});
+
+test('a wave of paused accounts is ranked once per slot and spends no fairness credit', async t => {
+  const { account, tick, starts } = fixture(t);
+  await account('first')();
+  let paused = false, ranks = 0;
+  const pending = [account('old')('retry')];
+  for (let i = 0; i < 250; i++) {
+    const job = account(String(i))(() => { ranks++; return 'live'; },
+      { check() { if (paused) throw Error('paused'); } });
+    pending.push(assert.rejects(job, /paused/));
+  }
+  pending.push(account('data')('background'));
+  await turn();
+  paused = true;
+  ranks = 0;
+  await tick(300);
+  await tick(300);
+  await Promise.all(pending);
+  assert.equal(ranks, 250);
+  assert.deepEqual(starts, [['first', 0], ['data', 300], ['old', 600]]);
+});
+
+test('a large homogeneous wave of paused reads does not rescore survivors for every rejection', async t => {
+  const { account, tick, starts } = fixture(t);
+  await account('first')();
+  let paused = false, ranks = 0;
+  const jobs = Array.from({ length: 250 }, (_, i) => assert.rejects(
+    account(String(i))(() => { ranks++; return 'background'; },
+      { check() { if (paused) throw Error('paused'); } }), /paused/));
+  jobs.push(account('survivor')('background'));
+  await turn();
+  ranks = 0;
+  paused = true;
+  await tick(300);
+  await Promise.all(jobs);
+  assert.equal(ranks, 250);
+  assert.deepEqual(starts.at(-1), ['survivor', 300]);
+});
+
+test('100 accounts use 200 consecutive slots for data when queued probes become redundant', async t => {
+  const { account, tick, starts } = fixture(t);
+  const { globalGapMs, accountGapMs } = telegramRequestSchedule;
+  const pending = [];
+  let sentProbes = 0;
+  for (let i = 0; i < 100; i++) {
+    const schedule = account(String(i));
+    const health = new SessionHealth(900000);
+    health.lastRequest = 0;
+    const client = {
+      connected: true, updates: {},
+      withDispatchCheck(check, send) { this.guard = check; return send(); },
+      invoke(request) {
+        return schedule('background', { method: request.className, check: this.guard, send: () => sentProbes++ });
+      },
+    };
+    const data = () => schedule('background', { send: () => health.request() });
+    pending.push(data(), probeSession({ client, health }, { probeMs: 60000, maxFailures: 2 }), data());
+  }
+  await turn();
+  for (let n = 1; n < 200; n++) await tick(globalGapMs);
+  assert.equal(sentProbes, 0);
+  assert.equal(starts.length, 200);
+  const last = new Map();
+  for (const [index, [id, time]] of starts.entries()) {
+    assert.equal(time, index * globalGapMs);
+    if (last.has(id)) assert.ok(time - last.get(id) >= accountGapMs);
+    last.set(id, time);
+  }
+  assert.equal(last.size, 100);
+  await Promise.all(pending);
+});
+
+test('correlated floods slow an already queued account before the database write finishes', async t => {
+  const gate = Promise.withResolvers();
+  const { account, starts, tick } = fixture(t, telegramRequestSchedule, {
+    postpone: async id => id === 'b' ? gate.promise : undefined,
+  });
+  await assert.rejects(account('a')('live', { send: flood }), blocked);
+  const second = assert.rejects(account('b')('live', { send: flood }), blocked);
+  const pending = account('c')('background');
+  await turn();
+  await tick(300);
+  assert.deepEqual(starts, [['a', 0], ['b', 300]]);
+  await tick(374);
+  assert.equal(starts.length, 2);
+  await tick(1);
+  gate.resolve();
+  await Promise.all([second, pending]);
+  assert.deepEqual(starts.at(-1), ['c', 675]);
+});
+
+for (const adaptive of [false, true]) {
+  test('saturated account queue respects the global floor and correlated floods, adaptive=' + adaptive, async t => {
+    const { account, starts, tick } = fixture(t, { ...telegramRequestSchedule, adaptive });
+    const jobs = Array.from({ length: 55 }, (_, i) => {
+      const submit = account(String(i));
+      return i === 48 || i === 49 ? assert.rejects(submit('background', { send: flood }), blocked) : submit();
+    });
+    await turn();
+    for (let i = 1; i < 50; i++) await tick(300);
+    assert.equal(starts.length, 50);
+    const gap = adaptive ? 450 : 300;
+    for (let i = 50; i < 55; i++) {
+      await tick(gap - 1);
+      assert.equal(starts.length, i);
+      await tick(1);
+      assert.equal(starts.length, i + 1);
+    }
+    await Promise.all(jobs);
+  });
+}

@@ -58,13 +58,15 @@ export class ConversationHistory {
       return { ...item, avatarKey: this.avatars.register(client, chat, message, item.senderId) };
     };
     const items = available.map(present);
-    let post: Api.Message | undefined;
-    if (thread && !cursor) {
-      try { [post] = await client.getMessages(chat, { ids: [thread] }); }
-      catch { /* The scheduler records RPC errors. Keep the replies if the original is unavailable. */ }
+    let post = thread && !cursor ? items.find(item => item.id === thread) : undefined;
+    if (thread && !cursor && !messages.some(row => row.id === thread)) {
+      try {
+        const [parent] = await client.getMessages(chat, { ids: [thread] });
+        if (parent?.id === thread && visible(parent, chatId)) post = present(parent);
+      } catch { /* The scheduler records RPC errors. Keep the replies if the original is unavailable. */ }
     }
     return { anchor, discussion: !!root, items, oldest: messages.at(0)?.id ?? 0, newest: messages.at(-1)?.id ?? 0,
-      ...(post && post.id === root && visible(post, chatId) && { post: present(post) }) };
+      ...(post && { post }) };
   }
 
   async avatar(origin: Origin, key: string) {

@@ -460,3 +460,103 @@ test('stopping a reader detaches from queued GetDialogs while another subscriber
   }
   assert.equal(send.mock.callCount(), 1);
 });
+
+test('transient dialog failures share backoff across RPC and transport errors', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  t.mock.method(performance, 'now', () => Date.now());
+  const schedule = scheduler()('1', new AbortController().signal);
+  const method = 'messages.GetDialogs';
+  const errors = [{ code: 500, errorMessage: 'RPC_CALL_FAIL' },
+    Error('Connection to private.example timed out after 10s'), { cause: { code: 'ECONNRESET' } }];
+  let delay = 0;
+  for (const error of [...errors, undefined]) {
+    const send = t.mock.fn(async () => { if (error) throw error; });
+    const call = schedule(send, undefined, method);
+    const done = error ? assert.rejects(call, reason => reason === error) : call;
+    if (delay) {
+      await nextTurn();
+      t.mock.timers.tick(delay - 1);
+      await nextTurn();
+      assert.equal(send.mock.callCount(), 0);
+      t.mock.timers.tick(1);
+    }
+    await done;
+    assert.equal(send.mock.callCount(), 1);
+    delay = delay * 2 || 2000;
+  }
+});
+
+test('simultaneous SDK history, reply and ID reads share only matching calls with independent messages', async t => {
+  const client = connection(scheduler()('1', new AbortController().signal));
+  const peer = new Api.InputPeerChannel({ channelId: 42n, accessHash: 7n });
+  const send = t.mock.method(TelegramClient.prototype, 'invoke', async () => {
+    await nextTurn();
+    const messages = [8, 7].map(id => new Api.Message({
+      peerId: new Api.PeerChannel({ channelId: 42n }), id, date: 100, message: 'original',
+    }));
+    return new Api.messages.ChannelMessages({ pts: 1, count: 2, messages, users: [], chats: [], topics: [] });
+  });
+  for (const options of [{ limit: 2 }, { replyTo: 4, limit: 2 }, { ids: [8, 7] }]) {
+    const load = () => client.getMessages(peer, options);
+    const before = send.mock.callCount();
+    const [a, b] = await Promise.all([load(), load()]);
+    assert.equal(send.mock.callCount() - before, 1);
+    assert.deepEqual(Array.from(b, row => row.id), [8, 7]);
+    assert.ok(b[0] instanceof Api.Message);
+    a[0].message = 'changed';
+    assert.equal(b[0].message, 'original');
+    await load();
+    assert.equal(send.mock.callCount() - before, 2);
+  }
+  const load = options => client.getMessages(peer, { limit: 2, ...options });
+  await Promise.all([load({ offsetId: 10 }), load({ offsetId: 11 }), load({ replyTo: 4 }), load({ replyTo: 5 }),
+    load({ ids: [7, 8] }), load({ ids: [8, 7] })]);
+  assert.equal(send.mock.callCount(), 12);
+});
+
+test('forum topics and basic chat message batches isolate mutable responses and respect pagination', async t => {
+  const client = connection(scheduler()('1', new AbortController().signal));
+  const send = t.mock.method(TelegramClient.prototype, 'invoke', async request => {
+    await nextTurn();
+    const page = { messages: [new Api.MessageEmpty({ id: 7 })], chats: [], users: [], topics: [] };
+    return request instanceof Api.messages.GetForumTopics
+      ? new Api.messages.ForumTopics({ ...page, count: 0, pts: 1 }) : new Api.messages.Messages(page);
+  });
+  const topics = offsetTopic => client.invoke(new Api.messages.GetForumTopics({
+    peer: new Api.InputPeerChannel({ channelId: 42n, accessHash: 7n }), offsetTopic, offsetDate: 0, offsetId: 0, limit: 100,
+  }));
+  const messages = () => client.invoke(new Api.messages.GetMessages({ id: [new Api.InputMessageID({ id: 7 })] }));
+  const [a, b, c, d] = await Promise.all([topics(0), topics(0), messages(), messages(), topics(1)]);
+  assert.equal(send.mock.callCount(), 3);
+  a.messages.pop();
+  c.messages[0].id = 9;
+  assert.equal(b.messages[0].id, 7);
+  assert.equal(d.messages[0].id, 7);
+});
+
+test('a queued probe uses its reserved slot even when it arrived before regular work', async () => {
+  const schedule = createRequestScheduler({ remaining: async () => 0 },
+    { globalGapMs: 0, accountGapMs: 0, maxQueued: 1 })('1', new AbortController().signal);
+  const gate = Promise.withResolvers();
+  const running = schedule(() => gate.promise, undefined, 'messages.GetHistory');
+  const probe = schedule(async () => true, undefined, 'updates.GetState');
+  const pending = schedule(async () => true, undefined, 'messages.GetDialogs');
+  gate.resolve();
+  await Promise.all([running, probe, pending]);
+});
+
+test('queued dialog pages share a single backoff timer until earlier work arrives', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  t.mock.method(performance, 'now', () => Date.now());
+  const schedule = scheduler()('1', new AbortController().signal);
+  const method = 'messages.GetDialogs';
+  await assert.rejects(schedule(async () => { throw { errorMessage: 'TIMEOUT' }; }, undefined, method));
+  const timer = t.mock.method(globalThis, 'setTimeout');
+  const pages = Array.from({ length: 8 }, () => schedule(async () => true, undefined, method));
+  await nextTurn();
+  assert.equal(timer.mock.callCount(), 1);
+  await schedule(async () => true, undefined, 'messages.GetHistory');
+  await nextTurn();
+  t.mock.timers.tick(2000);
+  await Promise.all(pages);
+});

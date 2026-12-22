@@ -2,7 +2,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { TelegramClient, utils } from 'teleproto';
 import { telegramRpc } from '../config/telegram.js';
-import { PendingReads, readKey } from './pending-reads.ts';
+import { readKey } from './shared-read-policy.ts';
+import { PendingReads } from './pending-reads.ts';
 
 export class ScheduledTelegramClient extends TelegramClient {
   /** @type {import('./types.ts').ScheduleRequest | undefined} */

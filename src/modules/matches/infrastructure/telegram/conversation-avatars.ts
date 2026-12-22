@@ -14,9 +14,11 @@ type Entry = {
   observedAt: number;
 };
 
+type Observation = Entry | { key: ''; observedAt: number };
+
 // Locations never cross the RPC boundary. Each live Telegram connection owns its own cache.
 export class ConversationAvatars {
-  private readonly sessions = new WeakMap<TelegramClient, Map<string, Entry>>();
+  private readonly sessions = new WeakMap<TelegramClient, Map<string, Observation>>();
 
   private readonly sources = new WeakMap<TelegramClient, MessageBatcher<AvatarSource>>();
   private readonly pending = new WeakMap<TelegramClient, Map<string, Promise<string>>>();
@@ -24,7 +26,7 @@ export class ConversationAvatars {
   async resolve(client: TelegramClient, chatId: string, sender: string, anchor: number, load: LoadSources) {
     const prefix = chatId + '/' + sender;
     const entry = this.sessions.get(client)?.get(prefix);
-    if (entry && Date.now() - entry.observedAt < 300000) return entry.key;
+    if (entry && Date.now() - entry.observedAt < (entry.key ? 300000 : 60000)) return entry.key;
     const tasks = this.pending.get(client) ?? new Map<string, Promise<string>>();
     this.pending.set(client, tasks);
     let task = tasks.get(prefix);
@@ -48,14 +50,14 @@ export class ConversationAvatars {
     const photo = author.photo;
     const scope = utils.getPeerId(chat) + '/' + senderId;
     if (!(photo instanceof Api.UserProfilePhoto || photo instanceof Api.ChatPhoto)) {
-      this.sessions.get(client)?.delete(scope);
+      // A minimal peer may omit the photo. Only a full peer confirms its absence.
+      if ('min' in author && author.min) this.sessions.get(client)?.delete(scope);
+      else this.remember(client, scope, { key: '', observedAt: Date.now() });
       return '';
     }
 
     const key = senderId + '/' + photo.photoId;
-    const entries = this.sessions.get(client) ?? new Map<string, Entry>();
-    this.sessions.set(client, entries);
-    let entry = entries.get(scope);
+    let entry = this.sessions.get(client)?.get(scope);
     if (entry?.key !== key) {
       let peer: Api.TypeInputPeer;
       try {
@@ -72,15 +74,21 @@ export class ConversationAvatars {
       entry = { key, location, dcId: photo.dcId, retryAt: 0, observedAt: Date.now() };
     }
     entry.observedAt = Date.now();
+    this.remember(client, scope, entry);
+    return key;
+  }
+
+  private remember(client: TelegramClient, scope: string, entry: Observation) {
+    const entries = this.sessions.get(client) ?? new Map<string, Observation>();
+    this.sessions.set(client, entries);
     entries.delete(scope);
     entries.set(scope, entry);
     if (entries.size > 512) entries.delete(entries.keys().next().value!);
-    return key;
   }
 
   async read(client: TelegramClient, chatId: string, key: string) {
     const entry = this.sessions.get(client)?.get(chatId + '/' + key.split('/')[0]);
-    if (entry?.key !== key || entry.retryAt > Date.now()) return '';
+    if (!entry || !('location' in entry) || entry.key !== key || entry.retryAt > Date.now()) return '';
     entry.data ??= this.download(client, entry);
     const data = await entry.data;
     if (!data) {

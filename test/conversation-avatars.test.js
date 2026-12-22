@@ -44,3 +44,23 @@ test('channel posts use chat photos and missing images do not trigger downloads'
   assert.equal(await avatars.read(client, id, key), 'anBlZw==');
   assert.equal(avatars.register(client, group, message(new Api.User({ id: 1n })), '1'), '');
 });
+
+test('verified missing photos expire and a new photo replaces the negative result immediately', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const avatars = new ConversationAvatars();
+  const client = {};
+  const user = new Api.User({ id: 7n, accessHash: 1n });
+  const load = t.mock.fn(async () => []);
+  const resolve = () => avatars.resolve(client, chatId, '7', 55, load);
+  avatars.register(client, group, message(user), '7');
+  assert.equal(await resolve(), '');
+  assert.equal(load.mock.callCount(), 0);
+  t.mock.timers.tick(60000);
+  await resolve();
+  assert.equal(load.mock.callCount(), 1);
+  avatars.register(client, group, message(user), '7');
+  user.photo = new Api.UserProfilePhoto({ photoId: 99n, dcId: 2 });
+  avatars.register(client, group, message(user), '7');
+  assert.equal(await resolve(), '7/99');
+  assert.equal(load.mock.callCount(), 1);
+});

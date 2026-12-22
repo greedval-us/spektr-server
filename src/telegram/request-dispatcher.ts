@@ -1,3 +1,4 @@
+import type { GlobalPace } from './global-pace.ts';
 import { RequestOrder } from './request-priority.ts';
 import type { PrioritySource } from './types.ts';
 
@@ -13,49 +14,54 @@ type Candidate = {
   readyAt: number;
   probe: boolean;
   priority: PrioritySource;
-  dispatch(): void;
+  dispatch(): boolean;
 };
 
 // The local queue submits one candidate per account. Only starts are paced:
 // another account can use the next slot even if this RPC has not finished.
 export class RequestDispatcher {
-  readonly #gapMs: number;
-  readonly #waiting: Candidate[] = [];
+  readonly #pace: GlobalPace;
+  readonly #waiting = new Set<Candidate>();
   readonly #order = new RequestOrder();
-  #next = 0;
   #timer: NodeJS.Timeout | undefined;
   #armedAt = Infinity;
   #dispatching = false;
 
-  constructor(gapMs: number) { this.#gapMs = gapMs; }
+  constructor(pace: GlobalPace) { this.#pace = pace; }
 
   submit<T>({ readyAt, signal, method, priority = 'background', check }: Submission, start: (now: number) => Promise<T>) {
     signal.throwIfAborted();
-    const earliest = Math.max(readyAt, this.#next);
-    if (earliest > performance.now()) {
+    const now = performance.now();
+    const earliest = Math.max(readyAt, this.#pace.nextAt(now));
+    if (earliest > now) {
       check?.();
       signal.throwIfAborted();
     }
     const result = Promise.withResolvers<T>();
     const cancel = () => {
-      const index = this.#waiting.indexOf(task);
-      if (index < 0) return;
-      this.#waiting.splice(index, 1);
+      if (!this.#waiting.delete(task)) return;
       result.reject(signal.reason);
-      this.#pump();
+      // Removing a candidate can only move the next deadline later. A bulk
+      // disconnect should not rescan every other account for each cancellation.
+      if (!this.#waiting.size) this.#arm(Infinity);
     };
     const task: Candidate = { readyAt, probe: method === 'updates.GetState', priority, dispatch: () => {
       signal.removeEventListener('abort', cancel);
       try {
         check?.();
         signal.throwIfAborted();
-        const now = performance.now();
-        this.#next = now + this.#gapMs;
-        result.resolve(start(now));
-      } catch (error) { result.reject(error); }
+      } catch (error) {
+        result.reject(error);
+        return false;
+      }
+      const now = performance.now();
+      this.#pace.started(now);
+      try { result.resolve(start(now)); }
+      catch (error) { result.reject(error); }
+      return true;
     } };
     signal.addEventListener('abort', cancel, { once: true });
-    this.#waiting.push(task);
+    this.#waiting.add(task);
     if (earliest < this.#armedAt) this.#pump();
     return result.promise;
   }
@@ -64,15 +70,22 @@ export class RequestDispatcher {
     if (this.#dispatching) return;
     this.#dispatching = true;
     try {
-      while (this.#waiting.length) {
+      while (this.#waiting.size) {
         const now = performance.now();
-        const task = now >= this.#next && this.#order.take(this.#waiting, item => item.readyAt <= now);
-        if (!task) {
-          const earliest = this.#waiting.reduce((at, item) => Math.min(at, item.readyAt), Infinity);
-          this.#arm(Math.max(this.#next, earliest));
-          return;
+        const next = this.#pace.nextAt(now);
+        if (now >= next &&
+            this.#order.take(this.#waiting, item => item.readyAt <= now, item => item.dispatch())) continue;
+        // Stop at the first account that can use the next slot. If every
+        // account is cooling down, sleep until the earliest account deadline.
+        let earliest = Infinity;
+        for (const item of this.#waiting) {
+          earliest = Math.min(earliest, item.readyAt);
+          if (earliest <= next) break;
         }
-        task.dispatch();
+        earliest = Math.max(next, earliest);
+        if (earliest <= now) continue; // A guard may have enqueued a new candidate.
+        this.#arm(earliest);
+        return;
       }
       this.#arm(Infinity);
     } finally { this.#dispatching = false; }

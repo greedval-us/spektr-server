@@ -22,7 +22,7 @@ export type AccountContext = {
   active(entry: RuntimeEntry): boolean;
   onMembershipChange: AccountUpdateOptions['onMembershipChange'];
 };
-export type RequestSchedule = { globalGapMs: number; accountGapMs: number; maxQueued?: number };
+export type RequestSchedule = { globalGapMs: number; adaptive?: boolean; accountGapMs: number; maxQueued?: number };
 export type RpcReporter = (method: string, error: unknown, retryAt?: string) => Promise<void> | void;
 export type MonitorOptions = AccountUpdateOptions & {
   apiId?: number | undefined;

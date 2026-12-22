@@ -6,27 +6,32 @@ type Task = { readyAt(): number; run(): Promise<void>; probe: boolean; priority:
 
 // Never preempt an active call. Reserve one waiting slot for a health probe.
 export class RequestQueue {
-  readonly #waiting: Task[] = [];
+  readonly #waiting = new Set<Task>();
   #running = false;
+  #armedAt = Infinity;
   #timer: NodeJS.Timeout | undefined;
   readonly #order = new RequestOrder();
   readonly #capacity: number;
 
   constructor(capacity: number) { this.#capacity = capacity; }
 
+  #hasRoom(probe: boolean) {
+    if (this.#waiting.size < this.#capacity) return true;
+    if (this.#waiting.size > this.#capacity) return false;
+    return probe || Array.from(this.#waiting).some(item => item.probe);
+  }
+
   enqueue<T>(method: string, signal: AbortSignal, work: () => Promise<T>, priority: PrioritySource = 'background',
     readyAt: () => number = () => 0): Promise<T> {
     if (signal.aborted) return Promise.reject(signal.reason);
     const probe = method === 'updates.GetState';
-    if (this.#waiting.length >= this.#capacity + Number(probe)) {
+    if (!this.#hasRoom(probe)) {
       return Promise.reject(new GroupOperationError('UNAVAILABLE'));
     }
     const result = Promise.withResolvers<T>();
     const cancel = () => {
-      const index = this.#waiting.indexOf(task);
-      if (index < 0) return;
-      this.#waiting.splice(index, 1);
-      if (!this.#waiting.length) clearTimeout(this.#timer);
+      if (!this.#waiting.delete(task)) return;
+      if (!this.#waiting.size) this.#disarm();
       result.reject(signal.reason);
     };
     const task: Task = { probe, priority, readyAt, async run() {
@@ -35,20 +40,26 @@ export class RequestQueue {
       catch (error) { result.reject(error); }
     } };
     signal.addEventListener('abort', cancel, { once: true });
-    this.#waiting.push(task);
-    if (!this.#running) void this.#drain();
+    this.#waiting.add(task);
+    if (!this.#running && readyAt() < this.#armedAt) void this.#drain();
     return result.promise;
   }
 
-  async #drain() {
+  #disarm() {
     clearTimeout(this.#timer);
+    this.#armedAt = Infinity;
+  }
+
+  async #drain() {
+    this.#disarm();
     this.#running = true;
-    while (this.#waiting.length) {
+    while (this.#waiting.size) {
       const now = performance.now();
       const task = this.#order.take(this.#waiting, item => item.readyAt() <= now);
       if (!task) {
-        if (!this.#waiting.length) break;
-        const earliest = Math.min(...this.#waiting.map(item => item.readyAt()));
+        if (!this.#waiting.size) break;
+        const earliest = Math.min(...Array.from(this.#waiting, item => item.readyAt()));
+        this.#armedAt = earliest;
         this.#timer = setTimeout(() => void this.#drain(), Math.ceil(earliest - now));
         break;
       }

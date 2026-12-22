@@ -20,31 +20,41 @@ export class RequestOrder {
   #lastWasProbe = false;
   #overtakes = 0;
 
-  take<T extends Candidate>(waiting: T[], ready: (item: T) => boolean = () => true) {
-    // Dynamic priorities may synchronously cancel other queued requests.
-    // Rank a stable snapshot, then remove the winner by identity.
-    while (waiting.length) {
-      let oldest: T | undefined, best: T | undefined;
-      let rank = -1;
-      for (const task of waiting.slice()) {
-        if (!ready(task)) continue;
-        oldest ??= task;
-        if (this.#overtakes >= maxOvertakes) break;
-        if (task.probe) {
-          if (!this.#lastWasProbe) { best = task; break; }
-          continue;
-        }
-        const score = priorityRank[currentPriority(task.priority)];
-        if (score > rank) { rank = score; best = task; }
-      }
-      const winner = best ?? oldest;
-      if (!winner) return;
-      const index = waiting.indexOf(winner);
-      if (index < 0) continue;
-      waiting.splice(index, 1);
-      this.#overtakes = winner === oldest ? 0 : this.#overtakes + 1;
-      this.#lastWasProbe = winner.probe;
-      return winner;
+  // Rank a stable snapshot once. A rejected dispatch guard must not charge
+  // an overtake, nor force every remaining account to recompute its priority.
+  take<T extends Candidate>(waiting: Set<T>, ready: (item: T) => boolean, accept?: (item: T) => boolean) {
+    const eligible: T[] = [];
+    for (const item of waiting) if (ready(item)) eligible.push(item);
+    if (!eligible.length) return;
+    let head = 0;
+    for (const task of this.#ranked(eligible)) {
+      while (head < eligible.length && !waiting.has(eligible[head]!)) head++;
+      if (!waiting.delete(task) || (accept && !accept(task))) continue;
+      this.#overtakes = task === eligible[head] ? 0 : this.#overtakes + 1;
+      this.#lastWasProbe = task.probe;
+      return task;
     }
+  }
+
+  *#ranked<T extends Candidate>(eligible: T[]) {
+    if (this.#overtakes >= maxOvertakes) {
+      yield* eligible;
+      return;
+    }
+    const probes: T[] = [];
+    const groups: Record<RequestPriority, T[]> = { interactive: [], live: [], background: [], retry: [] };
+    for (const task of eligible) {
+      if (task.probe) {
+        if (this.#lastWasProbe) probes.push(task);
+        else yield task;
+      } else {
+        groups[currentPriority(task.priority)].push(task);
+      }
+    }
+    yield* groups.interactive;
+    yield* groups.live;
+    yield* groups.background;
+    yield* groups.retry;
+    yield* probes;
   }
 }

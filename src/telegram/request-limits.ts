@@ -1,37 +1,19 @@
 import { logEvent } from '../shared/logger.ts';
 import type { Restriction, UnreadWaitStore } from '../modules/matches/ports/history.ts';
 import { effectiveFloodWaitSeconds } from './flood-wait.js';
-import { floodWait, GroupOperationError, safeError } from './group-errors.js';
+import { floodWait, safeError } from './group-errors.js';
 import { deniedReason, rememberRestriction, restrictionFor, shouldRefreshRestrictions, type Restrictions } from './method-policy.ts';
+import { AccountWaits, waitError } from './account-waits.ts';
 
-function waitError(seconds: number) {
-  return Object.assign(new GroupOperationError('RESOURCE_EXHAUSTED', undefined, seconds), { managedWait: true });
-}
-
-export function createRequestLimits(waits: UnreadWaitStore) {
+export function createRequestLimits(waits: UnreadWaitStore, onFlood: (id: string) => void) {
   // Pending writes follow the Telegram identity across connections to this monitor.
   const unpersisted = new Map<string, Restrictions>();
-  const pendingWaits = new Map<string, number>();
+  const deadlines = new AccountWaits(waits);
 
   return function forAccount(userId: string, onRestoredWait: () => void) {
-    let blockedUntil = 0;
-    let restored = false;
+    let waitLoaded = false;
+    let restrictionsLoaded = false;
     const restrictions: Restrictions = new Map();
-
-    async function persistWait() {
-      const until = pendingWaits.get(userId);
-      if (!until) return;
-      blockedUntil = Math.max(blockedUntil, until);
-      const seconds = Math.ceil((until - Date.now()) / 1000);
-      try {
-        const stored = seconds > 0 ? await waits.postpone(userId, seconds) : undefined;
-        if (stored) blockedUntil = Math.max(blockedUntil, Date.now() + stored.remainingMs);
-        if (pendingWaits.get(userId) === until) pendingWaits.delete(userId);
-        return stored?.retryAt;
-      } catch {
-        logEvent('telegram.wait.failed');
-      }
-    }
 
     async function persistRestrictions() {
       const pending = unpersisted.get(userId);
@@ -48,23 +30,28 @@ export function createRequestLimits(waits: UnreadWaitStore) {
     }
 
     async function check(method: string) {
-      if (pendingWaits.has(userId)) await persistWait();
-      await persistRestrictions();
-      if (!restored) {
-        const remaining = await waits.remaining(userId);
-        if (remaining > 0) blockedUntil = Math.max(blockedUntil, Date.now() + remaining);
-        if (blockedUntil > Date.now()) onRestoredWait();
+      if (deadlines.remaining(userId)) {
+        await deadlines.persist(userId);
+        if (!waitLoaded) onRestoredWait();
+        deadlines.check(userId);
       }
-      if (!restored || shouldRefreshRestrictions(method)) {
+      await persistRestrictions();
+      if (!waitLoaded) {
+        const remaining = await waits.remaining(userId);
+        waitLoaded = true;
+        if (remaining > 0) {
+          deadlines.extend(userId, remaining);
+          onRestoredWait();
+          deadlines.check(userId);
+        }
+      }
+      if (!restrictionsLoaded || shouldRefreshRestrictions(method)) {
         // Another session of this identity can observe a restriction while we are online.
         for (const row of await waits.restrictions?.(userId) ?? []) rememberRestriction(restrictions, row.method, row.reason);
-        restored = true;
+        restrictionsLoaded = true;
       }
       const denied = deniedReason(restrictions, method);
       if (denied) throw safeError({ errorMessage: denied });
-      const remaining = blockedUntil - Date.now();
-      if (remaining > 0) throw waitError(Math.ceil(remaining / 1000));
-      blockedUntil = 0;
     }
 
     async function applyFailure(method: string, error: unknown): Promise<{ failure: unknown; retryAt?: string }> {
@@ -80,13 +67,12 @@ export function createRequestLimits(waits: UnreadWaitStore) {
       }
       const flood = floodWait(error);
       if (!flood) return { failure: error };
+      onFlood(userId);
       const seconds = effectiveFloodWaitSeconds(flood);
-      const until = Math.max(pendingWaits.get(userId) ?? 0, Date.now() + seconds * 1000);
-      pendingWaits.set(userId, until);
-      const retryAt = await persistWait() ?? new Date(blockedUntil).toISOString();
+      const retryAt = await deadlines.block(userId, seconds);
       return { failure: waitError(seconds), retryAt };
     }
 
-    return { check, applyFailure };
+    return { check, applyFailure, checkWait: () => deadlines.check(userId) };
   };
 }

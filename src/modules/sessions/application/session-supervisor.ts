@@ -47,25 +47,40 @@ export class SessionSupervisor {
 
   async tick(connect: Connect, probe: Probe) {
     if (this.#stopped) return;
-    const jobs = [];
-    // Slow reconnects can occupy every slot beyond another account's deadline.
     const now = this.#now();
-    const ready = [...this.#accounts].filter(([name, state]) => state.due <= now && !this.#jobs.has(name));
-    for (const [name, state] of ready.sort((a, b) => a[1].due - b[1].due)) {
-      // Bound each class separately. A slow handshake must not suspend live probes.
-      const restoring = state.state === 'recovering';
-      const used = restoring ? this.#restoring.size : this.#jobs.size - this.#restoring.size;
-      if (used >= this.#config.concurrency) continue;
-      if (this.#accounts.get(name) !== state || state.due > now || this.#jobs.has(name)) continue;
-      if (restoring) this.#restoring.add(name);
-      const job = this.#check(name, state, connect, probe).finally(() => {
-        this.#restoring.delete(name);
-        this.#jobs.delete(name);
-      });
-      this.#jobs.set(name, job);
-      jobs.push(job);
+    const ready = [...this.#accounts].filter(([name, state]) => state.due <= now && !this.#jobs.has(name))
+      .sort((a, b) => a[1].due - b[1].due);
+    const jobs: Promise<void>[] = [];
+    // Bound handshake starts per tick. Local health checks can refill a free
+    // slot immediately, while real probes still pass through the RPC dispatcher.
+    for (const [name, state] of ready) {
+      if (this.#restoring.size >= this.#config.concurrency) break;
+      if (this.#stopped) break;
+      if (state.state !== 'recovering' || this.#accounts.get(name) !== state ||
+          state.due > now || this.#jobs.has(name)) continue;
+      this.#restoring.add(name);
+      jobs.push(this.#launch(name, state, connect, probe));
     }
+    const probes = ready.filter(([, state]) => state.state === 'online').values();
+    const worker = async () => {
+      for (const [name, state] of probes) {
+        if (this.#stopped || this.#jobs.size - this.#restoring.size >= this.#config.concurrency) return;
+        if (this.#accounts.get(name) !== state || state.state !== 'online' || state.due > now || this.#jobs.has(name)) continue;
+        await this.#launch(name, state, connect, probe);
+      }
+    };
+    const slots = this.#config.concurrency - (this.#jobs.size - this.#restoring.size);
+    for (let i = 0; i < Math.min(ready.length, slots); i++) jobs.push(worker());
     await Promise.all(jobs);
+  }
+
+  #launch(name: string, state: Recovery, connect: Connect, probe: Probe) {
+    const job = this.#check(name, state, connect, probe).finally(() => {
+      this.#restoring.delete(name);
+      this.#jobs.delete(name);
+    });
+    this.#jobs.set(name, job);
+    return job;
   }
 
   async #check(name: string, state: Recovery, connect: Connect, probe: Probe) {

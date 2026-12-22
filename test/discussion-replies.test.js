@@ -342,3 +342,33 @@ test('overload queues only edit coordinates, skips restricted content and drains
   await Promise.all([...jobs, drain]);
   assert.equal(drained, true);
 });
+
+test('duplicate channel updates and disabled discussions do not wake the account reader', () => {
+  const handlers = [];
+  let wakes = 0, enabled = true;
+  const entry = { name: 'reader', userId: '1', reader: { wake() { wakes++; } },
+    client: { addEventHandler(fn) { handlers.push(fn); } } };
+  const updates = createAccountUpdates({ discussionStore: {}, commentsEnabled: () => enabled },
+    { isStopping: () => false });
+  updates.listen(entry);
+  const edit = pts => handlers[1](new Api.UpdateEditChannelMessage({ pts, ptsCount: 1,
+    message: message(3, { post: true, peerId: channel, replies: new Api.MessageReplies({
+      comments: true, channelId: chat.id, replies: 2, maxId: 61 }) }) }));
+  edit(7);
+  edit(7);
+  assert.equal(wakes, 1);
+  edit(8);
+  edit(7);
+  assert.equal(wakes, 2);
+  enabled = false;
+  edit(9);
+  assert.equal(wakes, 2);
+});
+
+test('a paused chat cannot trigger full dialog scans under write pressure', async () => {
+  const { entry } = fixture();
+  entry.reader = { wake: assert.fail };
+  const handler = createMessageHandler({ pressure: { paused: true }, shouldRead: () => true,
+    isStopping: () => false, canReadChat: () => false, onMessage: assert.fail });
+  await handler.receive(entry, { message: reply() });
+});

@@ -94,8 +94,8 @@ test('avatar lookup batches same-chat IDs per connection and checks each returne
   const history = new ConversationHistory(account => clients[account]);
   const read = (anchor, account = 'a', avatarSender = String(anchor)) =>
     history.avatar({ ...origin, account, anchor, avatarSender }, avatarSender + '/0');
-  const results = await Promise.all([read(12), read(13), read(14), read(15, 'a', '99'), read(12, 'b')]);
-  assert.deepEqual(results.map(result => result.avatarKey), ['12/112', '13/113', '', '', '12/112']);
+  const results = await Promise.all([read(12), read(12, 'a', '88'), read(13), read(14), read(15, 'a', '99'), read(12, 'b')]);
+  assert.deepEqual(results.map(result => result.avatarKey), ['12/112', '', '13/113', '', '', '12/112']);
   assert.deepEqual(calls, [['a', [12, 13, 14, 15]], ['b', [12]]]);
 });
 
@@ -197,4 +197,17 @@ test('rejects missing identity and attachments from another chat', async () => {
   await assert.rejects(new Conversation(async () => ({ ...origin, userId: '' }), history)
     .page({ id: '1' }), { code: 'NOT_FOUND' });
   await assert.rejects(history.attachment(origin, 12, true), { code: 'NOT_FOUND' });
+});
+
+test('a discussion page containing its own root needs no extra ID lookup', async () => {
+  for (const noforwards of [true, false]) {
+    const calls = [];
+    const client = { getEntity: () => chat, getMessages(_, options) {
+      calls.push(options);
+      return [message(12), message(5, { noforwards })];
+    } };
+    const page = await new ConversationHistory(() => client).page(origin, 0, false, false);
+    assert.equal(calls.length, 1);
+    assert.equal(page.post?.id, noforwards ? undefined : 5);
+  }
 });

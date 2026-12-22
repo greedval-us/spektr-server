@@ -89,7 +89,7 @@ export async function readUnreadPage(chat, options) {
     options.unavailable?.();
     return [];
   }
-  if (chat.topics) return unreadTopicPage(chat, peer, invoke, snapshot);
+  if (chat.topics) return unreadTopicPage(chat, peer, invoke, snapshot, options.stalled);
 
   const start = Math.max(chat.joinedAt, monitoringStart(snapshot, utils.getPeerId(peer)), chat.initialSince ?? 0);
   const queries = historyQueries(chat, peer, options);
