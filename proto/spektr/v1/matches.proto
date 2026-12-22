@@ -75,6 +75,8 @@ message MatchFeedRequest {
   string sort_by = 9;
   bool ascending = 10;
   bool unread_only = 11;
+  // When set, collection mirrors the first selection for older servers.
+  repeated string collections = 12;
 }
 
 message ReviewFilter {
