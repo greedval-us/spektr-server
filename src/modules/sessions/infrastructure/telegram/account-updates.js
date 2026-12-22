@@ -49,7 +49,11 @@ export function createAccountUpdates({ onMessage, pressure, unreadWaits, discuss
       const discussions = createDiscussionUpdates();
       entry.discussions = discussions;
       client.addEventHandler(/** @param {Api.UpdateEditChannelMessage} update */ update => {
-        if (shouldRead() && discussions.postUpdated(update.message)) entry.reader?.wake();
+        if (!update.message.peerId || !shouldRead() || !discussions.postUpdated(update.message, update.pts)) return;
+        const id = utils.getPeerId(update.message.peerId);
+        if (entry.userId && canReadChat(name, entry.userId, id) && commentsEnabled(name, entry.userId, id)) {
+          entry.reader?.wake();
+        }
       }, new Raw({ types: [Api.UpdateEditChannelMessage] }));
     }
   }

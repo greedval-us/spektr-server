@@ -1,24 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { rpcErrorName, safeError } from '../../../../telegram/group-errors.js';
-
-const transientRpc = new Set(['RPC_CALL_FAIL', 'RPC_MCGET_FAIL', 'INTERNAL']);
-const transport = new Set(['ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'EPIPE', 'ENETUNREACH',
-  'EHOSTUNREACH', 'ETIMEDOUT', 'ENOTFOUND']);
-
-function codeOf(error: unknown): unknown {
-  return error && typeof error === 'object' && 'code' in error ? error.code : undefined;
-}
-
-function transientReason(error: unknown) {
-  if (!error || typeof error !== 'object' || ('name' in error && error.name === 'AbortError')) return;
-  const failure = safeError(error);
-  if (failure.code === 'DEADLINE_EXCEEDED') return 'TIMEOUT';
-  if (failure.code !== 'UNAVAILABLE') return;
-  const name = rpcErrorName(error);
-  if (name) return transientRpc.has(name) ? name : undefined;
-  const code = codeOf(error) ?? ('cause' in error ? codeOf(error.cause) : undefined);
-  if (typeof code === 'string' && transport.has(code)) return code;
-}
+import { safeError } from '../../../../telegram/group-errors.js';
+import { transientReason } from '../../../../telegram/read-failures.ts';
 
 type Stage = 'wait' | 'snapshot' | 'dialogs' | 'history' | 'discussion' | 'replies' | 'visitor';
 type Failure = { stage: Stage; method: string; code: string; attempt: number };

@@ -1,3 +1,4 @@
+import { connectionTimeout, isTransportCode } from '../../../../telegram/read-failures.ts';
 import { logEvent } from '../../../../shared/logger.ts';
 import { Api } from 'teleproto';
 import { rpcErrorsDict, rpcErrorsRe } from 'teleproto/errors';
@@ -19,7 +20,6 @@ const summaries = Object.freeze({
 });
 
 const expectedOutcomes = new Set(['INVITE_REQUEST_SENT', 'USER_ALREADY_PARTICIPANT']);
-const networkErrors = new Set(['ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE']);
 const parameterizedErrors = [...rpcErrorsRe.keys()];
 
 /** @param {unknown} method @returns {method is string} */
@@ -40,7 +40,7 @@ const journalReasons = new Set(['TIMEOUT', 'UNAVAILABLE', 'RPC_ERROR', 'FLOOD_WA
 /** @param {unknown} reason */
 export function safeJournalReason(reason) {
   if (typeof reason !== 'string' || !/^[A-Z0-9_]{1,100}$/.test(reason)) return 'RPC_ERROR';
-  if (journalReasons.has(reason) || networkErrors.has(reason) || rpcErrorsDict.has(reason)) return reason;
+  if (journalReasons.has(reason) || isTransportCode(reason) || rpcErrorsDict.has(reason)) return reason;
   const sample = reason.replace(/_X/g, '_1');
   return sample !== reason && parameterizedErrors.some(pattern => pattern.test(sample)) ? reason : 'RPC_ERROR';
 }
@@ -49,7 +49,6 @@ export function safeJournalReason(reason) {
 function diagnostics(error) {
   const name = rpcErrorName(error);
   const code = field(error, 'code') ?? field(field(error, 'cause'), 'code');
-  const message = field(error, 'message');
   /** @type {JournalContext} */
   const context = { reason: 'UNAVAILABLE' };
   const wait = floodWait(error);
@@ -61,10 +60,9 @@ function diagnostics(error) {
     context.reason = name;
   } else if (/^[A-Z0-9_]{1,100}$/.test(name) && parameterizedErrors.some(pattern => pattern.test(name))) {
     context.reason = name.replace(/_\d+/g, '_X');
-  } else if (typeof code === 'string' && networkErrors.has(code)) {
+  } else if (isTransportCode(code)) {
     context.reason = code;
-  } else if (field(error, 'name') === 'TimeoutError' ||
-      (typeof message === 'string' && /^Connection to .+ timed out after [\d.]+s$/.test(message))) {
+  } else if (connectionTimeout(error)) {
     context.reason = 'TIMEOUT';
   } else {
     context.reason = context.rpcCode ? 'RPC_ERROR' : 'UNAVAILABLE';

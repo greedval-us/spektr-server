@@ -1,3 +1,4 @@
+import { GlobalPace } from './global-pace.ts';
 /** @import { RequestSchedule, RpcReporter, ScheduleRequest } from './types.ts' */
 import { DialogBackoff } from './dialog-backoff.ts';
 import { AccountPaces } from './account-pace.ts';
@@ -6,11 +7,12 @@ import { RequestQueue } from './request-queue.ts';
 import { createRequestLimits } from './request-limits.ts';
 
 /** @param {import('../modules/matches/ports/history.ts').UnreadWaitStore | undefined} waits @param {RequestSchedule} schedule */
-export function createRequestScheduler(waits, { globalGapMs, accountGapMs, maxQueued = 128 }) {
+export function createRequestScheduler(waits, { globalGapMs, accountGapMs, maxQueued = 128, adaptive = false }) {
   if (!waits) throw new Error('Telegram scheduling requires a wait store.');
-  const dispatcher = new RequestDispatcher(globalGapMs);
+  const globalPace = new GlobalPace(globalGapMs, adaptive);
+  const dispatcher = new RequestDispatcher(globalPace);
   const paces = new AccountPaces(accountGapMs);
-  const limitsFor = createRequestLimits(waits);
+  const limitsFor = createRequestLimits(waits, id => globalPace.flood(id, performance.now()));
 
   /** @param {string} userId @param {AbortSignal} closed @param {RpcReporter} [reportRpcError] */
   return function forAccount(userId, closed, reportRpcError) {
@@ -27,7 +29,10 @@ export function createRequestScheduler(waits, { globalGapMs, accountGapMs, maxQu
         signal.throwIfAborted();
         await limits.check(method);
 
-        return dispatcher.submit({ readyAt: pace.readyAt, signal, method, priority, check }, async now => {
+        return dispatcher.submit({ readyAt: pace.readyAt, signal, method, priority, check() {
+          check?.();
+          limits.checkWait();
+        } }, async now => {
           pace.started(now);
           try {
             const result = await send(signal);

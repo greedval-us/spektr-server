@@ -14,11 +14,22 @@ export async function probeSession(entry: RuntimeEntry, config: SupervisionConfi
   if (client.updates.authorizationError) return 'login_required';
   if (!client.connected || entry.closing) return 'offline';
   if (health?.stalled) entry.reader?.wake();
-  if (!health || health.waiting || Date.now() - health.lastRequest < config.probeMs) return 'online';
+  if (!health) return 'online';
+  const recent = () => health.waiting || Date.now() - health.lastRequest < config.probeMs;
+  if (recent()) return 'online';
+  const redundant = Symbol('probe superseded by account activity');
+  const check = () => {
+    if (client.updates.authorizationError || entry.closing || !client.connected || recent()) throw redundant;
+  };
   try {
-    await client.invoke(new Api.updates.GetState(), undefined, telegramRpc);
+    const send = () => client.invoke(new Api.updates.GetState(), undefined, telegramRpc);
+    await (client.withDispatchCheck ? client.withDispatchCheck(check, send) : send());
     health.request();
   } catch (error) {
+    if (error === redundant) {
+      if (client.updates.authorizationError) return 'login_required';
+      return client.connected && !entry.closing ? 'online' : 'offline';
+    }
     if (authorizationLost(error)) return 'login_required';
     const failure = safeError(error);
     if (failure.code === 'RESOURCE_EXHAUSTED') {

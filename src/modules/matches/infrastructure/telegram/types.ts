@@ -74,7 +74,7 @@ export type Dialog = {
   discussion?: false;
 };
 export type Forum = Dialog & {
-  topics: { complete: Map<number, boolean>; offsetTopic: number; offsetDate: number; offsetId: number; idle?: boolean };
+  topics: { offsets: Set<string>; complete: Map<number, boolean>; offsetTopic: number; offsetDate: number; offsetId: number; idle?: boolean };
 };
 export type Unread = Dialog & { cursor: number; top?: number; initialSince?: number; topicId?: number; topics?: never };
 export type DiscussionDialog = { entity: Api.Channel; discussion: true };

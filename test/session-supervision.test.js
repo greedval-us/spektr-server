@@ -182,3 +182,37 @@ test('identity timeout is journaled once with the failing stage', async t => {
   assert.equal(events[0].stage, 'identity');
   assert.equal(events[0].error.name, 'TimeoutError');
 });
+
+test('one tick drains due probes with bounded concurrency even across overlapping ticks', async () => {
+  let now = 0;
+  const supervisor = new SessionSupervisor(config, () => now);
+  for (let i = 0; i < 250; i++) await supervisor.connect(String(i), async () => identity);
+  now = config.probeMs;
+  let active = 0, peak = 0;
+  const seen = [];
+  const probe = async name => {
+    seen.push(name);
+    peak = Math.max(peak, ++active);
+    await Promise.resolve();
+    active--;
+    return 'online';
+  };
+  await Promise.all([supervisor.tick(assert.fail, probe), supervisor.tick(assert.fail, probe)]);
+  assert.equal(peak, config.concurrency);
+  assert.equal(seen.length, 250);
+  assert.equal(new Set(seen).size, 250);
+});
+
+test('stopping a probe batch never launches its remaining accounts', async () => {
+  let now = 0;
+  const supervisor = new SessionSupervisor(config, () => now);
+  for (let i = 0; i < 20; i++) await supervisor.connect(String(i), async () => identity);
+  now = config.probeMs;
+  const gate = Promise.withResolvers();
+  const seen = [];
+  const tick = supervisor.tick(assert.fail, name => { seen.push(name); return gate.promise; });
+  const stop = supervisor.stop();
+  gate.resolve('online');
+  await Promise.all([stop, tick]);
+  assert.equal(seen.length, config.concurrency);
+});

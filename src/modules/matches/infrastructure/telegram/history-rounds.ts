@@ -1,3 +1,4 @@
+import { rotateChats } from '../../domain/chat-rotation.ts';
 import { utils } from 'teleproto';
 import type { DiscussionRotation } from '../../domain/discussion-rotation.ts';
 import { safeError } from '../../../../telegram/group-errors.js';
@@ -24,8 +25,8 @@ export async function readInRounds(dialogs: Dialogs, options: RoundOptions) {
   const { visitors, rotation, savePosition, readPage, check, available, availableHistory, after, priority, saveHistory } = options;
   const idOf = (task: HistoryTask) => 'lookup' in task ? task.lookup.chatId : utils.getPeerId(task.entity);
   const ordinary: HistoryTask[] = [...dialogs.pending, ...visitors.map(lookup => ({ lookup }))];
-  const start = ordinary.findIndex(task => idOf(task) === after) + 1;
-  const ordered: HistoryTask[] = [...ordinary.slice(start), ...ordinary.slice(0, start),
+  const history = after ? rotateChats(ordinary, after, idOf) : ordinary;
+  const ordered: HistoryTask[] = [...history,
     ...rotation.selected.map(id => dialogs.discussions.get(id)).filter(chat => chat !== undefined)];
   // Start the requested chats before an unrelated batch of deferred replies.
   const manual: HistoryTask[] = [], background: HistoryTask[] = [];

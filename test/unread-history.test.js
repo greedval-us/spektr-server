@@ -1060,3 +1060,72 @@ test('a complete forum topic after a short stub on a retried page is read once',
   assert.equal(calls, 3);
   assert.deepEqual(f.saved, [[utils.getPeerId(forum), 50]]);
 });
+
+test('a failed dialog index preserves manual checks including requests arriving during the scan', async () => {
+  const health = new SessionHealth(60000);
+  health.prioritize('first');
+  const f = fixture({ rows: [], chats: [], scanOptions: { health }, intercept() {
+    health.prioritize('second');
+    throw { errorMessage: 'TIMEOUT' };
+  } });
+  await assert.rejects(f.scan(f.options));
+  assert.deepEqual(health.takeRequests(), new Set(['first', 'second']));
+});
+
+test('each successful GetDialogs page keeps the watchdog alive across a long sweep', async () => {
+  let now = 0;
+  const health = new SessionHealth(100, () => now);
+  health.begin();
+  const peers = [group, channel, self];
+  const f = fixture({ rows: [], chats: [], scanOptions: { health }, intercept() {
+    now += 60;
+    const peer = peers.shift();
+    return new Api.messages.DialogsSlice({ count: 3, dialogs: [row(peer, 7, 7)],
+      chats: [group, channel], users: [self], messages: [] });
+  } });
+  await f.scan(f.options);
+  assert.equal(f.calls.length, 3);
+});
+
+test('a forum pagination cycle yields after the first repeated offset', async () => {
+  const forum = new Api.Channel({ id: 1100001234n, accessHash: 10n, megagroup: true, forum: true, date: 500 });
+  let calls = 0;
+  const f = fixture({ chats: [forum], rows: [row(forum, 50, 50)], intercept(request) {
+    if (!(request instanceof Api.messages.GetForumTopics)) return;
+    const id = ++calls % 2 + 1;
+    assert.ok(calls <= 3);
+    return { count: 4, topics: [new Api.ForumTopic({ id, date: 500, topMessage: 50,
+      readInboxMaxId: 50, unreadCount: 0 })], messages: [] };
+  } });
+  await f.scan(f.options);
+  assert.equal(calls, 3);
+});
+
+test('dialog slices lacking a usable offset keep a backlog after the unpinned attempt', async () => {
+  const health = new SessionHealth(60000);
+  const f = fixture({ rows: [], chats: [], scanOptions: { health }, intercept() {
+    return new Api.messages.DialogsSlice({ count: 3, dialogs: [row(channel, 7, 7)],
+      chats: [], users: [], messages: [] });
+  } });
+  await f.scan(f.options);
+  assert.equal(f.calls.length, 2);
+  assert.equal(health.hasBacklog, true);
+});
+
+test('history resumes past a removed chat despite Telegram reordering and honors manual priority', async () => {
+  const { readInRounds } = await import('../src/modules/matches/infrastructure/telegram/history-rounds.ts');
+  const ids = Array.from({ length: 1000 }, (_, i) => i + 1).filter(id => id !== 500);
+  for (const order of [ids, ids.toReversed()]) {
+    const pending = order.map(id => ({ entity: new Api.Chat({ id: BigInt(id) }) }));
+    const seen = [];
+    let saved;
+    await readInRounds({ pending, discussions: new Map() }, {
+      visitors: [], after: '-500', priority: new Set(['-10']), replay: async () => {},
+      rotation: new DiscussionRotation([], null, 1), available: () => seen.length < 4,
+      availableHistory: () => seen.length < 4, saveHistory: async id => { saved = id; },
+      readPage: async task => { seen.push(utils.getPeerId(task.entity)); return []; },
+    });
+    assert.deepEqual(seen, ['-10', '-501', '-502', '-503']);
+    assert.equal(saved, '-503');
+  }
+});
