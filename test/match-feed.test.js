@@ -23,6 +23,7 @@ test('rejects malformed filters, oversized limits and out-of-range decimal ident
   const feed = createMatchFeed({});
   for (const options of [
     { review: { senderId: '1%' } }, { review: { senderId: '0' } }, { review: { senderId: '9223372036854775808' } },
+    { collections: 'News' }, { collections: [''] }, { collections: [1] }, { collections: ['A'], collection: 'B' },
     { sortBy: 'sql' }, { ascending: 1 }, { sortBy: 'priority', beforeId: '1' }, { kind: 'channel' }, { search: '\ud800' }, { collection: 'x\0y' }, { minPriority: 0 },
     { minPriority: '-1' }, { minPriority: '2147483648' }, { minPriority: '1.5' }, { beforeId: '0' },
     { beforeId: '01' }, { beforeId: '9223372036854775808' }, { beforeId: 123 },
@@ -192,6 +193,7 @@ test('pages captures once, searches sources and snapshots literally and returns 
     for (const search of ['%_', 'ПРИЁМ', 'aLeX rIvEr', '@AlexRiver', '@depotnews', 'depot', 'secondary', 'source note', 'authors', message.senderId]) {
       assert.deepEqual((await feed.list({ kind: 'comment', search })).items, [comment]);
     }
+    assert.deepEqual((await feed.list({ collections: ['Authors', 'Archive'] })).items, page.items);
     assert.deepEqual((await feed.list({ collection: 'Authors', minPriority: '12' })).items, [comment]);
     for (const filter of [{ collection: 'Archive', minPriority: '12' }, { collection: 'Archive', search: 'source note' },
       { search: '%nomatch' }, { kind: 'message', search: '%_' }, { beforeId: '1' }]) {

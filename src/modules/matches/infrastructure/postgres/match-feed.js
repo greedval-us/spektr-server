@@ -19,7 +19,8 @@ function parameters(request) {
   const { value } = parseMatchPage(request);
   if (!value) throw failure('INVALID_ARGUMENT', 'Invalid match feed request');
   const { search, kind, collection, minPriority, beforeId, limit } = value;
-  return { search: search.trim(), kind, collection, minPriority, beforeId, size: (limit || telegramPages.defaultSize) + 1 };
+  const collections = value.collections ?? (collection ? [collection] : []);
+  return { search: search.trim(), kind, collections, minPriority, beforeId, size: (limit || telegramPages.defaultSize) + 1 };
 }
 
 /** @param {string} search */
@@ -39,10 +40,10 @@ class MatchFeed {
 
   /** @param {Pool | PoolClient} db @param {MatchFeedRequest} request @param {string | undefined} viewer @param {boolean} headerOnly */
   async #read(db, request, viewer, headerOnly) {
-    const { search, kind, collection, minPriority, beforeId, size } = parameters(request);
+    const { search, kind, collections, minPriority, beforeId, size } = parameters(request);
     const previous = this.#labels;
     const pattern = searchPattern(search);
-    const params = [pattern, kind, collection, minPriority || null, beforeId || null, size, viewer ?? null, previous?.version];
+    const params = [pattern, kind, collections, minPriority || null, beforeId || null, size, viewer ?? null, previous?.version];
     if (!headerOnly) params.push(grpcLimits.maxFeedPageBytes);
     const review = request.review && reviewFilter(request.review);
     if (review) params.push(JSON.stringify(review));
@@ -56,10 +57,10 @@ class MatchFeed {
 
   /** @param {MatchFeedRequest} request @param {string} viewer */
   #unread(request, viewer) {
-    const { search, kind, collection, minPriority } = parameters(request);
+    const { search, kind, collections, minPriority } = parameters(request);
     const review = reviewFilter(request.review ?? {});
     const args = /** @type {const} */ ([search, this.#labels?.indexed ?? true, review.grouping]);
-    const params = [searchPattern(search), kind, collection, minPriority || null, viewer, JSON.stringify(review)];
+    const params = [searchPattern(search), kind, collections, minPriority || null, viewer, JSON.stringify(review)];
     return { args, params };
   }
 

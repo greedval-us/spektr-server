@@ -17,7 +17,7 @@ function selectPage(search, condition = '', grouped = false, bounded = !grouped)
     SELECT ${grouped ? 's.*' : 's.id'} FROM sources s
     WHERE ($2 = '' OR s.kind = $2) ${search} AND EXISTS (
       SELECT FROM message_matches r
-      WHERE r.captured_message_id = s.id AND ($3 = '' OR r.collection_name = $3)
+      WHERE r.captured_message_id = s.id AND (cardinality($3::text[]) = 0 OR r.collection_name = ANY($3))
         AND ($4::integer IS NULL OR r.priority >= $4) ${condition}
     )
     ${bounded ? 'ORDER BY s.id DESC LIMIT $6' : ''}`;
