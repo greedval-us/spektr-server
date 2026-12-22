@@ -1,22 +1,36 @@
 import { Api } from 'teleproto';
+import { BinaryReader } from 'teleproto/extensions/BinaryReader';
 import { currentPriority, priorityRank } from './request-priority.ts';
 import type { PrioritySource, RequestPriority, ScheduleRequest } from './types.ts';
 
-export type ReadContext = { check(): void; priority: PrioritySource };
+export type ReadContext = { check(): void; priority: PrioritySource; signal?: AbortSignal | undefined };
 type Subscriber = {
   context: ReadContext | undefined;
   result: PromiseWithResolvers<unknown>;
   detach(): void;
 };
 
-// Only raw metadata responses consumed read-only by Spektr can be shared.
-// Teleproto mutates message and dialog pages while iterating over them.
 export function readKey(request: Api.AnyRequest, dcId: number | undefined, timeout: number) {
-  if (!(request instanceof Api.contacts.ResolveUsername ||
+  if (!(request instanceof Api.messages.GetDialogs || request instanceof Api.contacts.ResolveUsername ||
         (request instanceof Api.channels.GetChannels && request.id.length === 1) ||
         request instanceof Api.channels.GetFullChannel || request instanceof Api.messages.GetFullChat ||
         request instanceof Api.messages.GetDiscussionMessage)) return;
   return [dcId ?? 'home', timeout, request.getBytes().toString('base64')].join(':');
+}
+
+// iterDialogs initializes messages in place. Serialize only on contention,
+// before any consumer can mutate the original. Never cache a completed page.
+function responseProvider(value: unknown, subscribers: number) {
+  if (subscribers < 2 || !(value instanceof Api.messages.Dialogs || value instanceof Api.messages.DialogsSlice)) {
+    return () => value;
+  }
+  const page = value.getBytes();
+  let remaining = subscribers;
+  return (): unknown => {
+    if (remaining-- === subscribers) return value;
+    // BinaryReader exposes byte fields as mutable views of its input.
+    return new BinaryReader(remaining ? Buffer.from(page) : page).tgReadObject();
+  };
 }
 
 class SharedRead {
@@ -61,9 +75,16 @@ class SharedRead {
 
   async run(schedule: ScheduleRequest, method: string, send: (signal: AbortSignal) => Promise<unknown>, release: () => void) {
     try {
-      const value = await schedule(send, this.controller.signal, method, this.check, this.priority);
+      // Stop accepting subscribers as soon as the transport settles. Reporting
+      // a failure or persisting a wait may keep the scheduler busy afterwards.
+      const dispatch = async (signal: AbortSignal) => {
+        try { return await send(signal); }
+        finally { release(); }
+      };
+      const value = await schedule(dispatch, this.controller.signal, method, this.check, this.priority);
       this.check();
-      for (const { result } of this.#subscribers) result.resolve(value);
+      const next = responseProvider(value, this.#subscribers.size);
+      for (const { result } of this.#subscribers) result.resolve(next());
     } catch (error) {
       for (const { result } of this.#subscribers) result.reject(error);
     } finally {

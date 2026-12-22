@@ -16,18 +16,19 @@ export { unreadDialogs } from './unread-dialogs.js';
 
 /** @param {Unread} chat @param {Api.TypeInputPeer} peer @param {ReadOptions} options */
 function historyQueries(chat, peer, { client, request }) {
+  const method = chat.topicId == null ? 'messages.GetHistory' : 'messages.GetReplies';
   const topic = chat.topicId == null ? {} : { replyTo: chat.topicId };
   // Telegram's maxId is exclusive. An open timeline has no upper bound.
   const end = chat.top !== undefined && chat.top < maxTelegramMessageId ? { maxId: chat.top + 1 } : {};
   return {
     /** @param {number} since */
     async before(since) {
-      const [prior] = await request(() => client.getMessages(peer, { offsetDate: since, limit: 1, ...topic }));
+      const [prior] = await request(() => client.getMessages(peer, { offsetDate: since, limit: 1, ...topic }), method);
       return prior && prior.date < since ? prior.id : 0;
     },
     page: () => request(() => client.getMessages(peer, {
       reverse: true, minId: chat.cursor, limit: unreadSchedule.pageSize, ...end, ...topic,
-    })),
+    }), method),
   };
 }
 

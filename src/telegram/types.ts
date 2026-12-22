@@ -12,7 +12,7 @@ export type ScheduleRequest = <T>(send: (signal: AbortSignal) => Promise<T>, can
 export type TelegramConnection = TelegramClient & {
   onSharedRead?: (() => void) | undefined;
   scheduleRequest?: ScheduleRequest | undefined;
-  withDispatchCheck?<T>(check: () => void, run: () => T, priority?: PrioritySource): T;
+  withDispatchCheck?<T>(check: () => void, run: () => T, priority?: PrioritySource, signal?: AbortSignal): T;
 };
 export type RuntimeEntry = SessionEntry & { client: TelegramConnection };
 export type ActiveEntry = RuntimeEntry & { userId: string };

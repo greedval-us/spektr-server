@@ -1,3 +1,4 @@
+import type { SweepTrace } from './sweep-reads.ts';
 import type { MonitoringWindow } from '../../domain/history-position.ts';
 import type { SweepBudget } from '../../domain/sweep-budget.ts';
 import type { ReadPressure } from '../../application/write-load.ts';
@@ -31,9 +32,13 @@ export interface MessageHandlerOptions {
 }
 
 export type Scan = (options: {
+  trace?: SweepTrace;
+  signal?: AbortSignal;
+  retryPause?: () => Promise<void>;
   processMessage: ProcessMessage; isActive(): boolean; pause(): void | Promise<void>;
 }) => Promise<void>;
 export interface ReaderOptions {
+  accountName?: string;
   pressure?: ReadPressure | undefined;
   health?: SessionHealth | undefined;
   userId: string;
@@ -41,7 +46,8 @@ export interface ReaderOptions {
   scan: Scan;
   isActive(): boolean;
   processMessage: ProcessMessage;
-  schedule?: { sweepMs: number; minimumSweepGapMs: number; retryMs: number; requestGapMs: number };
+  schedule?: { sweepMs: number; minimumSweepGapMs: number; retryMs: number; requestGapMs: number;
+    retryJitter?: number; maxRetryMs?: number; readRetryMs?: number };
 }
 type UpdateHooks = {
   getHintedPosts?: ((channel: Api.Channel) => DiscussionPost[]) | undefined;
@@ -68,7 +74,7 @@ export type Dialog = {
   discussion?: false;
 };
 export type Forum = Dialog & {
-  topics: { seen: Set<number>; offsetTopic: number; offsetDate: number; offsetId: number; idle?: boolean };
+  topics: { complete: Map<number, boolean>; offsetTopic: number; offsetDate: number; offsetId: number; idle?: boolean };
 };
 export type Unread = Dialog & { cursor: number; top?: number; initialSince?: number; topicId?: number; topics?: never };
 export type DiscussionDialog = { entity: Api.Channel; discussion: true };
@@ -77,7 +83,7 @@ export type HistoryTask = HistoryPage | { lookup: Visitor; discussion?: false };
 
 export interface MessageReader {
   client: Pick<TelegramConnection, 'getMessages'>;
-  request<T>(run: () => Promise<T>): Promise<T>;
+  request<T>(run: () => Promise<T>, method?: string): Promise<T>;
 }
 export type ReadOptions = MessageReader & {
   memberships?: SweepMemberships;

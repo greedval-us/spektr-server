@@ -1,4 +1,6 @@
 // @ts-check
+import { SweepTrace } from './sweep-reads.ts';
+import { SweepRetry } from '../../domain/sweep-retry.ts';
 import { logEvent } from '../../../../shared/logger.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { telegramConfig, unreadSchedule } from '../../../../config/telegram.js';
@@ -10,8 +12,10 @@ const maxTimerDelayMs = 0x7fffffff;
 // One reader per verified Telegram identity. Push events can bring a sweep forward
 // but can neither start overlapping scans nor shorten a Telegram wait.
 /** @param {import('./types.ts').ReaderOptions} options */
-export function startUnreadReader({ userId, waits, scan, health, pressure, isActive, processMessage, schedule = unreadSchedule }) {
+export function startUnreadReader({ accountName = '', userId, waits, scan, health, pressure, isActive, processMessage, schedule = unreadSchedule }) {
   const controller = new AbortController();
+  const retry = new SweepRetry(schedule);
+  const retryPause = () => delay(retry.readDelay(), undefined, { signal: controller.signal });
   /** @type {NodeJS.Timeout | undefined} */
   let timer;
   /** @type {Promise<void> | undefined} */
@@ -32,7 +36,9 @@ export function startUnreadReader({ userId, waits, scan, health, pressure, isAct
         arm(at);
         return;
       }
-      running = run().finally(() => {
+      // Publish the in-flight promise before callbacks (including waits.remaining)
+      // can wake or stop this reader synchronously.
+      running = Promise.resolve().then(run).finally(() => {
         running = undefined;
         // Successful scans already include the minimum gap. Errors have their own retry deadline.
         // A temporary disconnect can cancel a scan without throwing. Recheck
@@ -55,6 +61,7 @@ export function startUnreadReader({ userId, waits, scan, health, pressure, isAct
 
   async function run() {
     if (!active() || Date.now() < earliest) return;
+    const trace = new SweepTrace();
     try {
       if (pressure?.paused) {
         await pressure.wait(controller.signal);
@@ -69,8 +76,9 @@ export function startUnreadReader({ userId, waits, scan, health, pressure, isAct
       }
       if (!active()) return;
       health?.begin();
-      await scan({ processMessage, isActive: active, pause });
+      await scan({ processMessage, isActive: active, pause, trace, retryPause, signal: controller.signal });
       if (active()) {
+        retry.reset();
         health?.finish();
         if (health?.hasBacklog) wakeRequested = true;
         earliest = Date.now() + schedule.minimumSweepGapMs;
@@ -94,8 +102,9 @@ export function startUnreadReader({ userId, waits, scan, health, pressure, isAct
           catch { logEvent('telegram.unread.wait.failed'); }
         }
       } else if (!controller.signal.aborted) {
-        earliest = Date.now() + schedule.retryMs;
-        logEvent('telegram.unread.scan.failed');
+        earliest = Date.now() + retry.nextDelay();
+        trace.failed(error);
+        logEvent('telegram.unread.scan.failed', trace.report(accountName, earliest));
       }
       wakeRequested = true;
     }

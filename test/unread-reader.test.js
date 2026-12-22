@@ -1,3 +1,5 @@
+import { SweepRetry } from '../src/modules/matches/domain/sweep-retry.ts';
+import { unreadSchedule } from '../src/config/telegram.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
@@ -211,4 +213,105 @@ test('a mid-sweep disconnect retries after transport recovery without an incomin
   t.mock.timers.tick(schedule.retryMs);
   await flush();
   assert.equal(scans, 2);
+});
+
+test('jitter spreads retries even at the cap, and success resets the exponential delay', () => {
+  const early = new SweepRetry(unreadSchedule, () => 0);
+  const late = new SweepRetry(unreadSchedule, () => 1);
+  assert.deepEqual([early.readDelay(), late.readDelay()], [750, 1500]);
+  for (const expected of [30000, 60000, 120000, 240000, 250000, 250000]) {
+    assert.equal(early.nextDelay(), expected);
+    assert.equal(late.nextDelay(), expected * 1.2);
+  }
+  early.reset();
+  assert.equal(early.nextDelay(), 30000);
+});
+
+test('reader logs the actual retry deadline and repeated wakes cannot bypass backoff', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const logs = [];
+  t.mock.method(console, 'warn', line => logs.push(line));
+  const reader = startUnreadReader({ userId: '5', accountName: 'work', isActive: () => true,
+    schedule: { ...schedule, maxRetryMs: 12000 }, waits: { remaining: async () => 0 },
+    async scan({ trace }) {
+      trace.stage = 'dialogs';
+      const error = { errorMessage: 'RPC_CALL_FAIL', code: 500, message: 'private data' };
+      trace.rpc(error, 'messages.GetDialogs', 2);
+      throw error;
+    } });
+  t.after(reader.stop);
+  t.mock.timers.tick(0);
+  await flush();
+  reader.wake();
+  t.mock.timers.tick(3000);
+  await flush();
+  reader.wake();
+  t.mock.timers.tick(5999);
+  await flush();
+  assert.equal(logs.length, 2);
+  assert.match(logs[0], /telegram.unread.scan.failed.*"work"/);
+  assert.doesNotMatch(logs.join(''), /private data/);
+  const [a, b] = logs.map(line => JSON.parse(line.slice(line.indexOf('{'))));
+  assert.notEqual(a.scanId, b.scanId);
+  assert.equal(a.method, 'messages.GetDialogs');
+  assert.equal(a.code, 'RPC_CALL_FAIL');
+  assert.equal(a.attempt, 2);
+  assert.equal(a.retryAt, new Date(3000).toISOString());
+  assert.equal(b.retryAt, new Date(9000).toISOString());
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(logs.length, 3);
+});
+
+test('shutdown cancels a pending RPC retry without logging another failed sweep', async t => {
+  const paused = Promise.withResolvers();
+  let resumed = false;
+  const warn = t.mock.method(console, 'warn', () => {});
+  const reader = startUnreadReader({ userId: '5', schedule: { ...schedule, readRetryMs: 60000 },
+    isActive: () => true, waits: { remaining: async () => 0 },
+    async scan({ retryPause }) {
+      paused.resolve();
+      await retryPause();
+      resumed = true;
+    } });
+  const hold = setTimeout(() => paused.reject(Error('reader did not start')), 2000);
+  try {
+    await paused.promise;
+    await reader.stop();
+    assert.equal(resumed, false);
+    assert.equal(warn.mock.callCount(), 0);
+  } finally { clearTimeout(hold); }
+});
+
+test('synchronous wake during wait lookup never starts overlapping scans or bypasses retry', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  t.mock.method(console, 'warn', () => {});
+  const blocked = Promise.withResolvers();
+  let lookups = 0;
+  let scans = 0;
+  const reader = startUnreadReader({ userId: '5', schedule, isActive: () => true,
+    waits: { async remaining() {
+      if (++lookups === 1) reader.wake();
+      return 0;
+    } },
+    async scan() {
+      scans++;
+      await blocked.promise;
+      throw Error('temporary');
+    } });
+  try {
+    t.mock.timers.tick(0);
+    await flush();
+    t.mock.timers.tick(1);
+    await flush();
+    assert.equal(scans, 1);
+    blocked.resolve();
+    await flush();
+    t.mock.timers.tick(schedule.retryMs - 1);
+    await flush();
+    assert.equal(scans, 1);
+    t.mock.timers.tick(1);
+    await flush();
+    assert.equal(scans, 2);
+  } finally { blocked.resolve(); await reader.stop(); }
 });

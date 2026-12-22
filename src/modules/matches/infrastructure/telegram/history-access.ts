@@ -1,21 +1,46 @@
+import type { SweepReads } from './sweep-reads.ts';
 import { utils } from 'teleproto';
 import { telegramRpc } from '../../../../config/telegram.js';
 import type { Invoke, RequestPriority, TelegramConnection } from '../../../../telegram/types.ts';
 import type { HistoryTask } from './types.ts';
 import { previewActive } from './visitor-history.ts';
 
+const retryableReads = new Set(['messages.GetHistory', 'messages.GetReplies', 'messages.GetForumTopics',
+  'messages.GetFullChat', 'channels.GetParticipant', 'channels.GetFullChannel', 'messages.GetDiscussionMessage']);
+
+type RetryPolicy = {
+  reads: SweepReads;
+  available(): boolean;
+  eligible: (() => Promise<boolean>) | undefined;
+};
+
+type DispatchOptions = {
+  count(): void;
+  priority: RequestPriority;
+  signal?: AbortSignal | undefined;
+  retry?: RetryPolicy;
+};
+
 export function pacedRequests(client: TelegramConnection, pause: () => void | Promise<void>, check: () => void,
-  count?: () => void, priority: RequestPriority = 'background') {
-  async function request<T>(run: () => Promise<T>) {
+  { count, priority, signal, retry }: DispatchOptions) {
+  async function dispatch<T>(run: () => Promise<T>, attempt = 1) {
     check();
     await pause();
     check();
-    count?.();
-    const result = await (client.withDispatchCheck ? client.withDispatchCheck(check, run, priority) : run());
+    if (attempt > 1 && retry?.eligible) {
+      if (!await retry.eligible()) throw paused;
+      check();
+    }
+    count();
+    const result = await (client.withDispatchCheck ? client.withDispatchCheck(check, run, priority, signal) : run());
     check();
     return result;
   }
-  const invoke: Invoke = rpc => request(() => client.invoke(rpc, undefined, telegramRpc));
+  function request<T>(run: () => Promise<T>, method?: string) {
+    if (!retry || !method || !retryableReads.has(method)) return dispatch(run);
+    return retry.reads.run(method, attempt => dispatch(run, attempt), retry.available);
+  }
+  const invoke: Invoke = rpc => request(() => client.invoke(rpc, undefined, telegramRpc), rpc.className);
   return { request, invoke };
 }
 

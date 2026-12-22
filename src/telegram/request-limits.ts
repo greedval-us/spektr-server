@@ -52,7 +52,7 @@ export function createRequestLimits(waits: UnreadWaitStore) {
       await persistRestrictions();
       if (!restored) {
         const remaining = await waits.remaining(userId);
-        blockedUntil = Math.max(blockedUntil, Date.now() + remaining);
+        if (remaining > 0) blockedUntil = Math.max(blockedUntil, Date.now() + remaining);
         if (blockedUntil > Date.now()) onRestoredWait();
       }
       if (!restored || shouldRefreshRestrictions(method)) {
@@ -64,6 +64,7 @@ export function createRequestLimits(waits: UnreadWaitStore) {
       if (denied) throw safeError({ errorMessage: denied });
       const remaining = blockedUntil - Date.now();
       if (remaining > 0) throw waitError(Math.ceil(remaining / 1000));
+      blockedUntil = 0;
     }
 
     async function applyFailure(method: string, error: unknown): Promise<{ failure: unknown; retryAt?: string }> {

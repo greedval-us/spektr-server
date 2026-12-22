@@ -34,10 +34,10 @@ async function readGroupPage({ client, request }, peer, start, cursor) {
   try {
     if (cursor === 0) {
       // Seek strictly before the boundary, including comments in the first monitored second.
-      const [prior] = await request(() => client.getMessages(peer, { offsetDate: start, limit: 1 }));
+      const [prior] = await request(() => client.getMessages(peer, { offsetDate: start, limit: 1 }), 'messages.GetHistory');
       if (prior && prior.date < start) cursor = prior.id;
     }
-    const page = await request(() => client.getMessages(peer, { reverse: true, minId: cursor, limit: PAGE_SIZE }));
+    const page = await request(() => client.getMessages(peer, { reverse: true, minId: cursor, limit: PAGE_SIZE }), 'messages.GetHistory');
     return { page, after: cursor };
   } catch (error) {
     if (!isVisitorRestriction(error)) throw error;

@@ -64,6 +64,10 @@ export const replyBatchLimit = 48;
 
 export const unreadSchedule = Object.freeze({
   pageSize: 100,
+  dialogRetryPageSize: 50,
+  readRetryMs: 750,
+  retryJitter: 0.2,
+  maxRetryMs: 5 * 60_000,
   sweepMs: 5 * 60_000,
   minimumSweepGapMs: 60_000,
   idleIntervalsMs: Object.freeze([2, 5, 10].map(minutes => minutes * 60_000)),
@@ -75,6 +79,8 @@ export const telegramRequestSchedule = Object.freeze({
   globalGapMs: 300,
   accountGapMs: 1_000,
 });
+
+export const dialogTimeoutBackoff = Object.freeze({ initialMs: 2_000, maxMs: 30_000 });
 
 export const telegramPacing = Object.freeze({
   burstRequests: 12,

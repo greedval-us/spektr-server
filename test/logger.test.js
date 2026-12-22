@@ -51,3 +51,12 @@ test('all registered event names produce a single tagged console entry', () => {
     assert.doesNotMatch(line, /\{(account|code)\}/);
   }
 });
+
+test('unread diagnostics reject untrusted text, arbitrary keys, stacks and malformed timestamps', () => {
+  const { log, output } = capture();
+  log('telegram.unread.scan.failed', { accountName: 'invalid\nsecret', stage: 'secret', code: 'secret',
+    method: 'messages.GetDialogs\nsecret', scanId: 'secret', attempt: 'secret', completedChats: 'secret',
+    retryAt: Number.MAX_SAFE_INTEGER, stack: 'secret', message: 'secret' });
+  assert.equal(output.length, 1);
+  assert.doesNotMatch(output[0][1], /secret|\r|\n/);
+});

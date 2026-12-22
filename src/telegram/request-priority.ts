@@ -5,7 +5,10 @@ export const priorityRank = Object.freeze({
 } satisfies Record<RequestPriority, number>);
 
 export function currentPriority(source: PrioritySource = 'background'): RequestPriority {
-  return typeof source === 'function' ? source() : source;
+  if (typeof source !== 'function') return source;
+  // A dynamic priority is a hint. Dispatch checks still decide eligibility.
+  try { return source(); }
+  catch { return 'background'; }
 }
 
 type Candidate = { probe: boolean; priority: PrioritySource };
@@ -18,23 +21,30 @@ export class RequestOrder {
   #overtakes = 0;
 
   take<T extends Candidate>(waiting: T[], ready: (item: T) => boolean = () => true) {
-    let oldest = -1, best = -1, rank = -1;
-    for (const [index, task] of waiting.entries()) {
-      if (!ready(task)) continue;
-      if (oldest === -1) oldest = index;
-      if (this.#overtakes >= maxOvertakes) break;
-      if (task.probe) {
-        if (!this.#lastWasProbe) { best = index; break; }
-        continue;
+    // Dynamic priorities may synchronously cancel other queued requests.
+    // Rank a stable snapshot, then remove the winner by identity.
+    while (waiting.length) {
+      let oldest: T | undefined, best: T | undefined;
+      let rank = -1;
+      for (const task of waiting.slice()) {
+        if (!ready(task)) continue;
+        oldest ??= task;
+        if (this.#overtakes >= maxOvertakes) break;
+        if (task.probe) {
+          if (!this.#lastWasProbe) { best = task; break; }
+          continue;
+        }
+        const score = priorityRank[currentPriority(task.priority)];
+        if (score > rank) { rank = score; best = task; }
       }
-      const score = priorityRank[currentPriority(task.priority)];
-      if (score > rank) { rank = score; best = index; }
+      const winner = best ?? oldest;
+      if (!winner) return;
+      const index = waiting.indexOf(winner);
+      if (index < 0) continue;
+      waiting.splice(index, 1);
+      this.#overtakes = winner === oldest ? 0 : this.#overtakes + 1;
+      this.#lastWasProbe = winner.probe;
+      return winner;
     }
-    if (oldest === -1) return;
-    const index = best === -1 ? oldest : best;
-    const [task] = waiting.splice(index, 1);
-    this.#overtakes = index === oldest ? 0 : this.#overtakes + 1;
-    this.#lastWasProbe = !!task?.probe;
-    return task;
   }
 }

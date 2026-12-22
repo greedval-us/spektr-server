@@ -1,3 +1,5 @@
+import { createUnreadHistory } from '../src/modules/matches/infrastructure/telegram/unread-history.js';
+import { startUnreadReader } from '../src/modules/matches/infrastructure/telegram/unread-reader.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
@@ -247,4 +249,214 @@ test('writes and reads with different arguments, access hashes, DCs or timeouts 
     client.invoke(chat(), undefined, { timeout: 10 }), client.invoke(full(1n)), client.invoke(full(2n)),
     client.invoke(leave()), client.invoke(leave())]);
   assert.equal(send.mock.callCount(), 8);
+});
+
+const dialogs = (offsetId = 0, limit = 100) => new Api.messages.GetDialogs({
+  offsetPeer: new Api.InputPeerEmpty(), offsetDate: 0, offsetId, limit, hash: 0n, excludePinned: false,
+});
+
+test('SDK iteration and history share a page but never share mutable messages or a completed result', async t => {
+  const client = connection(scheduler()('1', new AbortController().signal));
+  const gate = Promise.withResolvers();
+  const send = t.mock.method(TelegramClient.prototype, 'invoke', async () => {
+    await gate.promise;
+    const peer = new Api.PeerChat({ chatId: 42n });
+    return new Api.messages.Dialogs({ users: [], chats: [new Api.Chat({ id: 42n, title: 'Test',
+      photo: new Api.ChatPhoto({ photoId: 1n, dcId: 2, strippedThumb: Buffer.from([7]) }),
+      participantsCount: 1, date: 1, version: 1 })],
+      dialogs: [new Api.Dialog({ peer, topMessage: 7, notifySettings: new Api.PeerNotifySettings({}) })],
+      messages: [new Api.Message({ peerId: peer, id: 7, date: 100, message: 'original' })] });
+  });
+  const first = client.invoke(dialogs());
+  await nextTurn();
+  const extra = client.invoke(dialogs());
+  const second = client.iterDialogs({ includeCommunities: true })[Symbol.asyncIterator]().next();
+  await nextTurn();
+  gate.resolve();
+  const [page, item, third] = await Promise.all([first, second, extra]);
+  item.value.entity.photo.strippedThumb[0] = 99;
+  assert.equal(third.chats[0].photo.strippedThumb[0], 7);
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(item.value.message.id, 7);
+  assert.ok(item.value.message instanceof Api.Message);
+  assert.notEqual(page.messages[0], item.value.message);
+  item.value.message.message = 'changed';
+  assert.equal(page.messages[0].message, 'original');
+  assert.equal(page.messages[0]._client, undefined);
+  await client.invoke(dialogs());
+  assert.equal(send.mock.callCount(), 2);
+});
+
+test('different accounts, cursors and page sizes stay separate and cancellation leaves a peer subscribed', async t => {
+  const schedule = scheduler();
+  const a = connection(schedule('1', new AbortController().signal));
+  const b = connection(schedule('2', new AbortController().signal));
+  const gate = Promise.withResolvers();
+  const send = t.mock.method(TelegramClient.prototype, 'invoke', async () => gate.promise);
+  const controller = new AbortController();
+  const cancelled = a.invoke(dialogs(), undefined, { abortSignal: controller.signal });
+  const others = [a.invoke(dialogs()), b.invoke(dialogs()), a.invoke(dialogs(1)), a.invoke(dialogs(0, 50))];
+  await nextTurn();
+  controller.abort();
+  gate.resolve(new Api.messages.Dialogs({ dialogs: [], chats: [], users: [], messages: [] }));
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  await Promise.all(others);
+  assert.equal(send.mock.callCount(), 4);
+});
+
+test('consecutive dialog timeouts delay queued pages only, then success resets the delay', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  t.mock.method(performance, 'now', () => Date.now());
+  const create = scheduler();
+  const a = create('1', new AbortController().signal);
+  const b = create('2', new AbortController().signal);
+  const method = 'messages.GetDialogs';
+  const timeout = () => { throw Object.assign(Error(), { name: 'TimeoutError' }); };
+  const delays = [2000, 4000, 8000, 16000, 30000, 30000, 2000];
+  const first = a(timeout, undefined, method);
+  for (const [i, delay] of delays.entries()) {
+    const recover = i >= delays.length - 2;
+    const send = t.mock.fn(async () => recover ? 'page' : timeout());
+    const pending = a(send, undefined, method);
+    const settled = recover ? pending : assert.rejects(pending, { name: 'TimeoutError' });
+    if (!i) await assert.rejects(first);
+    await nextTurn();
+    assert.equal(send.mock.callCount(), 0);
+    await Promise.all([a(async () => true, undefined, 'messages.GetHistory'), b(async () => true, undefined, method)]);
+    t.mock.timers.tick(delay - 1);
+    await nextTurn();
+    assert.equal(send.mock.callCount(), 0);
+    t.mock.timers.tick(1);
+    await settled;
+    assert.equal(send.mock.callCount(), 1);
+    if (i === delays.length - 2) await assert.rejects(a(timeout, undefined, method));
+  }
+});
+
+test('one shared timeout counts once and a cancelled delayed page never dispatches', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  t.mock.method(performance, 'now', () => Date.now());
+  const client = connection(scheduler()('1', new AbortController().signal));
+  const send = t.mock.method(TelegramClient.prototype, 'invoke', async () => {
+    if (send.mock.callCount() === 0) throw { errorMessage: 'TIMEOUT', code: 500 };
+    return new Api.messages.Dialogs({ dialogs: [], messages: [], chats: [], users: [] });
+  });
+  await Promise.all([assert.rejects(client.invoke(dialogs())), assert.rejects(client.invoke(dialogs()))]);
+  const controller = new AbortController();
+  const cancelled = client.invoke(dialogs(9), undefined, { abortSignal: controller.signal });
+  const retry = client.invoke(dialogs(0, 50));
+  await nextTurn();
+  controller.abort();
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  t.mock.timers.tick(1999);
+  await nextTurn();
+  assert.equal(send.mock.callCount(), 1);
+  t.mock.timers.tick(1);
+  await retry;
+  assert.equal(send.mock.callCount(), 2);
+  assert.equal(send.mock.calls[1].arguments[0].limit, 50);
+});
+
+test('a late caller during timeout reporting gets a fresh RPC after backoff', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  t.mock.method(performance, 'now', () => Date.now());
+  const reporting = Promise.withResolvers();
+  const client = connection(scheduler()('1', new AbortController().signal, () => reporting.promise));
+  let attempts = 0;
+  t.mock.method(TelegramClient.prototype, 'invoke', async () => {
+    if (++attempts === 1) throw Object.assign(Error(), { name: 'TimeoutError' });
+    return new Api.messages.Dialogs({ dialogs: [], messages: [], chats: [], users: [] });
+  });
+  const failed = assert.rejects(client.invoke(dialogs()), { name: 'TimeoutError' });
+  await nextTurn();
+  const later = client.invoke(dialogs()).catch(error => error);
+  await nextTurn();
+  reporting.resolve();
+  await failed;
+  t.mock.timers.tick(2000);
+  assert.ok(await later instanceof Api.messages.Dialogs);
+  assert.equal(attempts, 2);
+});
+
+test('clock rollback cannot strand a dialog behind an expired delay', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const schedule = scheduler()('1', controller.signal);
+  const method = 'messages.GetDialogs';
+  await assert.rejects(schedule(async () => { throw { code: 'ETIMEDOUT' }; }, undefined, method));
+  const send = t.mock.fn(async () => true);
+  const page = schedule(send, undefined, method).catch(() => false);
+  await nextTurn();
+  t.mock.method(Date, 'now', () => 1000);
+  elapsed = 2000;
+  t.mock.timers.tick(2000);
+  await nextTurn();
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(await page, true);
+});
+
+test('priority evaluation cancelling an earlier task cannot dispatch a delayed dialog early', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  t.mock.method(performance, 'now', () => Date.now());
+  const a = scheduler()('1', new AbortController().signal);
+  const controller = new AbortController();
+  const method = 'messages.GetDialogs';
+  const failed = a(async () => { throw { code: 'ETIMEDOUT' }; }, undefined, method);
+  const cancelled = assert.rejects(a(async () => assert.fail(), controller.signal, 'messages.GetHistory'),
+    { name: 'AbortError' });
+  const active = a(async () => true, undefined, 'messages.GetHistory', undefined, () => {
+    controller.abort();
+    return 'interactive';
+  });
+  const send = t.mock.fn(async () => true);
+  const delayed = a(send, undefined, method);
+  await assert.rejects(failed);
+  await nextTurn();
+  assert.equal(send.mock.callCount(), 0);
+  t.mock.timers.tick(2000);
+  await Promise.all([cancelled, active, delayed]);
+});
+
+test('a failing priority hint cannot strand a shared dialog or bypass dispatch checks', async t => {
+  const client = connection(scheduler()('1', new AbortController().signal));
+  const send = t.mock.method(TelegramClient.prototype, 'invoke', async () => true);
+  const broken = () => { throw Error('stale priority'); };
+  await assert.rejects(client.withDispatchCheck(() => { throw Error('paused'); },
+    () => client.invoke(dialogs()), broken), /paused/);
+  assert.equal(await client.invoke(dialogs()), true);
+  assert.equal(send.mock.callCount(), 1);
+});
+
+test('stopping a reader detaches from queued GetDialogs while another subscriber can finish', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const schedule = scheduler()('1', new AbortController().signal);
+  const client = connection(schedule);
+  const gate = Promise.withResolvers();
+  const active = schedule(() => gate.promise, undefined, 'messages.GetHistory');
+  const send = t.mock.method(TelegramClient.prototype, 'invoke', async () =>
+    new Api.messages.Dialogs({ dialogs: [], users: [], chats: [], messages: [] }));
+  const shared = t.mock.fn();
+  client.onSharedRead = shared;
+  const reader = startUnreadReader({ userId: '1', isActive: () => true,
+    scan: createUnreadHistory(client), processMessage: assert.fail, waits: { remaining: async () => 0 },
+    schedule: { sweepMs: 60000, minimumSweepGapMs: 1000, retryMs: 30000, requestGapMs: 0 } });
+  t.mock.timers.tick(0);
+  await nextTurn();
+  const other = client.invoke(dialogs());
+  await nextTurn();
+  let stopped = false;
+  const stop = reader.stop().then(() => { stopped = true; });
+  await nextTurn();
+  try {
+    assert.equal(shared.mock.callCount(), 1);
+    assert.equal(stopped, true);
+    assert.equal(send.mock.callCount(), 0);
+  } finally {
+    gate.resolve();
+    await Promise.all([stop, active, other]);
+  }
+  assert.equal(send.mock.callCount(), 1);
 });
