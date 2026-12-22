@@ -1,4 +1,5 @@
 // @ts-check
+/** @import { Discussion } from '../../domain/message.ts' */
 /** @import { GroupPage, MessageReader, DiscussionOptions, LinkedGroup } from './types.ts' */
 import { Api, utils } from 'teleproto';
 import { createDiscussionResolver, discussionRootId } from './discussion-origin.js';
@@ -58,22 +59,28 @@ export async function processGroupPage(options, context) {
     }
   }
 
+  // Complete all Telegram lookups before handing off any comment. A late
+  // verification failure leaves this entire page eligible for another sweep.
+  /** @type {Array<{message: Api.Message, origin: Discussion}>} */
+  const verified = [];
   for (const message of page) {
     if (!isActive()) return;
     if (message.id <= cursor) continue;
     if (message instanceof Api.Message && message.date >= start) {
       const origin = await resolve({ message, channelId, groupId, loadRoot, verifyPost });
-      if (origin) {
-        if (!isActive()) return;
-        if (protectedChat || origin.protectedSource || protectedPosts.has(Number(origin.postId))) {
-          rememberRestrictedThread?.({ ...origin, protectedSource: true });
-        } else if (!excludesCapture(message)) {
-          await processMessage(message, origin);
-        }
-        reads.set(Number(origin.rootId), message.id);
-      }
+      if (origin) verified.push({ message, origin });
     }
     cursor = message.id;
+  }
+
+  for (const { message, origin } of verified) {
+    if (!isActive()) return;
+    if (protectedChat || origin.protectedSource || protectedPosts.has(Number(origin.postId))) {
+      rememberRestrictedThread?.({ ...origin, protectedSource: true });
+    } else if (!excludesCapture(message)) {
+      await processMessage(message, origin);
+    }
+    reads.set(Number(origin.rootId), message.id);
   }
   return { cursor, reads };
 }

@@ -15,9 +15,9 @@ export class ScheduledTelegramClient extends TelegramClient {
 
   // Teleproto's getMessages issues its own invoke calls without forwarding options.
   // Scope the check to this read, leaving concurrent account operations independent.
-  /** @template T @param {() => void} check @param {() => T} run @param {import('./types.ts').PrioritySource} [priority] */
-  withDispatchCheck(check, run, priority = 'background') {
-    return this.#context.run({ check, priority }, run);
+  /** @template T @param {() => void} check @param {() => T} run @param {import('./types.ts').PrioritySource} [priority] @param {AbortSignal} [signal] */
+  withDispatchCheck(check, run, priority = 'background', signal) {
+    return this.#context.run({ check, priority, signal }, run);
   }
 
   /** @override
@@ -26,16 +26,20 @@ export class ScheduledTelegramClient extends TelegramClient {
    * @returns {Promise<R['__response']>} */
   async invoke(request, dcId, options) {
     if (!this.scheduleRequest) return super.invoke(request, dcId, options);
-    options?.abortSignal?.throwIfAborted();
+    const context = this.#context.getStore();
+    const explicit = options?.abortSignal;
+    const cancelled = explicit && context?.signal
+      ? AbortSignal.any([explicit, context.signal]) : explicit ?? context?.signal;
+    cancelled?.throwIfAborted();
     // Entity resolution can itself use invoke. Resolve before taking the
     // account's slot so an inner request cannot wait for its own caller.
     await request.resolve(this, utils);
-    const context = this.#context.getStore();
+    cancelled?.throwIfAborted();
     const timeout = options?.timeout ?? telegramRpc.timeout;
     const key = readKey(request, dcId ?? options?.dcId, timeout);
     /** @param {AbortSignal} signal */
     const send = signal => super.invoke(request, dcId, { ...options, ...telegramRpc, abortSignal: signal, timeout });
-    if (key) return this.#reads.read(key, this.scheduleRequest, request.className, send, options?.abortSignal, context);
-    return this.scheduleRequest(send, options?.abortSignal, request.className, context?.check, context?.priority);
+    if (key) return this.#reads.read(key, this.scheduleRequest, request.className, send, cancelled, context);
+    return this.scheduleRequest(send, cancelled, request.className, context?.check, context?.priority);
   }
 }

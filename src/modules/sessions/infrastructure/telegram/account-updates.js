@@ -74,7 +74,7 @@ export function createAccountUpdates({ onMessage, pressure, unreadWaits, discuss
       getHintedPosts: discussions?.hintedPosts, rememberRestrictedThread: discussions?.rememberThread,
     });
     entry.reader = startUnreadReader({
-      userId, waits: unreadWaits, scan, pressure, health: entry.health,
+      accountName: name, userId, waits: unreadWaits, scan, pressure, health: entry.health,
       isActive: () => active(entry) && shouldRead(),
       processMessage: (...args) => messages.processMessage(entry, ...args),
       schedule: client.scheduleRequest ? { ...unreadTiming, requestGapMs: 0 } : unreadTiming,

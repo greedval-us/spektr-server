@@ -1,7 +1,7 @@
 // @ts-check
 /** @import { Forum, Unread, DiscussionDialog } from './types.ts' */
 /** @import { Invoke } from '../../../../telegram/types.ts' */
-import { safeError } from '../../../../telegram/group-errors.js';
+import { SweepReads, SweepTrace } from './sweep-reads.ts';
 import { dialogRange, historyKey } from '../../domain/history-position.ts';
 import { Api, helpers, utils } from 'teleproto';
 import { unreadSchedule } from '../../../../config/telegram.js';
@@ -48,37 +48,63 @@ function nextOffset(page, entities) {
   }
 }
 
-/** @param {Invoke} invoke */
-async function* dialogPages(invoke) {
+class DialogPagination {
   /** @type {DialogCursor} */
-  let cursor = { offsetPeer: new Api.InputPeerEmpty(), offsetId: 0, offsetDate: 0 };
+  cursor = { offsetPeer: new Api.InputPeerEmpty(), offsetId: 0, offsetDate: 0 };
+  excludePinned = false;
+  #total = 0;
+  #unchangedPages = 0;
+  stalled = false;
+  /** @type {Map<string, {dialog: Api.Dialog, entity: Api.TypeChat | Api.User | undefined}>} */
+  rows = new Map();
   /** @type {Set<string>} */
-  const seen = new Set();
-  let excludePinned = false;
-  let retried = false;
+  #offsets = new Set();
+
+  /** @param {DialogPage} page */
+  accept(page) {
+    const previousSize = this.rows.size;
+    const entities = dialogEntities(page);
+    for (const dialog of page.dialogs) {
+      if (!(dialog instanceof Api.Dialog)) continue;
+      const id = utils.getPeerId(dialog.peer);
+      const previous = this.rows.get(id);
+      if (!previous || dialog.topMessage >= previous.dialog.topMessage) {
+        this.rows.set(id, { dialog, entity: entities.get(id) ?? previous?.entity });
+      }
+    }
+    if (!(page instanceof Api.messages.DialogsSlice)) return false;
+    // Pages can overlap. A smaller count after excluding pins is not a new total.
+    this.#total = Math.max(this.#total, page.count);
+    if (this.#total > 0 && this.rows.size === this.#total) return false;
+    // A busy peer can keep changing topMessage without moving past this page.
+    // Allow overlap (especially when dropping pins), then yield for a fresh sweep.
+    this.#unchangedPages = this.rows.size === previousSize ? this.#unchangedPages + 1 : 0;
+    const next = nextOffset(page, entities);
+    if (next) {
+      if (this.#offsets.has(next.key) || this.#unchangedPages >= 3) {
+        this.stalled = true;
+        return false;
+      }
+      this.#offsets.add(next.key);
+      this.cursor = next.cursor;
+    } else if (this.excludePinned) return false;
+    // A pinned-only first page needs a second request from the beginning.
+    this.excludePinned = true;
+    return true;
+  }
+}
+
+/** @param {Invoke} invoke @param {number} firstLimit */
+async function readDialogIndex(invoke, firstLimit) {
+  const pagination = new DialogPagination();
+  let limit = firstLimit;
   while (true) {
     // Omitting folderId includes the main list and the archive.
-    const read = () => invoke(new Api.messages.GetDialogs({
-      ...cursor, excludePinned, limit: unreadSchedule.pageSize, hash: helpers.returnBigInt(0),
+    const page = await invoke(new Api.messages.GetDialogs({
+      ...pagination.cursor, excludePinned: pagination.excludePinned, limit, hash: helpers.returnBigInt(0),
     }));
-    const result = await read().catch(error => {
-      // Retry only this read, through the same scheduler and sweep budget.
-      if (retried || safeError(error).code !== 'DEADLINE_EXCEEDED') throw error;
-      retried = true;
-      return read();
-    });
-    if (!('dialogs' in result) || !result.dialogs.length) return;
-    const entities = dialogEntities(result);
-    yield { dialogs: result.dialogs, entities };
-    if (!(result instanceof Api.messages.DialogsSlice)) return;
-    const next = nextOffset(result, entities);
-    if (next) {
-      if (seen.has(next.key)) return;
-      seen.add(next.key);
-      cursor = next.cursor;
-    } else if (excludePinned) return;
-    // A pinned-only first page needs a second request from the beginning.
-    excludePinned = true;
+    if (!('dialogs' in page) || !page.dialogs.length || !pagination.accept(page)) return pagination;
+    limit = unreadSchedule.pageSize;
   }
 }
 
@@ -90,8 +116,8 @@ function isReadableGroup(entity) {
 
 /** @param {Invoke} invoke @param {boolean} includeDiscussions @param {(id:string) => boolean} [canReadChat]
  * @param {import('../../ports/history.ts').Snapshot} [snapshot]
- * @param {import('./types.ts').HistoryOptions['health']} [health] */
-export async function unreadDialogs(invoke, includeDiscussions, canReadChat = () => true, snapshot, health) {
+ * @param {import('./types.ts').HistoryOptions['health']} [health] @param {SweepReads} [reads] */
+export async function unreadDialogs(invoke, includeDiscussions, canReadChat = () => true, snapshot, health, reads = new SweepReads(new SweepTrace())) {
   /** @type {Map<string, Forum | Unread>} */
   const pending = new Map();
   /** @type {Map<string, DiscussionDialog>} */
@@ -100,36 +126,34 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
   const readable = new Map();
   /** @type {Map<string, string>} */
   const versions = new Map();
-  for await (const { dialogs, entities } of dialogPages(invoke)) {
-    for (const dialog of dialogs) {
-      if (!(dialog instanceof Api.Dialog)) continue;
-      const id = utils.getPeerId(dialog.peer);
-      const entity = entities.get(id);
-      if (pending.has(id) || !isReadableGroup(entity)) continue;
-      if (!canReadChat(id)) {
-        health?.chat(id, 'paused');
-        continue;
-      }
-      if (entity.noforwards) health?.chat(id, 'protected');
-      if (!entity.noforwards) readable.set(id, entity);
-      if (includeDiscussions && entity instanceof Api.Channel && entity.broadcast && entity.hasLink) {
-        discussions.set(id, { entity, discussion: true });
-      }
-      const forum = 'forum' in entity && entity.forum;
-      if (forum) {
-        pending.set(id, { entity, topics: { seen: new Set(), offsetTopic: 0, offsetDate: 0, offsetId: 0 } });
-      } else {
-        const range = dialogRange(dialog, historyKey(id), snapshot);
-        if (range) pending.set(id, { entity, ...range });
-      }
-      if (!entity.noforwards && entity instanceof Api.Channel && dialog.topMessage > 0 && (forum || !pending.has(id))) {
-        versions.set(id, [entity.date, !!forum, !!entity.hasLink, dialog.topMessage, dialog.pts,
-          dialog.unreadCount, dialog.readInboxMaxId].join(':'));
-      }
-      if (!entity.noforwards && !forum) health?.chat(id, pending.has(id) ? 'checking' : 'current');
+  // New arrivals can move above a failed offset. Restart with a fresh index.
+  const { rows, stalled } = await reads.run('messages.GetDialogs', attempt => readDialogIndex(invoke,
+    attempt === 1 ? unreadSchedule.pageSize : unreadSchedule.dialogRetryPageSize));
+  for (const [id, { dialog, entity }] of rows) {
+    if (!isReadableGroup(entity)) continue;
+    if (!canReadChat(id)) {
+      health?.chat(id, 'paused');
+      continue;
     }
+    if (entity.noforwards) health?.chat(id, 'protected');
+    if (!entity.noforwards) readable.set(id, entity);
+    if (includeDiscussions && entity instanceof Api.Channel && entity.broadcast && entity.hasLink) {
+      discussions.set(id, { entity, discussion: true });
+    }
+    const forum = 'forum' in entity && entity.forum;
+    if (forum) {
+      pending.set(id, { entity, topics: { complete: new Map(), offsetTopic: 0, offsetDate: 0, offsetId: 0 } });
+    } else {
+      const range = dialogRange(dialog, historyKey(id), snapshot);
+      if (range) pending.set(id, { entity, ...range });
+    }
+    if (!entity.noforwards && entity instanceof Api.Channel && dialog.topMessage > 0 && (forum || !pending.has(id))) {
+      versions.set(id, [entity.date, !!forum, !!entity.hasLink, dialog.topMessage, dialog.pts,
+        dialog.unreadCount, dialog.readInboxMaxId].join(':'));
+    }
+    if (!entity.noforwards && !forum) health?.chat(id, pending.has(id) ? 'checking' : 'current');
   }
-  return { pending: [...pending.values()], discussions, readable, versions };
+  return { pending: [...pending.values()], discussions, readable, versions, stalled };
 }
 
 /** @param {Awaited<ReturnType<typeof unreadDialogs>>} dialogs
@@ -161,22 +185,24 @@ export function planChecks(dialogs, checks, priority, health) {
 
 /** @param {Forum} forum @param {Api.TypeInputPeer} peer @param {Invoke} invoke @param {import('../../ports/history.ts').Snapshot} [snapshot] */
 export async function unreadTopicPage(forum, peer, invoke, snapshot) {
-  const { seen, offsetTopic, offsetDate, offsetId } = forum.topics;
+  const { complete, offsetTopic, offsetDate, offsetId } = forum.topics;
   const result = await invoke(new Api.messages.GetForumTopics({ peer, offsetTopic, offsetDate, offsetId, limit: unreadSchedule.pageSize }));
   const next = [];
   for (const topic of result.topics) {
-    if (seen.has(topic.id)) continue;
-    seen.add(topic.id);
-    if (topic instanceof Api.ForumTopic && !topic.short) {
+    // A short stub may be followed by the full topic on an overlapping page.
+    if (complete.get(topic.id)) continue;
+    const full = topic instanceof Api.ForumTopic && !topic.short;
+    complete.set(topic.id, full);
+    if (full) {
       const range = dialogRange(topic, historyKey(utils.getPeerId(peer), topic.id), snapshot);
       if (range) next.push({ entity: forum.entity, joinedAt: forum.joinedAt, topicId: topic.id, ...range });
     }
   }
   // Short or incomplete topic lists cannot establish that a forum is quiet.
-  forum.topics.idle = !offsetTopic && !next.length && seen.size === result.count &&
+  forum.topics.idle = !offsetTopic && !next.length && complete.size === result.count &&
     result.topics.every(topic => topic instanceof Api.ForumTopic && !topic.short && topic.topMessage > 0);
   const last = result.topics.findLast(t => t instanceof Api.ForumTopic);
-  if (seen.size < result.count && last && last.id !== offsetTopic) {
+  if (complete.size < result.count && last && last.id !== offsetTopic) {
     forum.topics.offsetTopic = last.id;
     forum.topics.offsetId = last.topMessage;
     forum.topics.offsetDate = result.orderByCreateDate ? last.date :

@@ -2,7 +2,7 @@ import { isValidAccountName } from '../contracts/telegram.js';
 
 type Level = 'info' | 'warn' | 'error';
 type Output = Record<Level, (line: string) => void>;
-type Definition = readonly [Level, string, ('account' | 'connection')?];
+type Definition = readonly [Level, string, ('account' | 'connection' | 'scan')?];
 
 // The template and severity are always selected here, never by data returned
 // from a database, Telegram or an RPC client.
@@ -31,18 +31,22 @@ const catalog = {
   'telegram.wait.failed': ['warn', 'Не удалось сохранить паузу Telegram. Повторим запись при следующем запросе.'],
   'telegram.limit.failed': ['warn', 'Не удалось сохранить ограничение Telegram. Сервер повторит запись при следующем запросе.'],
   'telegram.unread.wait.failed': ['warn', 'Не удалось сохранить срок паузы Telegram для чтения.'],
-  'telegram.unread.scan.failed': ['warn', 'Не удалось завершить проверку непрочитанных сообщений. Сервер повторит проверку.'],
+  'telegram.unread.scan.failed': ['warn', 'Не удалось завершить проверку непрочитанных сообщений для {account}.', 'scan'],
 } as const satisfies Record<string, Definition>;
 
 export type LogEvent = keyof typeof catalog;
 export const logEvents = Object.freeze(Object.keys(catalog) as LogEvent[]);
 
+type LogContext = {
+  scan: ScanLog;
+  account: { accountName: string };
+  connection: { accountName: string; code: unknown };
+};
+
 type LogCall = {
-  [Event in LogEvent]: (typeof catalog)[Event] extends readonly [Level, string, 'connection']
-    ? [event: Event, context: { accountName: string; code: unknown }]
-    : (typeof catalog)[Event] extends readonly [Level, string, 'account']
-      ? [event: Event, context: { accountName: string }]
-      : [event: Event]
+  [Event in LogEvent]: (typeof catalog)[Event] extends readonly [Level, string, infer Kind extends keyof LogContext]
+    ? [event: Event, context: LogContext[Kind]]
+    : [event: Event]
 }[LogEvent];
 
 const connectionCodes = new Set([
@@ -55,6 +59,31 @@ function connectionCode(code: unknown) {
   return typeof code === 'string' && connectionCodes.has(code) ? code : 'UNAVAILABLE';
 }
 
+type ScanLog = {
+  accountName: string; scanId: string; completedChats: number; retryAt: number;
+  stage?: string; method?: string; code?: string; attempt?: number;
+};
+
+const stages = new Set(['wait', 'snapshot', 'dialogs', 'history', 'replies', 'discussion', 'visitor']);
+const methods = new Set(['messages.GetDialogs', 'messages.GetHistory', 'messages.GetReplies', 'messages.GetForumTopics',
+  'messages.GetFullChat', 'channels.GetParticipant', 'channels.GetFullChannel', 'messages.GetDiscussionMessage']);
+const scanCodes = new Set([...connectionCodes, 'TIMEOUT', 'RPC_CALL_FAIL', 'RPC_MCGET_FAIL', 'INTERNAL',
+  'ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'EPIPE', 'ENETUNREACH', 'EHOSTUNREACH', 'ETIMEDOUT', 'ENOTFOUND']);
+
+function scanFields(fields: Partial<ScanLog>) {
+  const { scanId, completedChats, stage, method, code, attempt, retryAt } = fields;
+  return JSON.stringify({
+    scanId: typeof scanId === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(scanId) ? scanId : 'unknown',
+    stage: stage && stages.has(stage) ? stage : 'unknown',
+    method: method && methods.has(method) ? method : 'none',
+    code: code && scanCodes.has(code) ? code : 'UNAVAILABLE',
+    completedChats: Number.isSafeInteger(completedChats) ? completedChats : 0,
+    attempt: attempt === 2 ? 2 : 1,
+    retryAt: typeof retryAt === 'number' && Number.isSafeInteger(retryAt) && retryAt >= 0 && retryAt <= 8640000000000000
+      ? new Date(retryAt).toISOString() : null,
+  });
+}
+
 export function createLogger(output: Output) {
   return (...[event, context]: LogCall): void => {
     // JavaScript callers also cross this boundary. Ignore unregistered events
@@ -65,6 +94,7 @@ export function createLogger(output: Output) {
     if (fields) {
       const name = context?.accountName;
       message = message.replace('{account}', isValidAccountName(name) ? JSON.stringify(name) : '<unknown>');
+      if (fields === 'scan') message += ' ' + scanFields(context ?? {});
       if (fields === 'connection') {
         const code = context && typeof context === 'object' && 'code' in context ? context.code : undefined;
         message = message.replace('{code}', connectionCode(code));

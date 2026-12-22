@@ -239,3 +239,23 @@ test('requires a joined, full broadcast channel with a discussion link', async (
   }
   assert.deepEqual(f.calls, []);
 });
+
+test('a late verification failure cannot replay an earlier comment on the next sweep', async () => {
+  const legacy = root(6, 16);
+  legacy.fwdFrom.savedFromPeer = undefined;
+  legacy.fwdFrom.savedFromMsgId = undefined;
+  let offline = true;
+  const f = fixture([root(5, 15), legacy, reply(100, 101, 5), reply(101, 102, 6)], rpc => {
+    if (rpc instanceof Api.messages.GetDiscussionMessage) {
+      if (offline) throw { code: 500, errorMessage: 'RPC_CALL_FAIL' };
+      return new Api.messages.DiscussionMessage({ messages: [legacy], chats: [group], users: [] });
+    }
+  });
+  const options = { localProgress: true, monitoringStartedAt: 100 };
+  await assert.rejects(f.scan(options), { code: 500 });
+  assert.equal(f.state.cursor, 0);
+  offline = false;
+  await f.scan(options);
+  assert.deepEqual(f.saved.map(m => m.id), [100, 101]);
+  assert.equal(f.state.cursor, 101);
+});

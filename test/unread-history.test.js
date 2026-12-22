@@ -1,3 +1,4 @@
+import { SweepTrace } from '../src/modules/matches/infrastructure/telegram/sweep-reads.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Api, Logger, TelegramClient, utils } from 'teleproto';
@@ -823,4 +824,239 @@ test('one paced dialog timeout retry per sweep, without replaying a flood wait',
     else await assert.rejects(f.scan(f.options));
     assert.equal(attempts, mode === 'flood' ? 1 : 2);
   }
+});
+
+test('dialog slices stop at the reported total of distinct peers, even across overlapping pages', async () => {
+  const pages = [[group], [group, channel], [self]];
+  const f = fixture({ rows: [], chats: [], intercept(request) {
+    if (!(request instanceof Api.messages.GetDialogs)) return;
+    const peers = pages.shift();
+    assert.ok(peers, 'no trailing probe after receiving all peers');
+    return new Api.messages.DialogsSlice({ count: 3, dialogs: peers.map(peer => row(peer, 5, 5)),
+      chats: [group, channel], users: [self], messages: [] });
+  } });
+  await f.scan(f.options);
+  assert.equal(pages.length, 0);
+});
+
+test('a timeout restarts from the head with a smaller page and restores normal pagination', async () => {
+  const calls = [];
+  const f = fixture({ rows: [], chats: [], intercept(request) {
+    if (!(request instanceof Api.messages.GetDialogs)) return;
+    calls.push([request.offsetId, request.limit]);
+    if (calls.length === 2) throw Object.assign(Error(), { name: 'TimeoutError' });
+    if (calls.length > 3) return;
+    const peer = calls.length === 1 ? group : channel;
+    return new Api.messages.DialogsSlice({ count: 3, dialogs: [row(peer, calls.length, calls.length)],
+      chats: [peer], users: [], messages: [] });
+  } });
+  await f.scan(f.options);
+  assert.deepEqual(calls, [[0, 100], [1, 100], [0, 50], [3, 100]]);
+});
+
+test('failed second dialog page leaves cursors untouched and the next scan also captures arrivals during backoff', async () => {
+  const { cursors, scanOptions } = durable(20);
+  const chats = [group, channel];
+  for (const chat of chats) cursors.set(utils.getPeerId(chat) + ':0', 9);
+  const messages = chats.map(chat => msg(chat, 10, 600));
+  let recovering = false;
+  const f = fixture({ rows: [], chats, messages, scanOptions, intercept(request) {
+    if (!(request instanceof Api.messages.GetDialogs)) return;
+    if (!request.offsetId) return new Api.messages.DialogsSlice({ count: 2, dialogs: [row(group, 9, recovering ? 11 : 10)],
+      chats: [group], messages, users: [] });
+    if (!recovering) throw Object.assign(Error(), { name: 'TimeoutError' });
+    return new Api.messages.Dialogs({ dialogs: [row(channel, 9, 10)], chats: [channel], messages, users: [] });
+  } });
+  await assert.rejects(f.scan(f.options));
+  assert.deepEqual([...cursors.values()], [9, 9]);
+  assert.deepEqual(f.reads, []);
+  assert.deepEqual(f.saved, []);
+  recovering = true;
+  messages.push(msg(group, 11, 601));
+  await f.scan(f.options);
+  assert.deepEqual(f.saved.sort(), [['-12', 10], ['-12', 11], ['-1001987654321', 10]].sort());
+  assert.deepEqual([...cursors.values()], [11, 10]);
+});
+
+test('a dialog moving above the failed offset is captured in the same sweep after a timeout', async () => {
+  const { cursors, scanOptions } = durable(20);
+  const chats = [group, channel];
+  for (const chat of chats) cursors.set(utils.getPeerId(chat) + ':0', 9);
+  const messages = [msg(group, 10, 600), msg(channel, 10, 590)];
+  let reordered = false;
+  const f = fixture({ rows: [], chats, messages, scanOptions, intercept(request) {
+    if (!(request instanceof Api.messages.GetDialogs)) return;
+    if (!reordered && !request.offsetId) return new Api.messages.DialogsSlice({
+      count: 2, dialogs: [row(group, 9, 10)], chats, messages, users: [],
+    });
+    if (!reordered) {
+      reordered = true;
+      messages.push(msg(channel, 11, 601));
+      throw Object.assign(Error(), { name: 'TimeoutError' });
+    }
+    const dialogs = request.offsetId ? [] : [row(channel, 9, 11), row(group, 9, 10)];
+    return new Api.messages.Dialogs({ dialogs, chats, messages, users: [] });
+  } });
+  await f.scan(f.options);
+  assert.deepEqual(f.saved.sort(), [['-12', 10], ['-1001987654321', 10], ['-1001987654321', 11]].sort());
+  assert.deepEqual([...cursors.values()], [10, 11]);
+});
+
+test('transient dialog errors restart once, never process a partial index and preserve all arrivals', async () => {
+  for (const error of [{ code: 500, errorMessage: 'RPC_CALL_FAIL' }, { code: 500, errorMessage: 'RPC_MCGET_FAIL' },
+    { code: 500, errorMessage: 'INTERNAL' }, { cause: { code: 'ECONNRESET' } }, { code: 'EPIPE' }]) {
+    let attempts = 0;
+    const f = fixture({ rows: [row(group, 9, 10)], chats: [group], messages: [msg(group, 10, 600)],
+      intercept(request) {
+        if (request instanceof Api.messages.GetDialogs && ++attempts === 1) throw error;
+      } });
+    let pauses = 0;
+    await f.scan({ ...f.options, retryPause: async () => { pauses++; } });
+    assert.equal(attempts, 2);
+    assert.equal(pauses, 1);
+    assert.deepEqual(f.saved, [['-12', 10]]);
+  }
+});
+
+test('only the failed history page is retried, even after a full page has been committed', async () => {
+  const { cursors, scanOptions } = durable();
+  const key = utils.getPeerId(channel) + ':0';
+  cursors.set(key, 1);
+  const messages = Array.from({ length: 105 }, (_, i) => msg(channel, i + 2, 501 + i));
+  const offsets = [];
+  const f = fixture({ rows: [row(channel, 1, 106)], chats: [channel], messages, scanOptions,
+    intercept(request) {
+      if (!(request instanceof Api.messages.GetHistory)) return;
+      offsets.push(request.offsetId);
+      if (offsets.length === 2) throw { code: 500, errorMessage: 'RPC_CALL_FAIL' };
+    } });
+  await f.scan({ ...f.options, retryPause: async () => assert.equal(cursors.get(key), 101) });
+  assert.equal(f.calls.filter(r => r instanceof Api.messages.GetDialogs).length, 1);
+  assert.equal(offsets.length, 3);
+  assert.equal(offsets[1], offsets[2]);
+  assert.equal(cursors.get(key), 106);
+  assert.deepEqual(f.saved.map(([, id]) => id), messages.map(m => m.id));
+});
+
+test('exhausted retries preserve the failed cursor, finish the other chat and retain first error details', async () => {
+  const { cursors, scanOptions } = durable(20);
+  const trace = new SweepTrace();
+  const chats = [group, channel];
+  for (const chat of chats) cursors.set(utils.getPeerId(chat) + ':0', 9);
+  let failing = true;
+  let attempts = 0;
+  const f = fixture({ scanOptions, chats, rows: chats.map(chat => row(chat, 9, 10)),
+    messages: chats.map(chat => msg(chat, 10, 600)), intercept(request) {
+      if (failing && request instanceof Api.messages.GetHistory && utils.getPeerId(request.peer) === '-12') {
+        attempts++;
+        throw { code: 500, errorMessage: 'RPC_CALL_FAIL', message: 'secret' };
+      }
+    } });
+  await assert.rejects(f.scan({ ...f.options, trace }), { code: 'UNAVAILABLE' });
+  assert.equal(attempts, 2);
+  assert.deepEqual([...cursors.values()], [9, 10]);
+  assert.deepEqual(trace.report('work', 1000), { scanId: trace.id, accountName: 'work', completedChats: 1,
+    stage: 'history', method: 'messages.GetHistory', code: 'RPC_CALL_FAIL', attempt: 2, retryAt: 1000 });
+  failing = false;
+  await f.scan(f.options);
+  assert.deepEqual([...cursors.values()], [10, 10]);
+  assert.deepEqual(f.saved, [[utils.getPeerId(channel), 10], ['-12', 10]]);
+});
+
+test('permanent errors, cancellation and Telegram waits do not replay a history page', async () => {
+  for (const error of [{ code: 400, errorMessage: 'CHANNEL_PRIVATE' }, { errorMessage: 'FLOOD_WAIT_120' },
+    { name: 'AbortError', code: 'ECONNRESET' }, { code: 500, errorMessage: 'UNKNOWN' }]) {
+    const f = fixture({ rows: [row(group, 9, 10)], chats: [group], intercept(request) {
+      if (request instanceof Api.messages.GetHistory) throw error;
+    } });
+    await assert.rejects(f.scan({ ...f.options, retryPause: assert.fail }));
+    assert.equal(f.calls.filter(r => r instanceof Api.messages.GetHistory).length, 1);
+    assert.deepEqual(f.reads, []);
+  }
+});
+
+test('losing eligibility during a retry prevents dispatch and cursor advancement', async () => {
+  let active = true;
+  const f = fixture({ rows: [row(group, 9, 10)], chats: [group], intercept(request) {
+    if (request instanceof Api.messages.GetHistory) throw { code: 'ECONNRESET' };
+  } });
+  await f.scan({ ...f.options, isActive: () => active, retryPause: async () => { active = false; } });
+  assert.equal(f.calls.filter(r => r instanceof Api.messages.GetHistory).length, 1);
+  assert.deepEqual(f.reads, []);
+  assert.deepEqual(f.saved, []);
+});
+
+test('a network error during storage never replays processing or advances past the failed message', async () => {
+  const { cursors, scanOptions } = durable(20);
+  cursors.set('-12:0', 9);
+  const f = fixture({ scanOptions, rows: [row(group, 9, 12)], chats: [group],
+    messages: [10, 11, 12].map(id => msg(group, id, 600)) });
+  let pauses = 0;
+  await assert.rejects(f.scan({ ...f.options, retryPause: async () => { pauses++; },
+    async processMessage(message) {
+      if (message.id === 11) throw Object.assign(Error(), { code: 'ECONNRESET' });
+      await f.options.processMessage(message);
+    } }));
+  assert.equal(pauses, 0);
+  assert.equal(cursors.get('-12:0'), 10);
+  assert.equal(f.calls.filter(r => r instanceof Api.messages.GetHistory).length, 1);
+  await f.scan(f.options);
+  assert.deepEqual(f.saved, [['-12', 10], ['-12', 11], ['-12', 12]]);
+  assert.equal(cursors.get('-12:0'), 12);
+});
+
+test('a failed read receipt is not repeated as a transient Telegram read', async () => {
+  const f = fixture({ rows: [row(group, 9, 10)], chats: [group], messages: [msg(group, 10, 600)],
+    intercept(request) {
+      if (request instanceof Api.messages.ReadHistory) throw { code: 500, errorMessage: 'RPC_CALL_FAIL' };
+    } });
+  await assert.rejects(f.scan(f.options));
+  assert.equal(f.calls.filter(r => r instanceof Api.messages.ReadHistory).length, 1);
+  assert.deepEqual(f.saved, [['-12', 10]]);
+});
+
+test('revoking a guest target during backoff prevents a second history RPC', async () => {
+  const chat = new Api.Channel({ id: 456n, accessHash: 9n, left: true, megagroup: true });
+  const chatId = utils.getPeerId(chat);
+  const { scanOptions, cursors } = durable(500, [{ id: '8', chatId, kind: 'username', value: 'public_test', since: 500 }]);
+  cursors.set(chatId + ':0', 10);
+  let allowed = true;
+  scanOptions.historyStore.eligible = async () => allowed;
+  const f = fixture({ scanOptions, rows: [], chats: [chat], messages: [msg(chat, 11, 501)], intercept(request) {
+    if (request instanceof Api.contacts.ResolveUsername) return { peer: utils.getPeer(chat), chats: [chat] };
+    if (request instanceof Api.messages.GetHistory && allowed) throw { code: 'ECONNRESET' };
+  } });
+  await f.scan({ ...f.options, retryPause: async () => { allowed = false; } });
+  assert.equal(f.calls.filter(r => r instanceof Api.messages.GetHistory).length, 1);
+  assert.equal(cursors.get(chatId + ':0'), 10);
+  assert.deepEqual(f.saved, []);
+});
+
+test('dialog retry cannot loop forever on an overlapping peer whose top keeps changing', async () => {
+  let calls = 0;
+  const f = fixture({ rows: [], chats: [group], intercept(request) {
+    if (!(request instanceof Api.messages.GetDialogs)) return;
+    if (++calls === 1) throw { errorMessage: 'RPC_CALL_FAIL', code: 500 };
+    assert.ok(calls <= 6, 'stalled pagination must yield');
+    return new Api.messages.DialogsSlice({ count: 4, dialogs: [row(group, calls, calls)],
+      chats: [group], messages: [], users: [] });
+  } });
+  await f.scan(f.options);
+  assert.ok(calls >= 3 && calls <= 6);
+});
+
+test('a complete forum topic after a short stub on a retried page is read once', async () => {
+  const forum = new Api.Channel({ id: 1100001234n, accessHash: 10n, megagroup: true, forum: true, date: 500 });
+  const topic = (id, short) => new Api.ForumTopic({ id, short, peer: utils.getPeer(forum), date: 500,
+    topMessage: 50, readInboxMaxId: 49, unreadCount: 1 });
+  let calls = 0;
+  const f = fixture({ chats: [forum], rows: [row(forum, 50, 50)], messages: [msg(forum, 50, 510)],
+    intercept(request) {
+      if (!(request instanceof Api.messages.GetForumTopics)) return;
+      if (++calls === 2) throw { code: 500, errorMessage: 'RPC_CALL_FAIL' };
+      return { count: 2, topics: calls === 1 ? [topic(1, true)] : [topic(1, false), topic(30, true)], messages: [] };
+    } });
+  await f.scan(f.options);
+  assert.equal(calls, 3);
+  assert.deepEqual(f.saved, [[utils.getPeerId(forum), 50]]);
 });

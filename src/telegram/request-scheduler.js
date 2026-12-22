@@ -1,4 +1,5 @@
 /** @import { RequestSchedule, RpcReporter, ScheduleRequest } from './types.ts' */
+import { DialogBackoff } from './dialog-backoff.ts';
 import { AccountPaces } from './account-pace.ts';
 import { RequestDispatcher } from './request-dispatcher.ts';
 import { RequestQueue } from './request-queue.ts';
@@ -15,11 +16,13 @@ export function createRequestScheduler(waits, { globalGapMs, accountGapMs, maxQu
   return function forAccount(userId, closed, reportRpcError) {
     const pace = paces.connect(userId, closed);
     const limits = limitsFor(userId, () => pace.restoreWait());
+    const dialogs = new DialogBackoff();
     const queue = new RequestQueue(maxQueued);
 
     /** @type {ScheduleRequest} */
     const schedule = (send, cancelled, method, check, priority) => {
       const signal = cancelled ? AbortSignal.any([closed, cancelled]) : closed;
+      const isDialog = method === 'messages.GetDialogs';
       return queue.enqueue(method, signal, async () => {
         signal.throwIfAborted();
         await limits.check(method);
@@ -28,17 +31,19 @@ export function createRequestScheduler(waits, { globalGapMs, accountGapMs, maxQu
           pace.started(now);
           try {
             const result = await send(signal);
+            if (isDialog && !signal.aborted) dialogs.success();
             if (!signal.aborted && method !== 'updates.GetState') pace.success();
             return result;
           } catch (error) {
             const shouldReport = !signal.aborted;
+            if (isDialog && shouldReport) dialogs.failure(error);
             const { failure, retryAt } = await limits.applyFailure(method, error);
             if (retryAt) pace.flood();
             if (shouldReport) await reportRpcError?.(method, error, retryAt);
             throw failure;
           }
         });
-      }, priority);
+      }, priority, isDialog ? dialogs.readyAt : undefined);
     };
     return Object.assign(schedule, { pacing: () => pace.snapshot() });
   };

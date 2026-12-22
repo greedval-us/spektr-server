@@ -24,11 +24,11 @@ function discussionPosts(candidates, key) {
 async function processThreadPage(options, { post, peer, since, root, origin, protectedThread, cursor }) {
   const { client, request, groupId, isActive, processMessage } = options;
   if (cursor === 0 && post.date < since) {
-    const [prior] = await request(() => client.getMessages(peer, { replyTo: post.id, offsetDate: since, limit: 1 }));
+    const [prior] = await request(() => client.getMessages(peer, { replyTo: post.id, offsetDate: since, limit: 1 }), 'messages.GetReplies');
     if (prior && prior.date < since && prior.peerId && utils.getPeerId(prior.peerId) === groupId) cursor = prior.id;
   }
   const page = await request(() => client.getMessages(peer, { replyTo: post.id, reverse: true,
-    minId: cursor, limit: discussionSchedule.commentsPerPage }));
+    minId: cursor, limit: discussionSchedule.commentsPerPage }), 'messages.GetReplies');
   let readMaxId;
   for (const message of page) {
     if (!isActive()) return;
@@ -91,8 +91,8 @@ export async function scanDiscussionPosts(options, opened) {
   const { offsetId } = state;
   const peer = utils.getInputPeer(channel);
   const limit = discussionSchedule.postsPerPage;
-  const recent = await request(() => client.getMessages(peer, { limit }));
-  const older = offsetId ? await request(() => client.getMessages(peer, { offsetId, limit })) : recent;
+  const recent = await request(() => client.getMessages(peer, { limit }), 'messages.GetHistory');
+  const older = offsetId ? await request(() => client.getMessages(peer, { offsetId, limit }), 'messages.GetHistory') : recent;
   if (!isActive()) return false;
   const hints = getHintedPosts?.(channel) ?? [];
   const posts = discussionPosts([...hints, ...recent, ...older], key);
