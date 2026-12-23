@@ -3,6 +3,7 @@ import test from 'node:test';
 import { Api, Logger, TelegramClient, utils } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
 import { scanDiscussionFeed } from '../src/modules/matches/infrastructure/telegram/discussion-feed.js';
+import { DiscussionProgress } from '../src/modules/matches/domain/discussion-progress.ts';
 
 const channel = new Api.Channel({ id: 1999999001n, accessHash: 10n, broadcast: true, hasLink: true, date: 20 });
 const group = new Api.Channel({ id: 1999999002n, accessHash: 11n, megagroup: true, left: true });
@@ -65,6 +66,110 @@ function fixture(history, intercept) {
   };
   return { calls, state, saved, scan: extra => scanDiscussionFeed({ ...options, ...extra }) };
 }
+
+function managed(progress = new DiscussionProgress()) {
+  return { localProgress: true, monitoringStartedAt: 100,
+    sweep: { progress, links: new Map(), sampled: new Set() } };
+}
+
+test('recent comments arrive before a multi-page gap closes and cannot move the durable cursor', async () => {
+  const history = [root(5, 15), ...Array.from({length: 351}, (_, i) => reply(100 + i, 100 + 60 * i, 5))];
+  const f = fixture(history);
+  const options = managed();
+  const { progress } = options.sweep;
+  assert.equal(await f.scan(options), true);
+  assert.equal(f.state.cursor, 199);
+  assert.equal(f.saved.length, 200);
+  assert.equal(f.saved.at(-1).id, 450);
+  assert.equal(progress.report(key.channelId).lagSeconds, 251 * 60);
+  assert.equal(progress.allowance(key.channelId), 16);
+  assert.equal(await f.scan(options), true);
+  assert.equal(f.state.cursor, 299);
+  assert.equal(progress.report(key.channelId).lagSeconds, 151 * 60);
+  assert.equal(await f.scan(options), true);
+  assert.equal(await f.scan(options), false);
+  assert.equal(f.state.cursor, 450);
+  assert.equal(progress.report(key.channelId).lagSeconds, 0);
+  assert.equal(progress.allowance(key.channelId), 0);
+  assert.equal(new Set(f.saved.map(row => row.id)).size, 351);
+  assert.equal(f.calls.filter(r => r instanceof Api.channels.GetFullChannel).length, 1);
+  assert.equal(f.calls.filter(r => r instanceof Api.channels.GetMessages).length, 1);
+  assert.ok(!f.calls.some(r => r instanceof Api.messages.ReadDiscussion));
+  await f.scan(managed(progress));
+  assert.equal(f.calls.filter(r => r instanceof Api.channels.GetFullChannel).length, 2);
+  assert.equal(progress.report(key.channelId).lagSeconds, 0);
+});
+
+test('failed recent delivery does not acknowledge a hole, retry reads the same newest window', async () => {
+  const history = [root(5, 15), ...Array.from({length: 350}, (_, i) => reply(100 + i, 100 + i, 5))];
+  const f = fixture(history);
+  const options = managed();
+  const { progress } = options.sweep;
+  await assert.rejects(f.scan({ ...options, processMessage: async m => {
+    if (m.id === 449) throw new Error('store failed');
+  }}), /store failed/);
+  assert.equal(f.state.cursor, 199);
+  assert.equal(progress.report(key.channelId).lagSeconds, undefined);
+  await f.scan(managed(progress));
+  assert.equal(f.saved[0].id, 350);
+  assert.equal(f.saved[99].id, 449);
+  assert.equal(f.state.cursor, 299);
+});
+
+test('a wait on the recent window leaves the sequential cursor intact and stops further requests', async () => {
+  const history = [root(5, 15), ...Array.from({length: 350}, (_, i) => reply(100 + i, 100 + i, 5))];
+  const f = fixture(history, rpc => {
+    if (rpc instanceof Api.messages.GetHistory && !rpc.offsetId && !rpc.offsetDate && !rpc.addOffset)
+      throw { code: 420, errorMessage: 'FLOOD_WAIT_60' };
+  });
+  await assert.rejects(f.scan(managed()), { code: 420 });
+  assert.equal(f.state.cursor, 199);
+  assert.equal(f.saved.length, 100);
+});
+
+test('a recent-only checkpoint never acknowledges history and expires the cached channel link', async () => {
+  const history = [root(5, 15), ...Array.from({length: 350}, (_, i) => reply(100 + i, 100 + i, 5))];
+  const f = fixture(history);
+  const options = managed();
+  f.state.cursor = 199;
+  options.sweep.progress.history(key.channelId, key.groupId, 199, 199, true);
+  await f.scan({ ...options, recentOnly: true });
+  assert.equal(f.state.cursor, 199);
+  assert.deepEqual(f.saved.map(m => m.id), Array.from({length: 100}, (_, i) => 350 + i));
+  assert.equal(options.sweep.progress.report(key.channelId).lagSeconds, 250);
+  options.sweep.links.get(key.channelId).expires = 0;
+  await f.scan(options);
+  assert.equal(f.state.cursor, 299);
+  assert.equal(f.calls.filter(r => r instanceof Api.channels.GetFullChannel).length, 2);
+  assert.equal(f.calls.filter(r => r instanceof Api.channels.GetMessages).length, 2);
+});
+
+test('persistent storage failure on a recent message still allows a contiguous older page', async () => {
+  const f = fixture([root(5, 15), ...Array.from({length: 350}, (_, i) => reply(100 + i, 100 + i, 5))]);
+  const options = managed();
+  f.state.cursor = 199;
+  options.sweep.progress.history(key.channelId, key.groupId, 199, 199, true);
+  await assert.rejects(f.scan({ ...options, processMessage: async m => {
+    if (m.id === 449) throw new Error('invalid recent row');
+  }}), /invalid recent row/);
+  assert.equal(f.state.cursor, 299);
+  assert.equal(options.sweep.progress.report(key.channelId).recentCheckedAt, undefined);
+});
+
+test('the recent window and repeated pages enforce protection and the linked group pause', async () => {
+  const restricted = Object.assign(root(6, 16), { noforwards: true });
+  const f = fixture([root(5, 15), restricted,
+    ...Array.from({length: 350}, (_, i) => reply(100 + i, 100 + i, i % 2 ? 5 : 6))]);
+  const options = managed();
+  await f.scan(options);
+  assert.equal(f.saved.length, 100);
+  assert.ok(f.saved.every(m => m.id % 2 === 1));
+  const calls = f.calls.length;
+  let active = true;
+  await f.scan({...options, onLinkedGroup() { active = false; }, isActive: () => active});
+  assert.equal(f.state.cursor, 199);
+  assert.equal(f.calls.length, calls);
+});
 
 test('skips protected roots and ephemeral comments while advancing to permitted replies', async () => {
   const f = fixture([Object.assign(root(5, 15), { noforwards: true }), root(8, 99),

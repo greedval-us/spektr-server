@@ -11,6 +11,8 @@ import type { DiscussionKey, DiscussionState, DiscussionStore, Edit, HistoryStor
 import type { createDiscussionUpdates } from './discussion-updates.js';
 import type { SweepMemberships } from './sweep-memberships.ts';
 import type { DiscussionPost } from './discussion-post.ts';
+import type { DiscussionProgress } from '../../domain/discussion-progress.ts';
+import type { createDiscussionResolver } from './discussion-origin.js';
 
 export type MessageEntry = RuntimeEntry & { monitoring?: MonitoringWindow; discussions?: ReturnType<typeof createDiscussionUpdates>; idleChecks?: IdleChecks };
 export type LoadRoot = {
@@ -94,9 +96,12 @@ export type ReadOptions = MessageReader & {
   eligible?: (() => Promise<boolean>) | undefined;
   defer?: ((id: number, ids: ReplyIds) => Promise<void>) | undefined;
   stalled?: () => void;
+  processedThrough?(date: number, more: boolean): void;
   unavailable?: () => void;
 };
 export type DiscussionOptions = Pick<ReadOptions, 'client' | 'request' | 'invoke' | 'processMessage'> & UpdateHooks & {
+  sweep?: DiscussionSweep;
+  recentOnly?: boolean;
   budget?: SweepBudget;
   localProgress?: boolean;
   channel: Api.Channel;
@@ -108,6 +113,16 @@ export type DiscussionOptions = Pick<ReadOptions, 'client' | 'request' | 'invoke
   onEmptyGroup?(id: string): void;
 };
 export type LinkedGroup = { channelId: string; groupId: string; protectedChat: boolean };
+export type DiscussionSweep = {
+  progress: DiscussionProgress;
+  links: Map<string, {
+    expires: number;
+    linked: LinkedGroup & { group: Api.Channel | undefined };
+    resolve: ReturnType<typeof createDiscussionResolver>;
+    protectedPosts: Set<number>;
+  }>;
+  sampled: Set<string>;
+};
 export type ThreadOptions = DiscussionOptions & Omit<LinkedGroup, 'channelId'>;
 export type ThreadState = {
   key: DiscussionKey; state: DiscussionState; peer: Api.TypeInputPeer; since: number; previous: number;

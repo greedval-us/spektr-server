@@ -1,20 +1,30 @@
 import { rotateChats } from './chat-rotation.ts';
+import { discussionSchedule } from '../../../config/telegram.js';
+import type { DiscussionProgress } from './discussion-progress.ts';
 
 export class DiscussionRotation {
   readonly selected: readonly string[];
   readonly total: number;
   #remaining: number;
+  #extra: number = discussionSchedule.recoveryPages;
+  readonly #used = new Map<string, number>();
+  readonly #progress: DiscussionProgress | undefined;
+  readonly recent: readonly string[];
   #deferred = 0;
 
   constructor(ids: Iterable<string>, after: string | null, limit: number, priority = new Set<string>(),
-    changed = new Set<string>()) {
+    changed = new Set<string>(), progress?: DiscussionProgress) {
+    this.#progress = progress;
     const channels = rotateChats(ids, after, id => id);
     this.total = channels.length;
     // A burst of edits must leave room for the regular cursor, including channels without push updates.
     const manual = channels.filter(id => priority.has(id));
     const ordinary = channels.filter(id => !priority.has(id));
     const slots = Math.max(0, Math.floor(limit / 2) - manual.length);
-    const live = new Set(ordinary.filter(id => changed.has(id)).slice(0, slots));
+    const eligible = new Set(ordinary);
+    this.recent = (progress?.waiting() ?? []).filter(id => eligible.has(id))
+      .slice(0, Math.min(slots, discussionSchedule.recentChannels));
+    const live = new Set([...this.recent, ...ordinary.filter(id => changed.has(id) && !this.recent.includes(id))].slice(0, slots));
     this.selected = [...manual, ...live, ...ordinary.filter(id => !live.has(id))].slice(0, limit);
     this.#remaining = limit;
     this.#deferred = this.total - this.selected.length;
@@ -22,8 +32,16 @@ export class DiscussionRotation {
 
   postpone() { this.#deferred++; }
 
-  takePage() {
+  takePage(id?: string) {
     if (!this.#remaining) {
+      // Continuations are admitted only after every selected channel got a turn.
+      // The independent RPC budget still bounds the cost of the entire sweep.
+      const used = id ? this.#used.get(id) ?? 0 : 0;
+      if (id && this.#extra && used < (this.#progress?.allowance(id) ?? 0)) {
+        this.#used.set(id, used + 1);
+        this.#extra--;
+        return true;
+      }
       this.#deferred++;
       return false;
     }

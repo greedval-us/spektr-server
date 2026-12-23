@@ -40,11 +40,12 @@ export async function processGroupPage(options, context) {
   let cursor = after;
   /** @param {number} id */
   const loadRoot = id => findRoot(id, cursor);
-  const resolve = createDiscussionResolver();
+  const cache = options.sweep?.links.get(channelId);
+  const resolve = cache?.resolve ?? createDiscussionResolver();
   /** @type {Map<number, number>} */
   const reads = new Map();
   /** @type {Set<number>} */
-  const protectedPosts = new Set();
+  const protectedPosts = cache?.protectedPosts ?? new Set();
   /** @param {number} postId @param {number} rootId */
   async function verifyPost(postId, rootId) {
     try {

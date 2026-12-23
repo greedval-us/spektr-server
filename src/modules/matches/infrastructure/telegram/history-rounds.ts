@@ -17,7 +17,8 @@ type RoundOptions = {
   replay(): Promise<void>;
   saveHistory(id: string): Promise<void>;
   savePosition(id: string): Promise<void>;
-  readPage(chat: HistoryTask): Promise<HistoryPage[]>;
+  readPage(chat: HistoryTask, recentOnly?: boolean): Promise<HistoryPage[]>;
+  nextRecent?(): HistoryTask | undefined;
   check(): void;
 };
 
@@ -29,9 +30,13 @@ export async function readInRounds(dialogs: Dialogs, options: RoundOptions) {
   const ordered: HistoryTask[] = [...history,
     ...rotation.selected.map(id => dialogs.discussions.get(id)).filter(chat => chat !== undefined)];
   // Start the requested chats before an unrelated batch of deferred replies.
-  const manual: HistoryTask[] = [], background: HistoryTask[] = [];
-  for (const task of ordered) (priority.has(idOf(task)) ? manual : background).push(task);
-  let pending: (HistoryTask | RoundOptions['replay'])[] = [...manual, options.replay, ...background];
+  const manual: HistoryTask[] = [], recent: HistoryTask[] = [], background: HistoryTask[] = [];
+  for (const task of ordered) {
+    if (priority.has(idOf(task))) manual.push(task);
+    else if (task.discussion && rotation.recent.includes(idOf(task))) recent.push(task);
+    else background.push(task);
+  }
+  let pending: (HistoryTask | RoundOptions['replay'])[] = [...manual, ...recent, options.replay, ...background];
   let lastHistory = '';
   let firstRound = true;
   let failure;
@@ -39,11 +44,24 @@ export async function readInRounds(dialogs: Dialogs, options: RoundOptions) {
   while (pending.length) {
     const next: HistoryPage[] = [];
     for (const chat of pending) {
+      // Give recent reads a checkpoint even when a sweep takes many minutes.
+      // Never run a second writer in parallel or advance either rotation here.
+      const refresh = options.nextRecent?.();
+      if (refresh) {
+        try {
+          await readPage(refresh, true);
+        } catch (error) {
+          const classified = safeError(error);
+          if (classified.code === 'RESOURCE_EXHAUSTED') throw classified;
+          check();
+          failure ??= classified;
+        }
+      }
       if (typeof chat === 'function') {
         await chat();
         continue;
       }
-      if (chat.discussion && !rotation.takePage()) continue;
+      if (chat.discussion && !rotation.takePage(idOf(chat))) continue;
       if (!available(chat)) {
         if (chat.discussion) rotation.postpone();
         continue;

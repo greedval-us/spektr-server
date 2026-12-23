@@ -1,4 +1,5 @@
 import { RpcActivity } from './rpc-activity.ts';
+import { DiscussionProgress } from '../../matches/domain/discussion-progress.ts';
 
 export type Reading = 'current' | 'visitor' | 'paused' | 'unavailable' | 'protected' | 'error' | 'checking' | 'lagging';
 type Chat = { state: Reading; expires?: number | undefined; checked: number };
@@ -13,6 +14,22 @@ const iso = (time: number) => new Date(time).toISOString();
 
 // One instance per verified connection. No message bodies, credentials or invite links.
 export class SessionHealth {
+  readonly discussions = new DiscussionProgress();
+  readonly #timelines = new Map<string, { top: number; cursor: number }>();
+
+  timeline(id: string, top: number, pending: boolean) {
+    this.#timelines.set(id, { top, cursor: pending ? this.#timelines.get(id)?.cursor ?? 0 : top });
+  }
+
+  timelinePage(id: string, date: number, more: boolean) {
+    const row = this.#timelines.get(id);
+    if (row) row.cursor = more ? date : row.top;
+  }
+
+  historyLag(id: string) {
+    const row = this.#timelines.get(id);
+    return row?.top && row.cursor ? Math.max(0, row.top - row.cursor) : undefined;
+  }
   readonly rpc: RpcActivity;
   #now;
   #staleMs;
@@ -72,6 +89,7 @@ export class SessionHealth {
     for (const id of this.#chats.keys()) if (!this.#seen.has(id)) {
       this.#chats.delete(id);
       this.#successful.delete(id);
+      this.#timelines.delete(id);
     }
   }
 

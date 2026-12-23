@@ -61,14 +61,23 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
           reading === 'current' && row.exhausted ? 'error' :
           reading === 'current' && row.pending ? 'retrying' : reading;
         const commentsState = row.mode === 'messages' || state === 'paused' ? 'paused' :
-          health?.commentsState(row.chatId) ?? '';
+          health?.commentsState(row.chatId) ?? (health?.discussions?.behind(row.chatId) ? 'lagging' : '');
+        const historyLagSeconds = ['current', 'checking', 'lagging', 'retrying'].includes(state)
+          ? health?.historyLag?.(row.chatId) : undefined;
         if (state !== 'paused' && (!['current', 'visitor'].includes(state) || row.conflict || row.exhausted || row.pending ||
           (commentsState && commentsState !== 'paused' && commentsState !== 'current'))) incomplete++;
         pending += row.pending;
         exhausted += row.exhausted;
-        if (['lagging','stale'].includes(state) || commentsState === 'lagging') delayed++;
+        if (historyLagSeconds || ['lagging','stale'].includes(state) || commentsState === 'lagging') delayed++;
         if (state === 'error' || commentsState === 'error') errors++;
-        if (index >= offset && index < offset + sourcePageSize) sources.push({ ...row, state, commentsState, checkedAt: health?.checkedAt(row.chatId) ?? '' });
+        if (index >= offset && index < offset + sourcePageSize) {
+          const sample = health?.discussions?.report(row.chatId);
+          const discussion = commentsState === 'current' || (commentsState === 'lagging' && sample?.behind)
+            ? sample : undefined;
+          sources.push({ ...row, state, commentsState, checkedAt: health?.checkedAt(row.chatId) ?? '',
+            ...(historyLagSeconds !== undefined && { historyLagSeconds }),
+            ...(discussion && { discussion }) });
+        }
       }
       return { ...await revisions?.(), ...(writes && { writes: writes.snapshot() }),
         sources, incomplete, total: rows.length, pending, exhausted, delayed, errors };
