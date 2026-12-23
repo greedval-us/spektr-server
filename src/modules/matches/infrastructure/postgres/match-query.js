@@ -7,7 +7,7 @@ import { channelPeer } from '../../domain/telegram-links.ts';
 export { channelPeer };
 
 // Filter on one snapshot row, then retrieve every historical reason for each selected capture.
-// The collection picker also reads the snapshots, including labels from deleted or renamed collections.
+// The picker combines the current catalog with names still present in visible snapshots.
 const captureText = 'capture_search_text(s.body,s.account,s.chat_id,s.sender_id,s.message_id,s.message_details)';
 const reasonText = 'reason_search_text(r.value,r.matched_text,r.collection_name,r.comment)';
 
@@ -141,7 +141,8 @@ export function pageQuery(search, indexed = true, headerOnly = false, review = f
       ORDER BY collection_name LIMIT 1
     ) next_label
   ), state AS (
-    SELECT revision::text || '/' || last_id::text AS version FROM match_count_revisions WHERE viewer = ''
+    SELECT m.revision::text || '/' || m.last_id || '/' || d.revision AS version
+    FROM match_count_revisions m CROSS JOIN rule_collection_state d WHERE m.viewer = ''
   ), sources AS NOT MATERIALIZED (
     SELECT c.*, ${kind} FROM visible_captured_messages c
     ${review ? 'LEFT JOIN match_reviews w ON w.capture_id=c.id AND w.viewer=$7' : ''}
@@ -159,7 +160,7 @@ export function pageQuery(search, indexed = true, headerOnly = false, review = f
     to_regclass('captured_messages_search_idx') IS NOT NULL AND
     to_regclass('message_matches_search_idx') IS NOT NULL AS indexed,
     CASE WHEN version IS DISTINCT FROM $8::text
-    THEN ARRAY(SELECT name FROM collection_labels ORDER BY name) END AS collections,
+    THEN ARRAY(SELECT name FROM collection_labels UNION SELECT name FROM rule_collections ORDER BY name) END AS collections,
     coalesce((SELECT json_agg(json_build_object(
       ${sortBy === 'viewed' ? `'sortKey', ((${viewedCutoff}) * 10 + p.sort_key)::text,` : sortBy ? "'sortKey', p.sort_key::text," : ''}
       'author', CASE WHEN p.message_details->'sender' IS NOT NULL THEN json_build_object(
