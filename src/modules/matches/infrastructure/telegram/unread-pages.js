@@ -110,6 +110,9 @@ export async function readUnreadPage(chat, options) {
   }
   if (result.writeError) throw result.writeError;
   const more = chat.top === undefined ? full : cursor < chat.top;
+  if (!chat.topicId && !chat.visitor && cursor > chat.cursor) {
+    options.processedThrough?.(page.findLast(m => m.id === cursor)?.date ?? 0, more);
+  }
   if (more && cursor <= chat.cursor) options.stalled?.();
   return cursor > chat.cursor && more ? [{ ...chat, cursor }] : [];
 }

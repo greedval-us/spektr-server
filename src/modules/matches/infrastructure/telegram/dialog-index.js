@@ -51,7 +51,7 @@ class DialogPagination {
   #total = 0;
   #unchangedPages = 0;
   stalled = false;
-  /** @type {Map<string, {dialog: Api.Dialog, entity: Api.TypeChat | Api.User | undefined}>} */
+  /** @type {Map<string, {dialog: Api.Dialog, entity: Api.TypeChat | Api.User | undefined, topDate: number}>} */
   rows = new Map();
   /** @type {Set<string>} */
   #offsets = new Set();
@@ -60,12 +60,18 @@ class DialogPagination {
   accept(page) {
     const previousSize = this.rows.size;
     const entities = dialogEntities(page);
+    /** @type {Map<string, number>} */
+    const dates = new Map();
+    for (const m of page.messages) {
+      if (m.peerId) dates.set(utils.getPeerId(m.peerId) + ':' + m.id, messageDate(m));
+    }
     for (const dialog of page.dialogs) {
       if (!(dialog instanceof Api.Dialog)) continue;
       const id = utils.getPeerId(dialog.peer);
       const previous = this.rows.get(id);
       if (!previous || dialog.topMessage >= previous.dialog.topMessage) {
-        this.rows.set(id, { dialog, entity: entities.get(id) ?? previous?.entity });
+        this.rows.set(id, { dialog, entity: entities.get(id) ?? previous?.entity,
+          topDate: dates.get(id + ':' + dialog.topMessage) ?? 0 });
       }
     }
     if (!(page instanceof Api.messages.DialogsSlice)) return false;

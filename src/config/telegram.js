@@ -103,6 +103,10 @@ export const telegramPacing = Object.freeze({
 export const discussionSchedule = Object.freeze({
   pagesPerSweep: 16,
   catchUpPages: 32,
+  recoveryPages: 16,
+  recentIntervalMs: 30_000,
+  linkLifetimeMs: 30_000,
+  recentChannels: 4,
   lightSweepMs: 90_000,
   postsPerPage: 8,
   commentsPerPage: 100,

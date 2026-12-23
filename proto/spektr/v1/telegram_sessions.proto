@@ -306,6 +306,20 @@ message SourceMonitor {
   map<string, uint32> reply_reasons = 20;
   // Non-empty only for non-member sources with a deferred queue. Read-only.
   optional string access_status = 21;
+  DiscussionProgress discussion = 22;
+  // Normal dialog timeline, independent of linked comments. Omitted if either date is unknown.
+  optional uint32 history_lag_seconds = 23;
+}
+
+// One verified session, linked group timeline. Missing lag means no comparable sample yet.
+message DiscussionProgress {
+  optional uint32 lag_seconds = 1;
+  string checked_at = 2;
+  string cursor_at = 3;
+  string latest_at = 4;
+  string recent_checked_at = 5;
+  uint32 pages = 6;
+  bool behind = 7;
 }
 
 message MonitorPage {

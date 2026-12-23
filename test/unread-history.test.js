@@ -1130,6 +1130,53 @@ test('history resumes past a removed chat despite Telegram reordering and honors
   }
 });
 
+test('51 discussions: recover a busy linked group, sample the head and keep rotating after a sweep', async () => {
+  const health = new SessionHealth(900000);
+  const feeds = Array.from({ length: 51 }, (_, i) => new Api.Channel({
+    id: BigInt(i + 1), date: 1, accessHash: 2n, broadcast: true, hasLink: true,
+  }));
+  const hot = feeds[0];
+  const linked = new Api.Channel({id: 600n, date: 1, accessHash: 3n, megagroup: true, left: true});
+  const fromId = utils.getPeer(hot);
+  const root = msg(linked, 5, 1, {fromId, fwdFrom: new Api.MessageFwdHeader({
+    fromId, channelPost: 11, savedFromPeer: fromId, savedFromMsgId: 11, date: 1,
+  })});
+  const messages = Array.from({length: 2401}, (_, i) => msg(linked, 100 + i, 500 + i * 100, {
+    replyTo: new Api.MessageReplyHeader({replyToMsgId: 5}),
+  }));
+  const { scanOptions } = durable();
+  const checked = new Set();
+  let cursor = 99;
+  const f = fixture({ chats: feeds, rows: feeds.map(chat => row(chat, 0, 0)), messages,
+    scanOptions: { ...scanOptions, health, discussionStore: {
+      open: async () => ({ startedAt: 500, cursor }),
+      advance: async update => { assert.ok(update.cursor > cursor); cursor = update.cursor; },
+    }},
+    intercept(request) {
+      if (request instanceof Api.channels.GetFullChannel) {
+        const id = request.channel.channelId;
+        checked.add(id);
+        return { fullChat: { id, linkedChatId: id === hot.id ? linked.id : undefined }, chats: [hot, linked] };
+      }
+      if (request instanceof Api.channels.GetMessages) {
+        return new Api.messages.Messages({messages: [root], chats: [hot, linked], users: []});
+      }
+    } });
+  const sweep = async () => { health.begin(); await f.scan(f.options); health.finish(); };
+  await sweep();
+  assert.equal(cursor, 1799);
+  assert.equal(f.saved[199][1], 2500);
+  assert.equal(checked.size, 16);
+  assert.equal(health.discussions.report(utils.getPeerId(hot)).lagSeconds, 70100);
+  assert.equal(f.calls.filter(r => r instanceof Api.channels.GetMessages).length, 1);
+  await sweep();
+  assert.equal(cursor, 2500);
+  assert.equal(checked.size, 31);
+  assert.equal(health.discussions.report(utils.getPeerId(hot)).lagSeconds, 0);
+  assert.equal(new Set(f.saved.map(([, id]) => id)).size, 2401);
+  assert.equal(f.reads.length, 0);
+});
+
 test('a fresh discussion hint jumps the rotation once while quiet channels keep their turn', async () => {
   const channels = [1n,2n,3n,4n,5n].map(id => new Api.Channel({id,accessHash:1n,broadcast:true,hasLink:true}));
   const checked = [];

@@ -29,7 +29,7 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
   // New arrivals can move above a failed offset. Restart with a fresh index.
   const { rows, stalled } = await reads.run('messages.GetDialogs', attempt => readDialogIndex(invoke,
     attempt === 1 ? unreadSchedule.pageSize : unreadSchedule.dialogRetryPageSize));
-  for (const [id, { dialog, entity }] of rows) {
+  for (const [id, { dialog, entity, topDate }] of rows) {
     if (!isReadableGroup(entity)) continue;
     if (!canReadChat(id)) {
       health?.chat(id, 'paused');
@@ -46,6 +46,7 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
     } else {
       const range = dialogRange(dialog, historyKey(id), snapshot);
       if (range) pending.set(id, { entity, ...range });
+      if (snapshot && !entity.noforwards) health?.timeline?.(id, topDate, !!range);
     }
     if (!entity.noforwards && entity instanceof Api.Channel && dialog.topMessage > 0 && (forum || !pending.has(id))) {
       versions.set(id, [entity.date, !!forum, !!entity.hasLink, dialog.topMessage, dialog.pts,
