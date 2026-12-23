@@ -90,7 +90,7 @@ export const globalPacing = Object.freeze({
   recoveryStepMs: 15_000,
 });
 
-export const dialogReadBackoff = Object.freeze({ initialMs: 2_000, maxMs: 30_000 });
+export const dialogReadBackoff = Object.freeze({ initialMs: 2_000, maxMs: 30_000, rpcFailureMaxMs: 120_000 });
 
 export const telegramPacing = Object.freeze({
   burstRequests: 12,
@@ -102,6 +102,8 @@ export const telegramPacing = Object.freeze({
 
 export const discussionSchedule = Object.freeze({
   pagesPerSweep: 16,
+  catchUpPages: 32,
+  lightSweepMs: 90_000,
   postsPerPage: 8,
   commentsPerPage: 100,
   maxPendingPostUpdates: 256,

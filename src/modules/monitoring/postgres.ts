@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { missingMembership } from '../targets/infrastructure/postgres/target-coverage.ts';
 import { transaction } from '../../db/pool.js';
 import { failure } from '../../errors.js';
 import { replyPageSize } from '../../config/telegram.js';
@@ -24,8 +25,8 @@ export class PostgresSources implements SourceStore {
         coalesce(to_char(q.retry_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),'') AS "retryAt"
       FROM telegram_deferred_replies q JOIN telegram_accounts a USING(telegram_user_id)
       WHERE a.account=$1 AND q.telegram_user_id=$2 AND q.chat_id=$3 AND q.message_id>$4
-        AND (EXISTS (SELECT FROM telegram_membership_snapshots s JOIN telegram_memberships m USING(account)
-          WHERE s.account=a.account AND s.telegram_user_id=q.telegram_user_id AND m.chat_id=q.chat_id)
+        AND (EXISTS (SELECT FROM telegram_membership_snapshots s
+          WHERE s.account=a.account AND s.telegram_user_id=q.telegram_user_id)
         OR EXISTS (SELECT FROM telegram_join_targets t WHERE t.account=a.account AND t.chat_id=q.chat_id
           AND t.target_kind IN ('username','invite_hash') AND (t.status IN ('awaiting_approval','failed')
           OR (t.status='joining' AND t.join_failures>0))))
@@ -38,7 +39,7 @@ export class PostgresSources implements SourceStore {
   }
 
   async list(search: string, offset: number) {
-    const result = await this.#pool.query<Source>(`WITH sources AS (
+    const result = await this.#pool.query<Source>(`WITH available AS (
       SELECT m.account, m.chat_id, m.title, m.username, s.telegram_user_id, ''::text AS access_status
       FROM telegram_memberships m JOIN telegram_membership_snapshots s USING (account)
       UNION ALL
@@ -50,8 +51,23 @@ export class PostgresSources implements SourceStore {
         AND EXISTS (SELECT FROM telegram_deferred_replies q WHERE q.telegram_user_id=a.telegram_user_id AND q.chat_id=t.chat_id)
         AND NOT EXISTS (SELECT FROM telegram_memberships m JOIN telegram_membership_snapshots s USING(account)
           WHERE m.account=a.account AND s.telegram_user_id=a.telegram_user_id AND m.chat_id=t.chat_id)
+      UNION ALL
+      SELECT t.account,t.chat_id,coalesce(nullif(t.title,''),CASE WHEN t.target_kind='username'
+        THEN '@'||t.target_value ELSE t.chat_id::text END),'',a.telegram_user_id,'membership_missing'
+      FROM telegram_join_targets t JOIN telegram_accounts a USING(account) WHERE ${missingMembership}
+    ), sources AS (
+      SELECT DISTINCT ON (account,chat_id,telegram_user_id) * FROM available
+      ORDER BY account,chat_id,telegram_user_id,(access_status='') DESC,(access_status='awaiting_approval') DESC,access_status,title
+    ), all_sources AS (
+      SELECT * FROM sources
+      UNION ALL
+      SELECT DISTINCT a.account,q.chat_id,q.chat_id::text,'',q.telegram_user_id,'detached'
+      FROM telegram_deferred_replies q JOIN telegram_accounts a USING(telegram_user_id)
+      JOIN telegram_membership_snapshots s USING(account,telegram_user_id)
+      WHERE (q.retry_at IS NOT NULL OR q.review_pending) AND NOT EXISTS
+        (SELECT FROM sources x WHERE x.telegram_user_id=q.telegram_user_id AND x.chat_id=q.chat_id)
     ), filtered AS (
-      SELECT m.* FROM sources m
+      SELECT m.* FROM all_sources m
       WHERE $1='' OR strpos(lower(concat_ws(' ',m.account,m.title,m.username,m.chat_id)), lower($1)) > 0
     ), page AS (
       SELECT * FROM filtered ORDER BY account, chat_id LIMIT $3 OFFSET $2
@@ -81,9 +97,9 @@ export class PostgresSources implements SourceStore {
             WHERE dc.telegram_user_id=m.telegram_user_id AND dc.channel_id=m.chat_id)
           AND other.collection_id<>p.collection_id) AS conflict,
       CASE WHEN page.account IS NULL THEN '' ELSE coalesce(p.name,'') END AS scenario,
-      CASE WHEN m.access_status='awaiting_approval' THEN 0 ELSE coalesce(counts.due,0) END AS "dueReplies",
-      CASE WHEN m.access_status='awaiting_approval' THEN 0 ELSE coalesce(counts.recovering,0) END AS recovering,
-      CASE WHEN m.access_status='awaiting_approval' THEN '' ELSE coalesce(counts.next_at,'') END AS "nextReplyAt",
+      CASE WHEN m.access_status IN ('awaiting_approval','membership_missing','detached') THEN 0 ELSE coalesce(counts.due,0) END AS "dueReplies",
+      CASE WHEN m.access_status IN ('awaiting_approval','membership_missing','detached') THEN 0 ELSE coalesce(counts.recovering,0) END AS recovering,
+      CASE WHEN m.access_status IN ('awaiting_approval','membership_missing','detached') THEN '' ELSE coalesce(counts.next_at,'') END AS "nextReplyAt",
       coalesce(counts.reasons,'{}') AS "replyReasons",
       coalesce(counts.pending,0) AS pending, coalesce(counts.exhausted,0) AS exhausted, coalesce(h.cursor::text,'') AS "historyCursor"
       FROM filtered m

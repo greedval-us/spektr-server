@@ -2,7 +2,7 @@ import type { SessionIdentity } from '../domain/session.ts';
 import type { MembershipPublisher, MembershipSource } from '../ports/memberships.ts';
 
 export type ScanDependencies = SessionIdentity & { monitor: MembershipSource; store: MembershipPublisher };
-type ScanResult = 'published' | 'discarded' | 'offline';
+type ScanResult = 'published' | 'discarded' | 'offline' | { dialogError: unknown };
 
 // A complete scan is the only source of fresh membership. Push events merely
 // request another scan and cannot establish or remove a membership.
@@ -14,7 +14,9 @@ export function createMembershipScan({ accountName, userId, monitor, store }: Sc
     if (!current()) return 'offline';
     const account = monitor.targetAccount(accountName);
     if (account.userId !== undefined && account.userId !== userId) return 'discarded';
-    const rows = await account.listMemberships(requested);
+    let rows;
+    try { rows = await account.listMemberships(requested); }
+    catch (dialogError) { return { dialogError }; }
     if (!current()) return 'offline';
     const published = await store.replace(accountName, userId, rows, startedAt);
     if (!current()) return 'offline';

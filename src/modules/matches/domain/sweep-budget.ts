@@ -37,5 +37,10 @@ export class SweepBudget {
   }
 
   thread() { return this.#threads++ < 32; }
+  // Reserve headroom for a more expensive page on the following pass.
+  get canExpand() {
+    return this.#history < 120 && this.#discussion <= 48 && this.#threads <= 16 && !this.unavailable.size;
+  }
+
   get requests() { return this.#history + this.#discussion; }
 }

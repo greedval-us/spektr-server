@@ -87,6 +87,7 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
     onMembershipsChanged: capture.refresh,
     refreshSessionMemberships: memberships.connected,
     pool, monitor, isReadyForAssignment: memberships.isReadyForAssignment,
+    assignmentProbes: memberships.assignmentProbes,
     listSavedSessions: () => listAccountNames(directory),
   });
   const worker = createJoinWorker({ targets });

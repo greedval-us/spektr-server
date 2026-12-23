@@ -1129,3 +1129,58 @@ test('history resumes past a removed chat despite Telegram reordering and honors
     assert.equal(saved, '-503');
   }
 });
+
+test('a fresh discussion hint jumps the rotation once while quiet channels keep their turn', async () => {
+  const channels = [1n,2n,3n,4n,5n].map(id => new Api.Channel({id,accessHash:1n,broadcast:true,hasLink:true}));
+  const checked = [];
+  const changes = new Set([utils.getPeerId(channels[4])]);
+  const f = fixture({ chats:channels,rows:channels.map(chat=>row(chat,1,1)),
+    scanOptions:{discussionStore:{},discussionPagesPerSweep:2, changedDiscussions:changes},
+    intercept(request) {
+      if (request instanceof Api.channels.GetFullChannel) {
+        checked.push(String(request.channel.channelId));
+        return {fullChat:{id:request.channel.channelId},chats:[]};
+      }
+    } });
+  await f.scan(f.options);
+  assert.deepEqual(checked,['5','1']);
+  await f.scan(f.options);
+  assert.deepEqual(checked,['5','1','2','3']);
+  assert.equal(changes.size,0);
+});
+
+test('live hints cannot monopolize a busy discussion rotation or displace manual checks',()=>{
+  const ids = Array.from({length:54},(_,i)=>String(-1-i));
+  const rotation = new DiscussionRotation(ids,null,16,new Set(['-54']),new Set(ids.slice(20)));
+  assert.equal(rotation.selected[0],'-54');
+  assert.ok(rotation.selected.includes('-21'));
+  assert.ok(rotation.selected.includes('-8'));
+  assert.equal(rotation.deferred,38);
+});
+
+test('a light sweep with a large backlog expands rotation and a Telegram wait resets it', async () => {
+  const channels = Array.from({length:54},(_,i)=>new Api.Channel({
+    id:BigInt(i+1),accessHash:1n,broadcast:true,hasLink:true,
+  }));
+  const checked = new Set();
+  let blocked = false;
+  const f = fixture({chats:channels,rows:channels.map(chat=>row(chat,1,1)),
+    scanOptions:{discussionStore:{}},
+    intercept(request) {
+      if (request instanceof Api.channels.GetFullChannel) {
+        if (blocked) throw { code:420, errorMessage:'FLOOD_WAIT_60', seconds:60 };
+        checked.add(String(request.channel.channelId));
+        return {fullChat:{id:request.channel.channelId},chats:[]};
+      }
+    }});
+  await f.scan(f.options);
+  assert.equal(checked.size,16);
+  await f.scan(f.options);
+  assert.equal(checked.size,48);
+  blocked=true;
+  await assert.rejects(f.scan(f.options),{code:'RESOURCE_EXHAUSTED'});
+  blocked=false;
+  checked.clear();
+  await f.scan(f.options);
+  assert.equal(checked.size,16);
+});

@@ -383,3 +383,20 @@ test('assignment waits for every current identity and retries stale or failed sn
   await service.stop();
   assert.equal(ready(), false);
 });
+
+test('database errors never allow a worker to bypass full membership publication', async t => {
+  const sessions = [{ accountName:'worker',userId:'1' }];
+  let now=0;
+  const service = createMembershipService({
+    monitor:{ connectedSessions:()=>sessions,targetAccount:()=>({ userId:'1',listMemberships:async()=>[] }) },
+    store:{ async identify() {}, async replace() { throw Object.assign(Error(),{code:'UNAVAILABLE'}); } },
+    now:()=>now,
+  });
+  t.after(()=>service.stop());
+  for (let i=0;i<2;i++) {
+    service.connected(sessions[0]);
+    await setImmediate();
+    assert.equal(service.assignmentProbes(sessions), null);
+    now+=31000;
+  }
+});

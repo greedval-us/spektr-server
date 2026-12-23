@@ -27,6 +27,11 @@ export class MembershipSync {
   #predecessor: Promise<void> | undefined;
   #state: SyncState = { phase: 'idle' };
   #changed = false;
+  #dialogFailures = 0;
+
+  get needsPeerCheck() {
+    return this.#dialogFailures >= 2 && (this.#state.phase === 'error' || this.#state.phase === 'running');
+  }
   #nextChangeAt = 0;
 
   constructor(options: SyncOptions) {
@@ -111,12 +116,18 @@ export class MembershipSync {
   }
 
   async #run() {
+    let dialogFailure = false;
     try {
       // The previous identity can still be writing under this account name.
       await this.#predecessor;
       this.#predecessor = undefined;
       const result = await this.#scan(this.#current, () => this.#state.phase === 'running' && this.#state.requested);
       if (this.#state.phase === 'stopped') return false;
+      if (typeof result === 'object') {
+        dialogFailure = true;
+        throw result.dialogError;
+      }
+      this.#dialogFailures = 0;
       if (result === 'discarded') {
         this.#after(membershipTiming.retryDelay());
         return false;
@@ -125,7 +136,10 @@ export class MembershipSync {
       if (result !== 'published' || !this.#current()) return false;
     } catch (error) {
       if (this.#state.phase !== 'stopped') {
-        this.#state = { phase: 'error', retryAt: this.#now() + membershipTiming.retryDelay(error) };
+        const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+        this.#dialogFailures = dialogFailure && (code === 'UNAVAILABLE' || code === 'DEADLINE_EXCEEDED')
+          ? this.#dialogFailures + 1 : 0;
+        this.#state = { phase: 'error', retryAt: this.#now() + membershipTiming.retryDelay(error, this.#dialogFailures) };
       }
       return false;
     }

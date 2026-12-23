@@ -20,9 +20,9 @@ export class JoinCandidates {
   readonly joinAccounts: readonly string[];
   readonly #reader: string | undefined;
 
-  constructor(eligible: readonly EligibleAccount[]) {
+  constructor(eligible: readonly EligibleAccount[], excluded = new Set<string>()) {
     this.approvalAccounts = eligible.map(a => a.accountName);
-    const readers = eligible.filter(a => !a.atCapacity && !a.restricted);
+    const readers = eligible.filter(a => !excluded.has(a.accountName) && !a.atCapacity && !a.restricted);
     const writers = readers.filter(a => a.acceptsJoins);
     this.joinAccounts = writers.filter(a => !a.paced).map(a => a.accountName);
     this.#reader = writers.length ? undefined : readers[0]?.accountName;

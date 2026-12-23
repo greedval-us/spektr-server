@@ -14,6 +14,9 @@ export const targetStatus = Object.freeze({
   removed: 'removed',
 });
 
+// This status is derived from a newer full scan and is never persisted.
+export const targetListStatus = Object.freeze({ ...targetStatus, membershipMissing: 'membership_missing' });
+
 const s = targetStatus;
 /** @type {Set<string>} */
 const joining = new Set([s.pending, s.assigned, s.joining]);
@@ -27,6 +30,6 @@ export const isCovered = status => status === s.joined || status === s.alreadyMe
 /** @param {string} status */
 export const isRemovalResult = status => status === s.removing || status === s.removeFailed || status === s.removed;
 /** @param {string} status */
-export const canRetryJoin = status => status === s.failed;
+export const canRetryJoin = status => status === s.failed || status === targetListStatus.membershipMissing;
 /** @param {string} status */
 export const canRequestRemoval = status => status !== s.removing && status !== s.removed;

@@ -22,6 +22,7 @@ export interface SharedChatAccount extends Pick<DepartureAccount, 'userId' | 'le
 export interface MembershipDirectory {
   online(fallback?: Session): Session[];
   savedAndOnline(online: Session[]): Promise<string[] | null>;
+  assignmentProbes?(online: Session[]): Session[] | null;
   ready(online: Session[], force?: boolean): boolean;
   refresh?(session: Session): void;
 }

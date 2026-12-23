@@ -37,15 +37,25 @@ export function createMembershipService({ monitor, store, detailsStore, now = Da
     sessionState(accountName, userId).notify();
   }
 
-  function isReadyForAssignment(online: SessionIdentity[], force = false) {
-    if (stopping) return false;
+  // Only the worker can replace a failed scan with an exact Telegram peer check.
+  // Imports, cleanup and all other readers still require complete snapshots.
+  function assignmentProbes(online: SessionIdentity[], force = false) {
+    if (stopping) return null;
     const current = new Map(monitor.connectedSessions().map(s => [s.accountName, s.userId]));
-    if (current.size !== online.length || online.some(s => current.get(s.accountName) !== s.userId)) return false;
+    if (current.size !== online.length || online.some(s => current.get(s.accountName) !== s.userId)) return null;
+    const probes: SessionIdentity[] = [];
     let ready = true;
-    for (const { accountName, userId } of online) {
-      if (!sessionState(accountName, userId).ensureFresh(force)) ready = false;
+    for (const session of online) {
+      const state = sessionState(session.accountName, session.userId);
+      if (state.ensureFresh(force)) continue;
+      if (state.needsPeerCheck) probes.push(session);
+      else ready = false;
     }
-    return ready;
+    return ready ? probes : null;
+  }
+
+  function isReadyForAssignment(online: SessionIdentity[], force = false) {
+    return assignmentProbes(online, force)?.length === 0;
   }
 
   async function list({ accountName, refresh = false, ...filters }: MembershipRequest) {
@@ -98,5 +108,5 @@ export function createMembershipService({ monitor, store, detailsStore, now = Da
     return state?.userId === userId ? state.status : 'offline';
   }
 
-  return { connected, changed, list, get, isReadyForAssignment, refreshAfterCleanup, forget, stop, status };
+  return { connected, changed, list, get, isReadyForAssignment, assignmentProbes, refreshAfterCleanup, forget, stop, status };
 }

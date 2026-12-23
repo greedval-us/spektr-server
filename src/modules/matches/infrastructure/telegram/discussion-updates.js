@@ -13,7 +13,10 @@ export function createDiscussionUpdates() {
   /** @type {Map<string, { hint: import('./discussion-post.ts').DiscussionPost | null, pts: number | undefined }>} */
   const posts = new Map();
   const replies = new DiscussionReplies();
+  /** @type {Set<string>} */
+  const changed = new Set();
   return {
+    changed,
     /** @param {Api.TypeMessage} post @param {number} [pts] */
     postUpdated(post, pts) {
       if (!(post instanceof Api.Message) || !post.post || !(post.peerId instanceof Api.PeerChannel)) return false;

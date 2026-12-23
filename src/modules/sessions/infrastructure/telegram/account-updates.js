@@ -5,7 +5,7 @@ import { logEvent } from '../../../../shared/logger.ts';
 import { Api, utils } from 'teleproto';
 import { EditedMessageEvent, Raw } from 'teleproto/events';
 import { MessageEvents } from './message-events.ts';
-import { unreadSchedule } from '../../../../config/telegram.js';
+import { discussionSchedule, unreadSchedule } from '../../../../config/telegram.js';
 import { IdleChecks } from '../../../matches/domain/idle-checks.ts';
 import { invalidSession } from '../../../../telegram/monitor-error.js';
 import { createDiscussionUpdates } from '../../../matches/infrastructure/telegram/discussion-updates.js';
@@ -52,6 +52,11 @@ export function createAccountUpdates({ onMessage, pressure, unreadWaits, discuss
         if (!update.message.peerId || !shouldRead() || !discussions.postUpdated(update.message, update.pts)) return;
         const id = utils.getPeerId(update.message.peerId);
         if (entry.userId && canReadChat(name, entry.userId, id) && commentsEnabled(name, entry.userId, id)) {
+          discussions.changed.add(id);
+          if (discussions.changed.size > discussionSchedule.maxPendingPostUpdates) {
+            const oldest = discussions.changed.values().next();
+            if (!oldest.done) discussions.changed.delete(oldest.value);
+          }
           entry.reader?.wake();
         }
       }, new Raw({ types: [Api.UpdateEditChannelMessage] }));
@@ -75,6 +80,7 @@ export function createAccountUpdates({ onMessage, pressure, unreadWaits, discuss
       account: name, userId, discussionStore, historyStore, health: entry.health, idleChecks,
       commentsEnabled: id => commentsEnabled(name, userId, id),
       canReadChat: chatId => canReadChat(name, userId, chatId),
+      ...(discussions && { changedDiscussions: discussions.changed }),
       getHintedPosts: discussions?.hintedPosts, rememberRestrictedThread: discussions?.rememberThread,
     });
     entry.reader = startUnreadReader({

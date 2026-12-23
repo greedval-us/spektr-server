@@ -1,6 +1,6 @@
-import type { targetStatus } from '../../../contracts/targets.js';
+import type { targetListStatus } from '../../../contracts/targets.js';
 
-export type TargetStatus = (typeof targetStatus)[keyof typeof targetStatus];
+export type TargetStatus = (typeof targetListStatus)[keyof typeof targetListStatus];
 export type Session = { accountName: string; userId: string };
 export type JoinWork = { id: string; accountName: string; previousAccount?: string | null; readOnly?: boolean };
 export type ParsedReference = { kind: 'username' | 'invite_hash'; value: string };

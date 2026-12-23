@@ -832,3 +832,121 @@ databaseTest('an offline session that joined after its last empty snapshot can o
   assert.deepEqual([(await get(invite.id)).status, (await get(invite.id)).accountName], ['pending', '']);
   assert.deepEqual(state.joins, []);
 });
+
+databaseTest('a broken dialog index allows peer-verified assignments without duplicate or uncertain joins', async pool => {
+  const { createMembershipService } = await import('../src/modules/sessions/memberships.ts');
+  const sessions = [{accountName:'alpha', userId:'11'}, {accountName:'beta', userId:'12'}];
+  const submitted = [];
+  let broken = true;
+  const monitor = {
+    connectedSessions: () => sessions,
+    targetAccount(name) {
+      return {
+        userId: name === 'alpha' ? '11' : '12',
+        async listMemberships() {
+          if (name === 'alpha' && broken) throw Object.assign(Error(), {code:'UNAVAILABLE'});
+          return [];
+        },
+        async inspect({value}) {
+          if (name === 'alpha' && value === 'unknown_peer') throw Object.assign(Error(), {code:'UNAVAILABLE'});
+          return {status: name === 'alpha' && value === 'owned_peer' ? 'joined' : 'not_joined',
+            chatId: value === 'owned_peer' ? '-71' : '-72'};
+        },
+        async join({value}) { submitted.push([name,value]); return {status:'joined',chatId:'-72'}; },
+      };
+    },
+  };
+  let now = 0;
+  const members = createMembershipService({monitor, now:()=>now, store:{
+    async identify() {}, async replace() {return true;},
+  }});
+  try {
+    for (const session of sessions) members.connected(session);
+    await flush();
+    now += 31000;
+    members.connected(sessions[0]);
+    await flush();
+    assert.equal(members.isReadyForAssignment(sessions), false);
+    const service = createTargetService({pool,monitor,isReadyForAssignment:members.isReadyForAssignment,
+      assignmentProbes:members.assignmentProbes});
+    await pool.query("INSERT INTO telegram_join_targets(target_kind,target_value) VALUES ('username','owned_peer'),('username','unknown_peer'),('username','free_peer')");
+    for (let i=0;i<3;i++) await service.processNext();
+    assert.deepEqual(submitted,[['beta','free_peer']]);
+    assert.deepEqual((await pool.query('SELECT status,account FROM telegram_join_targets ORDER BY id')).rows,
+      [{status:'already_member',account:'alpha'},{status:'pending',account:null},{status:'joined',account:'beta'}]);
+    broken=false;
+    now+=61000;
+    for (const session of sessions) members.connected(session);
+    await flush();
+    assert.equal(members.isReadyForAssignment(sessions), true);
+  } finally { await members.stop(); }
+});
+
+databaseTest('equal target counts prefer the lighter discussion workload', async pool => {
+  const {online,service,submissions} = fixture(pool);
+  online.set('alpha','11');
+  online.set('beta','12');
+  const store = createMembershipStore(pool);
+  await store.replace('alpha','11',[{chatId:'-20',title:'Channel',username:'',kind:'channel'}]);
+  await store.replace('beta','12',[{chatId:'-21',title:'Group',username:'',kind:'group'}]);
+  const queue = service();
+  await queue.add({reference:'@new_target'});
+  await queue.processNext();
+  assert.deepEqual(submissions,[['beta','new_target']]);
+});
+
+databaseTest('a newer full scan exposes missing coverage and parks detached replies until the same identity returns', async pool => {
+  const { PostgresSources } = await import('../src/modules/monitoring/postgres.ts');
+  const {online,service} = fixture(pool);
+  online.set('alpha','11');
+  const queue = service();
+  const store = createMembershipStore(pool);
+  const sources = new PostgresSources(pool);
+  await pool.query("INSERT INTO telegram_accounts(account,telegram_user_id) VALUES ('alpha',11)");
+  const before = await store.identify('alpha','11');
+  await pool.query(`INSERT INTO telegram_join_targets(account,target_kind,target_value,chat_id,status,membership_observed_at)
+    VALUES ('alpha','username','group_one',-11,'joined',clock_timestamp()),
+           ('alpha','invite_hash','private_secret',-12,'already_member',clock_timestamp());
+    INSERT INTO telegram_deferred_replies(telegram_user_id,chat_id,message_id,retry_at,last_reason)
+    VALUES (11,-13,1,now()-interval '5 days','access')`);
+  await store.replace('alpha','11',[],before);
+  assert.equal((await queue.list()).targets.find(t=>t.chatId==='-11').status,'joined');
+  await store.replace('alpha','11',[]);
+  const missing = await queue.list({status:'membership_missing'});
+  assert.equal(missing.targets.length,2);
+  assert.equal((await queue.list({status:'joined'})).targets.length,0);
+  assert.equal(await queue.processNext(),false);
+  const rows = await sources.list('',0);
+  assert.deepEqual(rows.map(r=>[r.chatId,r.accessStatus,r.dueReplies]),[
+    ['-13','detached',0],['-12','membership_missing',0],['-11','membership_missing',0]]);
+  assert.ok(!JSON.stringify(rows).includes('private_secret'));
+  assert.equal((await sources.deferred(rows[0],0)).items.length,1);
+  const retry = missing.targets.find(t=>t.chatId==='-11');
+  const reopened = await queue.retry({id:retry.id});
+  assert.equal(reopened.status,'pending');
+  assert.equal(reopened.chatId,'-11', 'a moved public name must not change the peer selected for a retry');
+  await store.replace('alpha','11',[-12,-13].map(id=>({chatId:String(id),title:'Test',username:'',kind:'group'})));
+  assert.equal((await queue.list({status:'membership_missing'})).targets.length,0);
+  assert.equal((await sources.list('',0)).find(r=>r.chatId==='-13').dueReplies,1);
+  await assert.rejects(queue.retry({id:missing.targets.find(t=>t.chatId==='-12').id}),{code:'FAILED_PRECONDITION'});
+});
+
+databaseTest('restoring a chat paces overdue access checks without a join target, preserving edits and future retries', async pool => {
+  const store = createMembershipStore(pool);
+  await pool.query(`INSERT INTO telegram_accounts(account,telegram_user_id) VALUES ('alpha',11);
+    INSERT INTO telegram_deferred_replies(telegram_user_id,chat_id,message_id,attempts,retry_at,last_reason,edited)
+    SELECT 11,-19,n,7,now()-interval '5 days','access',true FROM generate_series(1,31) n;
+    INSERT INTO telegram_deferred_replies(telegram_user_id,chat_id,message_id,attempts,retry_at,last_reason)
+    VALUES (11,-19,32,2,now()+interval '1 day','access')`);
+  const group = {chatId:'-19',title:'Returned',username:'',kind:'group'};
+  await store.replace('alpha','11',[]);
+  await store.replace('alpha','11',[group]);
+  const read = async () => (await pool.query(`SELECT count(*)::int AS n, min(attempts) AS attempts, bool_and(edited) AS edited,
+    retry_at, retry_at>now()+interval '20 hours' AS future FROM telegram_deferred_replies GROUP BY retry_at ORDER BY retry_at`)).rows;
+  const batch = await read();
+  assert.deepEqual(batch.map(r=>r.n),[12,12,7,1]);
+  assert.ok(batch.slice(0,3).every(r=>r.edited && r.attempts===7));
+  assert.equal(batch[3].future,true);
+  await store.replace('alpha','11',[group]);
+  assert.deepEqual(await read(),batch);
+});

@@ -14,6 +14,7 @@ import type { MembershipDirectory } from './ports/accounts.ts';
 interface TargetDependencies {
   pool: Pool;
   monitor: TelegramMonitor;
+  assignmentProbes?: MembershipDirectory['assignmentProbes'];
   isReadyForAssignment?: MembershipDirectory['ready'];
   listSavedSessions?: () => Promise<string[]>;
   refreshSessionMemberships?: (session: Session) => void;
@@ -23,11 +24,12 @@ interface TargetDependencies {
   onMembershipsChanged?: () => Promise<void>;
 }
 
-export function createTargetService({ pool, monitor, isReadyForAssignment = () => true, listSavedSessions,
+export function createTargetService({ pool, monitor, assignmentProbes, isReadyForAssignment = () => true, listSavedSessions,
   refreshSessionMemberships, joinAttemptIntervalSeconds, sharedChatIds = [], sharedChatRetryMs, onMembershipsChanged }: TargetDependencies) {
   const directory: MembershipDirectory = {
     online: fallback => monitor?.connectedSessions?.() ?? (fallback ? [fallback] : []),
     ready: isReadyForAssignment,
+    ...(assignmentProbes && { assignmentProbes }),
     ...(refreshSessionMemberships && { refresh: refreshSessionMemberships }),
     async savedAndOnline(online) {
       if (!listSavedSessions) return null;
@@ -48,7 +50,7 @@ export function createTargetService({ pool, monitor, isReadyForAssignment = () =
     ...(onMembershipsChanged && { onMembershipsChanged }),
     processRemoval: () => processTargetRemoval(pool, monitor),
     reconcileShared: online => reconcileSharedChat(pool, monitor, online, sharedChatIds, sharedChatRetryMs),
-    reserve: () => reserveNextTarget(pool, directory.online, directory.ready),
+    reserve: () => reserveNextTarget(pool, directory.online, directory.ready, assignmentProbes),
     join,
   });
   return { ...commands, ...createTargetQueries(repository), addBatch: batch.run, join, processNext: scheduler.processNext };

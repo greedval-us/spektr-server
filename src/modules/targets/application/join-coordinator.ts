@@ -8,7 +8,7 @@ import { inspectTarget, resolveMembership } from './join-inspection.ts';
 import { joinClaimed } from './claimed-join.ts';
 
 type Preparation = { result: TargetRow } | { inspected: Inspection };
-type Snapshot = { candidate: Session; sessions: Session[]; sessionNames: string[] | null };
+type Snapshot = { probes: Session[]; candidate: Session; sessions: Session[]; sessionNames: string[] | null };
 
 export class JoinCoordinator {
   readonly #repository: JoinRepository;
@@ -44,14 +44,20 @@ export class JoinCoordinator {
     });
   };
 
+  #probes(sessions: Session[]) {
+    if (this.#directory.assignmentProbes) return this.#directory.assignmentProbes(sessions);
+    return this.#directory.ready(sessions) ? [] : null;
+  }
+
   // Preflight can resolve the target without a submission. Only an inspected
   // peer may proceed to the final claim, which rechecks all account limits.
   async #prepare(store: LockedTarget, row: TargetRow, account: TelegramAccount,
     candidate: Session, readOnly: boolean): Promise<Preparation> {
     const sessions = this.#directory.online(candidate);
-    if (!this.#directory.ready(sessions)) return { result: row };
+    const probes = this.#probes(sessions);
+    if (!probes || probes.some(s => s.accountName === candidate.accountName)) return { result: row };
     const sessionNames = await this.#directory.savedAndOnline(sessions);
-    const cached = await store.cover(row, { sessionNames });
+    const cached = !probes.length && await store.cover(row, { sessionNames });
     if (cached) {
       const removed = await store.cancelRemovedAlias(cached, cached.chat_id);
       return { result: removed ? { ...cached, status: targetStatus.removed } : cached };
@@ -60,22 +66,23 @@ export class JoinCoordinator {
     if (row.status === targetStatus.joining && current.status === targetStatus.joined) {
       return { result: await store.confirmJoined(current.chatId) };
     }
-    const { chatId, owner } = await resolveMembership(store, row, current, this.#gateway, candidate, sessions);
+    const { chatId, owner } = await resolveMembership(store, row, current, this.#gateway, candidate, sessions, probes);
     if (await store.cancelRemovedAlias(row, chatId)) return { result: { ...row, status: targetStatus.removed } };
     const covered = await store.cover(row, { chatId, owner, sessionNames });
     if (covered || owner || readOnly) return { result: covered ?? row };
-    const deferred = await this.#defer(store, row, chatId, { candidate, sessions, sessionNames });
+    const deferred = await this.#defer(store, row, chatId, { candidate, sessions, sessionNames, probes });
     return deferred ? { result: deferred } : { inspected: { ...current, chatId } };
   }
 
   async #defer(store: LockedTarget, row: TargetRow, chatId: string,
-    { candidate, sessions, sessionNames }: Snapshot): Promise<TargetRow | null> {
+    { candidate, sessions, sessionNames, probes }: Snapshot): Promise<TargetRow | null> {
     const original = new Map(sessions.map(s => [s.accountName, s.userId]));
     const offline = (sessionNames ?? []).filter(name => !original.has(name));
     if (await store.offlineUnknown(offline, chatId)) return row;
     const latest = this.#directory.online(candidate);
-    if (latest.length !== sessions.length || latest.some(s => original.get(s.accountName) !== s.userId) ||
-        !this.#directory.ready(latest)) return row;
+    const required = this.#probes(latest);
+    if (!required || required.some(s => !probes.some(p => p.accountName === s.accountName && p.userId === s.userId))) return row;
+    if (latest.length !== sessions.length || latest.some(s => original.get(s.accountName) !== s.userId)) return row;
     const deferred = await store.defer(row, chatId, latest);
     if (deferred || !chatId) return deferred;
     // Do not resubmit a request whose original peer reservation was removed.

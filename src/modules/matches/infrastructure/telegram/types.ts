@@ -64,6 +64,7 @@ export type HistoryOptions = UpdateHooks & {
   canReadChat?(id: string): boolean;
   commentsEnabled?(id: string): boolean;
   discussionPagesPerSweep?: number;
+  changedDiscussions?: Set<string>;
 };
 
 export type Dialog = {

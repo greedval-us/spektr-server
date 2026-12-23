@@ -57,7 +57,8 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
         const health = monitor.healthFor(row.accountName, row.userId);
         const reading = row.paused || row.mode === 'off' ? 'paused' : !health ? 'offline' : !enabled ? 'no_rules' :
           health.waiting ? 'waiting' : health.stalled ? 'stale' : health.reading(row.chatId);
-        const state = reading === 'current' && row.exhausted ? 'error' :
+        const state = ['membership_missing', 'detached'].includes(row.accessStatus) ? 'unavailable' :
+          reading === 'current' && row.exhausted ? 'error' :
           reading === 'current' && row.pending ? 'retrying' : reading;
         const commentsState = row.mode === 'messages' || state === 'paused' ? 'paused' :
           health?.commentsState(row.chatId) ?? '';

@@ -20,6 +20,7 @@ export async function recoverJoinedReplies(db: PoolClient, account: string, user
     WHERE q.telegram_user_id=$2 AND q.chat_id=ANY($3::bigint[])
       AND q.last_reason<>'before_join'
       AND ((q.retry_at IS NULL AND q.attempts>=8)
+        OR (q.last_reason='access' AND q.retry_at<=now() AND q.attempts<8)
         OR (q.attempts<8 AND q.last_reason IN ('unknown','unresolved','access','missing',
           'root_missing','root_restricted','root_unverified','queued')
           AND EXISTS (SELECT 1 FROM telegram_join_targets t

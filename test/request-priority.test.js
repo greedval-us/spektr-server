@@ -560,3 +560,26 @@ test('queued dialog pages share a single backoff timer until earlier work arrive
   t.mock.timers.tick(2000);
   await Promise.all(pages);
 });
+
+test('persistent GetDialogs RPC failures slow only that method and recover after one good page', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  t.mock.method(performance, 'now', () => Date.now());
+  const schedule = scheduler()('1', new AbortController().signal);
+  const method = 'messages.GetDialogs';
+  const fail = async () => { throw { code: 500, errorMessage: 'RPC_CALL_FAIL' }; };
+  await assert.rejects(schedule(fail, undefined, method));
+  for (const delay of [2000,4000,8000,16000,32000,64000,120000]) {
+    let started = false;
+    const call = assert.rejects(schedule(() => { started = true; return fail(); }, undefined, method));
+    await nextTurn();
+    t.mock.timers.tick(delay - 1);
+    await nextTurn();
+    assert.equal(started,false);
+    assert.equal(await schedule(async () => 'ok',undefined,'contacts.ResolveUsername'),'ok');
+    t.mock.timers.tick(1);
+    await call;
+  }
+  t.mock.timers.tick(120000);
+  await schedule(async () => true,undefined,method);
+  await schedule(async () => true,undefined,method);
+});
