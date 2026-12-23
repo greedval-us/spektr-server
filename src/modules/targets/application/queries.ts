@@ -1,4 +1,4 @@
-import { targetStatus } from '../../../contracts/targets.js';
+import { targetListStatus as targetStatus } from '../../../contracts/targets.js';
 import { failure } from '../../../errors.js';
 import { requireAccountName } from '../../../request-validation.js';
 import { target } from '../domain/presentation.ts';

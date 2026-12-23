@@ -11,6 +11,12 @@ type Member = { account: string; user_id: string; chat_id: string; observed_at: 
 const eligibleIdentity = `(a.account IS NULL OR a.telegram_user_id = e.user_id)
   AND NOT EXISTS (SELECT 1 FROM telegram_accounts other WHERE other.telegram_user_id = e.user_id AND other.account <> e.account)`;
 
+// Alias t is the assigned target. An older scan or a replacement identity proves nothing.
+export const missingMembership = `t.status IN ('joined','already_member') AND t.chat_id IS NOT NULL
+  AND EXISTS (SELECT FROM telegram_membership_snapshots s JOIN telegram_accounts a USING(account,telegram_user_id)
+    WHERE s.account=t.account AND s.scan_started_at>coalesce(t.membership_observed_at,t.created_at)
+      AND NOT EXISTS (SELECT FROM telegram_memberships m WHERE m.account=t.account AND m.chat_id=t.chat_id))`;
+
 const unfinished = (status: TargetStatus) => canAttemptJoin(status) || status === targetStatus.needsInvite;
 const pendingFields = `status = CASE WHEN target_kind = 'chat_id' THEN 'needs_invite' ELSE 'pending' END,
   account = NULL, chat_id = CASE WHEN target_kind = 'chat_id' THEN chat_id END,

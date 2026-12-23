@@ -21,7 +21,7 @@ export async function reserveJoinAttempt(client: SqlConnection, userId: string, 
   return result.rowCount === 1;
 }
 
-async function lockAccounts(client: PoolClient, names: string[], ids: string[]) {
+async function lockAccounts(client: PoolClient, names: string[], ids: string[], excluded: Set<string>) {
   await client.query(`
     INSERT INTO telegram_accounts (account, telegram_user_id, accepts_joins)
     SELECT name, id, true FROM unnest($1::text[], $2::bigint[]) AS online(name, id)
@@ -36,9 +36,11 @@ async function lockAccounts(client: PoolClient, names: string[], ids: string[]) 
     LEFT JOIN telegram_join_pacing p ON p.telegram_user_id = a.telegram_user_id
     WHERE (a.join_blocked_until IS NULL OR a.join_blocked_until <= now()) AND ${clearance}
     ORDER BY (SELECT count(*) FROM telegram_join_targets t WHERE t.account = a.account
-      AND t.status IN ('assigned', 'joining', 'awaiting_approval', 'joined')), a.account
+      AND t.status IN ('assigned', 'joining', 'awaiting_approval', 'joined')) +
+      (SELECT count(*) FROM telegram_memberships m JOIN telegram_membership_snapshots s USING(account)
+        WHERE m.account=a.account AND s.telegram_user_id=a.telegram_user_id AND m.kind='channel'), a.account
     FOR UPDATE OF a`, [names, ids]);
-  return new JoinCandidates(rows);
+  return new JoinCandidates(rows, excluded);
 }
 
 async function lockDueTarget(client: PoolClient, candidates: JoinCandidates, names: string[], ready: () => boolean) {
@@ -68,7 +70,7 @@ async function lockApproval(client: PoolClient, approvalAccounts: readonly strin
 }
 
 export async function reserveNextTarget(pool: Pool, connectedSessions: () => Session[],
-  isReadyForAssignment: (sessions: Session[]) => boolean): Promise<JoinWork | null> {
+  isReadyForAssignment: (sessions: Session[]) => boolean, assignmentProbes?: (online: Session[]) => Session[] | null): Promise<JoinWork | null> {
   if (!connectedSessions().length) return null;
   return transaction(pool, async client => {
     // Serialize load calculations and assignments. Release before any Telegram I/O.
@@ -85,8 +87,10 @@ export async function reserveNextTarget(pool: Pool, connectedSessions: () => Ses
     if (deferred.rowCount && isReadyForAssignment(sessions)) {
       await reconcileReadyReimports(client, deferred.rows.map(row => row.account));
     }
-    const candidates = await lockAccounts(client, names, ids);
-    const due = await lockDueTarget(client, candidates, names, () => isReadyForAssignment(sessions));
+    const probes = assignmentProbes?.(sessions);
+    const candidates = await lockAccounts(client, names, ids, new Set(probes?.map(s => s.accountName)));
+    const due = await lockDueTarget(client, candidates, names, () =>
+      assignmentProbes ? probes != null : isReadyForAssignment(sessions));
     const work = due && candidates.assign(due);
     if (!work) return null;
     // Lease the check only. The selected reader may discover that another

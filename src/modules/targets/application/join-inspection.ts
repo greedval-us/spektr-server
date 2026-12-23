@@ -20,10 +20,11 @@ export async function inspectTarget(store: LockedTarget, row: TargetRow, account
 }
 
 export async function resolveMembership(store: LockedTarget, row: TargetRow, current: Inspection,
-  gateway: TelegramGateway, candidate: Session, sessions: Session[]): Promise<Membership> {
+  gateway: TelegramGateway, candidate: Session, sessions: Session[], probes: Session[] = []): Promise<Membership> {
   const reference = targetReference(row);
   const chatId = current.chatId || reference.chatId;
-  if (reference.kind !== 'invite_hash' || chatId) {
+  const opaque = reference.kind === 'invite_hash' && !chatId;
+  if (!opaque && (!probes.length || current.status === targetStatus.joined)) {
     return { chatId, owner: current.status === targetStatus.joined ? candidate : null };
   }
 
@@ -32,17 +33,29 @@ export async function resolveMembership(store: LockedTarget, row: TargetRow, cur
     const account = gateway.account(session.accountName, store.signal);
     if (account.userId !== session.userId) throw failure('ABORTED');
   }
-  let resolved;
+  let resolved: Membership = { chatId, owner: null };
   try {
-    resolved = await gateway.discoverOwner(reference, candidate, sessions, store.signal, {
-      canInspect: session => store.mayInspect(session),
-      onRateLimit: async (session, error) => {
-        await lockOwner(session);
-        await store.noteLimit(session, error);
-      },
-    });
+    async function inspect(others: Session[]) {
+      return gateway.discoverOwner(reference, candidate, others, store.signal, {
+        canInspect: session => store.mayInspect(session),
+        onRateLimit: async (session, error) => {
+          await lockOwner(session);
+          await store.noteLimit(session, error);
+        },
+      });
+    }
+    if (opaque) resolved = await inspect(sessions);
+    // A broken GetDialogs must never be interpreted as an empty membership list.
+    // Verify every missing snapshot using the original reference under the inspection lock.
+    for (const session of probes) {
+      if (resolved.owner) break;
+      if (!resolved.chatId) throw failure('UNAVAILABLE');
+      const check = await inspect([session]);
+      if (check.chatId !== resolved.chatId) throw failure('UNAVAILABLE');
+      if (check.owner) resolved = check;
+    }
   } catch (error) {
-    if (isOperationError(error) && error.code === 'UNAVAILABLE') await store.recordError(row, error);
+    if (!probes.length && isOperationError(error) && error.code === 'UNAVAILABLE') await store.recordError(row, error);
     throw error;
   }
   if (resolved.owner) await lockOwner(resolved.owner);

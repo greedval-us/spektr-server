@@ -9,8 +9,10 @@ export class DialogBackoff {
   readyAt = () => this.#until;
 
   failure(error: unknown) {
-    if (!transientReason(error)) return;
-    this.#delay = Math.min(policy.maxMs, this.#delay * 2 || policy.initialMs);
+    const reason = transientReason(error);
+    if (!reason) return;
+    const limit = reason === 'RPC_CALL_FAIL' ? policy.rpcFailureMaxMs : policy.maxMs;
+    this.#delay = Math.min(limit, this.#delay * 2 || policy.initialMs);
     this.#until = performance.now() + this.#delay;
   }
 

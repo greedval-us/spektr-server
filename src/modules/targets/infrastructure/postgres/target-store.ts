@@ -1,7 +1,8 @@
 import type { Pool } from 'pg';
 import type { JoinWork, ParsedReference, TargetRow } from '../../domain/target.ts';
 import type { LockedTarget, Page, Scope } from '../../ports/repository.ts';
-import { targetStatus, canRetryJoin } from '../../../../contracts/targets.js';
+import { missingMembership } from './target-coverage.ts';
+import { targetStatus, canRetryJoin, isCovered } from '../../../../contracts/targets.js';
 import { lockKeys } from '../../../../db/lock-keys.js';
 import { telegramPages } from '../../../../config/telegram.js';
 import { failure } from '../../../../errors.js';
@@ -61,7 +62,9 @@ export async function readTargetPage(pool: Pool, request: Page, scope?: Scope) {
   const removals = filter ? '' : `UNION ALL SELECT ${columns}, 0, NULL::timestamptz FROM telegram_target_removals
     WHERE status <> 'removed' AND ($1::bigint IS NULL OR id < $1)`;
   const source = `
-    SELECT ${columns}, join_failures,next_join_at FROM telegram_join_targets WHERE ($1::bigint IS NULL OR id < $1)
+    SELECT id,target_kind,target_value,chat_id,title,
+      CASE WHEN ${missingMembership} THEN 'membership_missing' ELSE status END AS status,
+      account,failure_reason,join_failures,next_join_at FROM telegram_join_targets t WHERE ($1::bigint IS NULL OR id < $1)
       AND (status <> 'left' OR account IS NOT NULL) ${filter} ${removals}`;
   const values = scope ? [cursor, size + 1, accountName] : [cursor, size + 1];
   const conditions = [];
@@ -110,6 +113,16 @@ export function retryFailedTarget(pool: Pool, id: string) {
   return transaction(pool, async client => {
     const { rows: [row] } = await client.query<TargetRow>('SELECT * FROM telegram_join_targets WHERE id = $1 FOR UPDATE', [id]);
     if (!row) throw failure('NOT_FOUND');
+    if (isCovered(row.status)) {
+      // Retain the peer ID. A public handle can move between the last scan and a manual retry.
+      const { rows: [reopened] } = await client.query<TargetRow>(`UPDATE telegram_join_targets t
+        SET status=CASE WHEN target_kind='chat_id' THEN 'needs_invite' ELSE 'pending' END,
+          account=NULL, membership_observed_at=NULL, next_join_at=now(), join_failures=0,
+          failure_reason=NULL, recheck_membership=false, approval_requested_at=NULL, approval_alias=false
+        WHERE t.id=$1 AND ${missingMembership} RETURNING t.*`, [id]);
+      if (!reopened) throw failure('FAILED_PRECONDITION');
+      return reopened;
+    }
     if (!canRetryJoin(row.status)) throw failure('FAILED_PRECONDITION');
     // A previous denial or ambiguous submission stays with its account. The worker
     // checks both membership and Telegram's account limits before trying again.
