@@ -223,6 +223,21 @@ test('pages captures once, searches sources and snapshots literally and returns 
     assert.deepEqual((await feed.list()).collections, ['Archive', 'New']);
     await pool.query(`UPDATE captured_messages SET message_details = '{"protectedContent":true}' WHERE account='secondary'`);
     assert.deepEqual((await feed.list()).collections, ['Archive']);
+    const snapshot = await feed.list({ knownCollectionsVersion: '' });
+    await catalog.saveCollection({ name: 'New' });
+    const created = await feed.list({ knownCollectionsVersion: snapshot.collectionsVersion, collections: ['New'] });
+    assert.deepEqual(created.items, []);
+    assert.deepEqual(created.collections, ['Archive', 'New']);
+    assert.notEqual(created.collectionsVersion, snapshot.collectionsVersion);
+    const [collection] = (await catalog.listRules()).collections;
+    await catalog.saveCollection({ ...collection, name: 'Archive' });
+    const renamed = await feed.list({ knownCollectionsVersion: created.collectionsVersion });
+    assert.deepEqual(renamed.collections, ['Archive']);
+    assert.equal(renamed.collectionsVersion, snapshot.collectionsVersion);
+    const [updated] = (await catalog.listRules()).collections;
+    await catalog.deleteCollection(updated);
+    assert.deepEqual((await feed.list({ knownCollectionsVersion: renamed.collectionsVersion })).collections, []);
+    assert.deepEqual((await feed.list()).collections, ['Archive']);
     assert.deepEqual((await feed.list({ search: 'source note' })).items, []);
     await saveMatches(pool, { ...message, messageId: '12', text: 'path\\100%_done' },
       [{ ...phrase, value: 'unique-term', comment: 'Alpha\\Omega' }]);
