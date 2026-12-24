@@ -1,3 +1,4 @@
+import type { Allocation, Demand, Workload } from '../../domain/assignment-plan.ts';
 import type { Pool, PoolClient } from 'pg';
 import type { SqlConnection } from '../../../../db/session-locks.ts';
 import type { Session, JoinWork } from '../../domain/target.ts';
@@ -21,13 +22,28 @@ export async function reserveJoinAttempt(client: SqlConnection, userId: string, 
   return result.rowCount === 1;
 }
 
-async function lockAccounts(client: PoolClient, names: string[], ids: string[], excluded: Set<string>) {
+export type Planning = {
+  workload(name: string, userId: string): Workload | undefined;
+  publish(name: string, userId: string, allocation: Allocation): void;
+};
+
+async function lockAccounts(client: PoolClient, names: string[], ids: string[], excluded: Set<string>, planning?: Planning) {
   await client.query(`
     INSERT INTO telegram_accounts (account, telegram_user_id, accepts_joins)
     SELECT name, id, true FROM unnest($1::text[], $2::bigint[]) AS online(name, id)
     ON CONFLICT DO NOTHING`, [names, ids]);
   const { rows } = await client.query<EligibleAccount>(`
     SELECT a.account AS "accountName", a.accepts_joins AS "acceptsJoins", a.join_capacity_reached AS "atCapacity",
+      (SELECT count(*)::int FROM (
+        SELECT m.chat_id FROM telegram_memberships m JOIN telegram_membership_snapshots s USING(account)
+          WHERE m.account=a.account AND s.telegram_user_id=a.telegram_user_id
+        UNION SELECT t.chat_id FROM telegram_join_targets t
+          WHERE t.account=a.account AND t.status IN ('joined','already_member') AND t.chat_id IS NOT NULL
+      ) owned) AS groups,
+      (SELECT count(*)::int FROM telegram_memberships m JOIN telegram_membership_snapshots s USING(account)
+        WHERE m.account=a.account AND s.telegram_user_id=a.telegram_user_id AND m.kind='channel') AS channels,
+      (SELECT count(*)::int FROM telegram_join_targets t WHERE t.account=a.account
+        AND t.status IN ('assigned','joining','awaiting_approval')) AS waiting,
       coalesce(p.next_attempt_at > now(), false) AS paced,
       EXISTS (SELECT 1 FROM telegram_account_restrictions r WHERE r.telegram_user_id = a.telegram_user_id) AS restricted
     FROM telegram_accounts a
@@ -35,12 +51,26 @@ async function lockAccounts(client: PoolClient, names: string[], ids: string[], 
       ON a.account = online.name AND a.telegram_user_id = online.id
     LEFT JOIN telegram_join_pacing p ON p.telegram_user_id = a.telegram_user_id
     WHERE (a.join_blocked_until IS NULL OR a.join_blocked_until <= now()) AND ${clearance}
-    ORDER BY (SELECT count(*) FROM telegram_join_targets t WHERE t.account = a.account
-      AND t.status IN ('assigned', 'joining', 'awaiting_approval', 'joined')) +
-      (SELECT count(*) FROM telegram_memberships m JOIN telegram_membership_snapshots s USING(account)
-        WHERE m.account=a.account AND s.telegram_user_id=a.telegram_user_id AND m.kind='channel'), a.account
+    ORDER BY a.account
     FOR UPDATE OF a`, [names, ids]);
-  return new JoinCandidates(rows, excluded);
+  const { rows: [demand] } = await client.query<Demand>(`
+    SELECT count(*)::int AS pending,
+      coalesce(extract(epoch FROM now() - greatest(min(next_join_at),
+        (SELECT max(assigned_from_queue_at) FROM telegram_join_targets)))::int,0) AS "oldestSeconds"
+    FROM telegram_join_targets WHERE status='pending' AND next_join_at <= now()`);
+  const identities = new Map(names.map((name,i) => [name,ids[i]!]));
+  for (const row of rows) {
+    const load = planning?.workload(row.accountName, identities.get(row.accountName)!);
+    if (load) row.workload = load;
+  }
+  const candidates = new JoinCandidates(rows, excluded, demand);
+  const byName = new Map(rows.map(row => [row.accountName,row]));
+  for (const [name,id] of identities) {
+    const row = byName.get(name);
+    const reason = excluded.has(name) ? 'syncing' : !row || row.atCapacity || row.restricted ? 'restricted' : 'paused';
+    planning?.publish(name,id,candidates.plan.allocations.get(name) ?? {load:0,planned:0,reason});
+  }
+  return candidates;
 }
 
 async function lockDueTarget(client: PoolClient, candidates: JoinCandidates, names: string[], ready: () => boolean) {
@@ -52,11 +82,11 @@ async function lockDueTarget(client: PoolClient, candidates: JoinCandidates, nam
     SELECT t.id, t.account, t.status FROM telegram_join_targets t LEFT JOIN telegram_accounts a ON a.account = t.account
     WHERE t.next_join_at <= now() AND ((t.status = 'awaiting_approval' AND t.account = ANY($3::text[]))
       OR (t.status IN ('pending', 'assigned', 'joining') AND (
-      t.status = 'pending' OR t.account = ANY($1::text[]) OR (
-        t.status = 'assigned' AND (NOT a.accepts_joins OR NOT (t.account = ANY($2::text[])))
+      (t.status = 'pending' AND $4) OR t.account = ANY($1::text[]) OR (
+        t.status = 'assigned' AND $4 AND (NOT a.accepts_joins OR NOT (t.account = ANY($2::text[])))
         AND NOT a.join_capacity_reached AND (a.join_blocked_until IS NULL OR a.join_blocked_until <= now())
       )
-    ))) ORDER BY t.next_join_at, t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED`, [joinAccounts, names, approvalAccounts]);
+    ))) ORDER BY t.next_join_at, t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED`, [joinAccounts, names, approvalAccounts, candidates.canAssignPending]);
   if (!due || due.status === targetStatus.awaitingApproval || ready()) return due;
   return lockApproval(client, approvalAccounts);
 }
@@ -70,7 +100,7 @@ async function lockApproval(client: PoolClient, approvalAccounts: readonly strin
 }
 
 export async function reserveNextTarget(pool: Pool, connectedSessions: () => Session[],
-  isReadyForAssignment: (sessions: Session[]) => boolean, assignmentProbes?: (online: Session[]) => Session[] | null): Promise<JoinWork | null> {
+  isReadyForAssignment: (sessions: Session[]) => boolean, assignmentProbes?: (online: Session[]) => Session[] | null, planning?: Planning): Promise<JoinWork | null> {
   if (!connectedSessions().length) return null;
   return transaction(pool, async client => {
     // Serialize load calculations and assignments. Release before any Telegram I/O.
@@ -88,7 +118,7 @@ export async function reserveNextTarget(pool: Pool, connectedSessions: () => Ses
       await reconcileReadyReimports(client, deferred.rows.map(row => row.account));
     }
     const probes = assignmentProbes?.(sessions);
-    const candidates = await lockAccounts(client, names, ids, new Set(probes?.map(s => s.accountName)));
+    const candidates = await lockAccounts(client, names, ids, new Set(probes?.map(s => s.accountName)), planning);
     const due = await lockDueTarget(client, candidates, names, () =>
       assignmentProbes ? probes != null : isReadyForAssignment(sessions));
     const work = due && candidates.assign(due);

@@ -61,6 +61,7 @@ function fixture(history, intercept) {
     processMessage: async (message, origin) => saved.push({ id: message.id, sender: message.sender?.firstName, origin }),
     store: {
       open: async k => { assert.deepEqual(k, key); return { ...state }; },
+      saveRecent: async (k, recent) => { assert.deepEqual(k, key); state.recent = recent; },
       advance: async ({ cursor, ...k }) => { assert.deepEqual(k, key); assert.ok(cursor > state.cursor); state.cursor = cursor; },
     },
   };
@@ -79,8 +80,9 @@ test('recent comments arrive before a multi-page gap closes and cannot move the 
   const { progress } = options.sweep;
   assert.equal(await f.scan(options), true);
   assert.equal(f.state.cursor, 199);
-  assert.equal(f.saved.length, 200);
-  assert.equal(f.saved.at(-1).id, 450);
+  assert.equal(f.saved.length, 351);
+  assert.equal(f.saved[199].id, 450);
+  assert.equal(new Set(f.saved.map(m=>m.id)).size,351);
   assert.equal(progress.report(key.channelId).lagSeconds, 251 * 60);
   assert.equal(progress.allowance(key.channelId), 16);
   assert.equal(await f.scan(options), true);
@@ -135,7 +137,8 @@ test('a recent-only checkpoint never acknowledges history and expires the cached
   options.sweep.progress.history(key.channelId, key.groupId, 199, 199, true);
   await f.scan({ ...options, recentOnly: true });
   assert.equal(f.state.cursor, 199);
-  assert.deepEqual(f.saved.map(m => m.id), Array.from({length: 100}, (_, i) => 350 + i));
+  assert.deepEqual(f.saved.slice(0,100).map(m => m.id), Array.from({length: 100}, (_, i) => 350 + i));
+  assert.deepEqual(f.saved.map(m=>m.id).sort((a,b)=>a-b), Array.from({length:250},(_,i)=>200+i));
   assert.equal(options.sweep.progress.report(key.channelId).lagSeconds, 250);
   options.sweep.links.get(key.channelId).expires = 0;
   await f.scan(options);
@@ -162,7 +165,7 @@ test('the recent window and repeated pages enforce protection and the linked gro
     ...Array.from({length: 350}, (_, i) => reply(100 + i, 100 + i, i % 2 ? 5 : 6))]);
   const options = managed();
   await f.scan(options);
-  assert.equal(f.saved.length, 100);
+  assert.equal(f.saved.length, 175);
   assert.ok(f.saved.every(m => m.id % 2 === 1));
   const calls = f.calls.length;
   let active = true;
@@ -363,4 +366,77 @@ test('a late verification failure cannot replay an earlier comment on the next s
   await f.scan(options);
   assert.deepEqual(f.saved.map(m => m.id), [100, 101]);
   assert.equal(f.state.cursor, 101);
+});
+
+test('stale linked history seeks again, preserving every reply in the first monitored second', async () => {
+  for (const initial of [0, 12]) {
+    let seeks = 0;
+    const old = Array.from({length: 800}, (_, i) => msg(10 + i, 80));
+    const f = fixture([root(5,15), ...old, reply(811,100,5), reply(815,100,5), reply(820,101,5)], rpc => {
+      if (rpc instanceof Api.messages.GetHistory && rpc.offsetDate && ++seeks === 1 && !initial)
+        return new Api.messages.Messages({messages:[],chats:[channel,group],users:[user]});
+    });
+    f.state.cursor = initial;
+    await f.scan(managed());
+    assert.equal(f.state.cursor,820);
+    assert.deepEqual(f.saved.map(x=>x.id),[811,815,820]);
+  }
+});
+
+test('a burst of 250 comments is complete before the old backlog drains', async () => {
+  const f = fixture([root(5,15), ...Array.from({length: 1250}, (_,i)=>reply(100+i,100+i,5))]);
+  const options = managed();
+  f.state.cursor = 100;
+  options.sweep.progress.history(key.channelId,key.groupId,100,100,true);
+  options.sweep.progress.recent(key.channelId,key.groupId,1099,1099);
+  options.sweep.progress.due = () => true;
+  await f.scan(options);
+  assert.equal(f.state.cursor,200);
+  const fresh = f.saved.filter(x=>x.id>=1100);
+  assert.equal(new Set(fresh.map(x=>x.id)).size,250);
+});
+
+test('resume a burst larger than the page budget while the head continues moving', async () => {
+  const history = [root(5,15),...Array.from({length:1450},(_,i)=>reply(100+i,100+i,5))];
+  const f = fixture(history);
+  f.state.cursor = 100;
+  f.state.recent = {floor:800,top:800,before:0};
+  for(let i=0;i<7;i++) {
+    const o = managed();
+    o.sweep.progress.history(key.channelId,key.groupId,f.state.cursor,100,true);
+    await f.scan({...o,recentOnly:true});
+    if(i===0) assert.ok(f.state.recent.before>800);
+    if(i<3) history.push(reply(1550+i,1550+i,5));
+    assert.equal(f.state.cursor,100);
+  }
+  assert.equal(f.state.recent.before,0);
+  assert.equal(f.state.recent.floor,1552);
+  assert.equal(new Set(f.saved.map(m=>m.id)).size,752);
+});
+
+test('a failed reverse continuation never acknowledges its gap', async () => {
+  const history = [root(5,15),...Array.from({length:700},(_,i)=>reply(100+i,100+i,5))];
+  const f = fixture(history);
+  f.state.cursor = 100;
+  const old = f.state.recent = {floor:550, top:550, before:0};
+  const o = managed();
+  o.sweep.progress.history(key.channelId,key.groupId,100,100,true);
+  await assert.rejects(f.scan({...o,recentOnly:true,processMessage:async m=>{
+    if(m.id===643) throw Error('write interrupted');
+  }}),/write interrupted/);
+  assert.deepEqual(f.state.recent,old);
+  const next = managed();
+  next.sweep.progress.history(key.channelId,key.groupId,100,100,true);
+  await f.scan({...next,recentOnly:true});
+  assert.equal(new Set(f.saved.map(m=>m.id)).size,249);
+});
+
+test('the first fast sample after a restart reads all 250 recent replies even with an old cursor',async()=>{
+  const f=fixture([root(5,15), ...Array.from({length:1250},(_,i)=>reply(i+100,i+100,5))]);
+  f.state.cursor=100;
+  await f.scan(managed());
+  const ids=new Set(f.saved.map(m=>m.id));
+  for (let id=1100;id<=1349;id++) assert.ok(ids.has(id),'missing '+id);
+  assert.equal(f.state.cursor,200);
+  assert.ok(f.state.recent.before>f.state.cursor);
 });

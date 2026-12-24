@@ -1,3 +1,4 @@
+import { telegramRequestSchedule } from '../config/telegram.js';
 import type { TelegramMonitor } from '../telegram/types.ts';
 import type { SessionSupervisor } from '../modules/sessions/application/session-supervisor.ts';
 import type { SessionStatus } from '../modules/sessions/ports/accounts.ts';
@@ -38,5 +39,12 @@ export function sessionStatus({ supervisor, monitor, hasRules, membershipState }
     return { ...row, readingState };
   }
 
-  return { session, target, reading };
+  function page<T extends SessionStatus>(items: T[]) {
+    const rows = items.map(session);
+    const requests = rows.reduce((sum, row) => sum + ('rpcActivity' in row ? row.rpcActivity?.hour ?? 0 : 0), 0);
+    const schedulerUsagePercent = Math.round(requests * telegramRequestSchedule.globalGapMs / 36000);
+    return rows.map(row => row.connected ? { ...row, schedulerUsagePercent } : row);
+  }
+
+  return { session, target, reading, page };
 }

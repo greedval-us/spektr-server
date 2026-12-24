@@ -950,3 +950,21 @@ databaseTest('restoring a chat paces overdue access checks without a join target
   await store.replace('alpha','11',[group]);
   assert.deepEqual(await read(),batch);
 });
+
+databaseTest('a paced newcomer keeps its quota and a newly synced identity can join immediately',async pool=>{
+  const {online,service,submissions}=fixture(pool,{joinAttemptIntervalSeconds:4500});
+  online.set('old','101');
+  online.set('new','102');
+  const queue=service();
+  await pool.query(`INSERT INTO telegram_accounts(account,telegram_user_id,accepts_joins)
+    VALUES ('old',101,true),('new',102,true);
+    INSERT INTO telegram_join_targets(target_kind,target_value,account,chat_id,status)
+    SELECT 'username','covered_'||i,'old',-2000-i,'joined' FROM generate_series(1,40) AS i;`);
+  await queue.add({reference:'@first_new'});
+  await queue.add({reference:'@second_new'});
+  assert.equal(await queue.processNext(),true);
+  assert.equal(await queue.processNext(),false);
+  online.set('later','103');
+  assert.equal(await queue.processNext(),true);
+  assert.deepEqual(submissions,[['new','first_new'],['later','second_new']]);
+});

@@ -60,19 +60,21 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
         const state = ['membership_missing', 'detached'].includes(row.accessStatus) ? 'unavailable' :
           reading === 'current' && row.exhausted ? 'error' :
           reading === 'current' && row.pending ? 'retrying' : reading;
+        const sample = health?.discussions?.report(row.chatId);
+        const phase = health?.commentsState(row.chatId) ?? '';
         const commentsState = row.mode === 'messages' || state === 'paused' ? 'paused' :
-          health?.commentsState(row.chatId) ?? (health?.discussions?.behind(row.chatId) ? 'lagging' : '');
+          ['unavailable','error','paused'].includes(phase) ? phase :
+          sample?.behind ? sample.stalled ? 'stalled' : sample.recentCheckedAt ? 'recovering' : 'lagging' : phase;
         const historyLagSeconds = ['current', 'checking', 'lagging', 'retrying'].includes(state)
           ? health?.historyLag?.(row.chatId) : undefined;
         if (state !== 'paused' && (!['current', 'visitor'].includes(state) || row.conflict || row.exhausted || row.pending ||
           (commentsState && commentsState !== 'paused' && commentsState !== 'current'))) incomplete++;
         pending += row.pending;
         exhausted += row.exhausted;
-        if (historyLagSeconds || ['lagging','stale'].includes(state) || commentsState === 'lagging') delayed++;
+        if (historyLagSeconds || ['lagging','stale'].includes(state) || ['lagging','stalled','recovering'].includes(commentsState)) delayed++;
         if (state === 'error' || commentsState === 'error') errors++;
         if (index >= offset && index < offset + sourcePageSize) {
-          const sample = health?.discussions?.report(row.chatId);
-          const discussion = commentsState === 'current' || (commentsState === 'lagging' && sample?.behind)
+          const discussion = commentsState === 'current' || (['recovering','lagging','stalled'].includes(commentsState) && sample?.behind)
             ? sample : undefined;
           sources.push({ ...row, state, commentsState, checkedAt: health?.checkedAt(row.chatId) ?? '',
             ...(historyLagSeconds !== undefined && { historyLagSeconds }),

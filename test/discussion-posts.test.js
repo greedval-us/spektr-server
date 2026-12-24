@@ -130,3 +130,29 @@ test('one batched cursor read covers hints and both windows, and a busy recent t
   assert.equal(loads[0].length, 17);
   assert.deepEqual(rotations, [52]);
 });
+
+test('restricted timeline fallback recovers a stale thread without skipping the boundary second', async () => {
+  const saved = [];
+  let cursor = 3;
+  const entry = post(7);
+  entry.replies.maxId = 803;
+  const options = { channel, groupId, userId: '77', monitoringStartedAt: 100, localProgress: true,
+    isActive: () => true, request: run => run(),
+    store: {
+      open: async () => ({ startedAt: 100, cursor: 0, offsetId: 0 }),
+      threadCursors: async () => new Map([[7,cursor]]),
+      advanceThread: async row => { cursor = row.cursor; },
+    },
+    client: { getMessages: async (_peer, query) => {
+      if (!query.replyTo) return [entry];
+      if (query.offsetDate) return [comment(800,99)];
+      return query.minId === 800 ? [comment(801,100),comment(802,100),comment(803,101)] :
+        Array.from({length:100},(_,i)=>comment(i+4,80));
+    } },
+    invoke: async () => ({ messages:[comment(1,35)], chats:[group] }),
+    processMessage: async m => saved.push(m.id),
+  };
+  await scanDiscussionPosts(options);
+  assert.deepEqual(saved,[801,802,803]);
+  assert.equal(cursor,803);
+});

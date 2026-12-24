@@ -30,6 +30,7 @@ const catalog = {
   'telegram.journal.failed': ['warn', 'Не удалось записать ошибку Telegram API в PostgreSQL.'],
   'telegram.wait.failed': ['warn', 'Не удалось сохранить паузу Telegram. Повторим запись при следующем запросе.'],
   'telegram.limit.failed': ['warn', 'Не удалось сохранить ограничение Telegram. Сервер повторит запись при следующем запросе.'],
+  'telegram.discussion.seek.unresolved': ['warn', 'Не удалось подтвердить границу мониторинга обсуждения. Продолжим с проверенной страницы.'],
   'telegram.unread.wait.failed': ['warn', 'Не удалось сохранить срок паузы Telegram для чтения.'],
   'telegram.unread.scan.failed': ['warn', 'Не удалось завершить проверку непрочитанных сообщений для {account}.', 'scan'],
 } as const satisfies Record<string, Definition>;

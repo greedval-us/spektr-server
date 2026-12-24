@@ -1171,7 +1171,7 @@ test('51 discussions: recover a busy linked group, sample the head and keep rota
   assert.equal(f.calls.filter(r => r instanceof Api.channels.GetMessages).length, 1);
   await sweep();
   assert.equal(cursor, 2500);
-  assert.equal(checked.size, 31);
+  assert.equal(checked.size, 47);
   assert.equal(health.discussions.report(utils.getPeerId(hot)).lagSeconds, 0);
   assert.equal(new Set(f.saved.map(([, id]) => id)).size, 2401);
   assert.equal(f.reads.length, 0);
@@ -1230,4 +1230,48 @@ test('a light sweep with a large backlog expands rotation and a Telegram wait re
   checked.clear();
   await f.scan(f.options);
   assert.equal(checked.size,16);
+});
+
+test('only a verified unchanged member pair reuses the discussion link across passes',async()=>{
+  const feed=new Api.Channel({id:751n,accessHash:9n,broadcast:true,hasLink:true,date:1});
+  const linked=new Api.Channel({id:752n,accessHash:10n,megagroup:true,date:1});
+  const rows=[row(feed,30,30),row(linked,20,20)];
+  let calls=0;
+  const f=fixture({rows,chats:[feed,linked],messages:[],scanOptions:{discussionStore:{
+    open:async()=>({startedAt:10,cursor:20})},health:new SessionHealth(900000),
+    idleChecks:{begin(){},skip(){return false},empty(){}}
+  },intercept(request){
+    if(request instanceof Api.channels.GetFullChannel){
+      calls++;return {fullChat:{id:feed.id,linkedChatId:linked.id},chats:[feed,linked]};
+    }
+  }});
+  await f.scan(f.options);
+  await f.scan(f.options);
+  assert.equal(calls,1);
+  rows[1].pts=40;
+  await f.scan(f.options);
+  assert.equal(calls,2);
+});
+
+test('a foreign date anchor cannot skip the first monitored second, even across a write failure and restart', async () => {
+  const { cursors, scanOptions } = durable(1000);
+  const id = utils.getPeerId(channel);
+  const messages = Array.from({length: 402}, (_, i) => msg(channel, 2*i+7, i < 20 ? 999 : 1000 + Math.floor((i-20)/90)));
+  const seen = new Set();
+  const run = async fail => {
+    const f = fixture({ scanOptions, rows:[row(channel,0,809)], chats:[channel], messages,
+      intercept(request) {
+        if (request instanceof Api.messages.GetHistory && request.offsetDate)
+          return new Api.messages.Messages({ messages:[msg(group,799,999)], chats:[group], users:[] });
+      } });
+    await f.scan({...f.options, processMessage:async m=>{
+      if (fail && m.id===449) throw Error('write interrupted');
+      seen.add(m.id);
+    }});
+  };
+  await assert.rejects(run(true));
+  assert.ok(cursors.get(id+':0') < 449);
+  await run(false);
+  assert.deepEqual([...seen],Array.from({length:382},(_,i)=>47+2*i));
+  assert.equal(cursors.get(id+':0'),809);
 });

@@ -82,6 +82,10 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
     onSynchronized: () => worker.wake(),
   });
   const targets = createTargetService({
+    planning: {
+      workload: (name, id) => monitor.healthFor(name, id)?.workload(),
+      publish: (name, id, allocation) => monitor.healthFor(name, id)?.allocation(allocation),
+    },
     joinAttemptIntervalSeconds: joinInterval,
     sharedChatIds, sharedChatRetryMs,
     onMembershipsChanged: capture.refresh,
@@ -110,7 +114,7 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
     }, pressure),
     async listSessions() {
       const page = await listSessions();
-      return { sessions: page.sessions.map(status.session) };
+      return { sessions: status.page(page.sessions) };
     },
     listSessionErrors,
     ruleCatalog: createRuleCatalog(pool, collector.rulesChanged),

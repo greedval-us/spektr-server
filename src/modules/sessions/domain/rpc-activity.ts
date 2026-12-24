@@ -1,11 +1,13 @@
+import { RollingVolume } from './rolling-volume.ts';
+
 type Counts = { method: string; requests: number; floodWaits: number };
-export type RequestPriority = 'interactive' | 'live' | 'background' | 'retry';
+export type RequestPriority = 'interactive' | 'live' | 'background' | 'recovery' | 'retry';
 
 // Per connection. Keep only method names and counters, never RPC arguments or responses.
 export class RpcActivity {
   pacing?: () => { accountGapMs: number; recovering: boolean };
   #now: () => number;
-  #minutes = new Map<number, number>();
+  readonly #volume = new RollingVolume();
   #methods = new Map<string, Counts>();
   #queued = 0;
   #dispatched = 0;
@@ -30,12 +32,11 @@ export class RpcActivity {
         this.#queued--;
         const started = this.#now();
         // A queued read may be promoted or lose subscribers before dispatch.
-        this.#usage[method === 'updates.GetState' ? 'probes' : workload?.() ?? 'background']++;
+        const kind = method === 'updates.GetState' ? 'probes' : workload?.() ?? 'background';
+        this.#usage[kind === 'recovery' ? 'background' : kind]++;
         this.#queueMs += Math.max(0, started - queuedAt);
         this.#dispatched++;
-        const minute = Math.floor(started / 60000);
-        this.#minutes.set(minute, (this.#minutes.get(minute) ?? 0) + 1);
-        if (this.#minutes.size > 1440) this.#expire(minute);
+        this.#volume.add(started);
         const counts = this.#methods.get(method) ?? { method, requests: 0, floodWaits: 0 };
         counts.requests++;
         this.#methods.set(method, counts);
@@ -56,21 +57,8 @@ export class RpcActivity {
     this.#waits++;
   }
 
-  #expire(current: number) {
-    for (const minute of this.#minutes.keys()) {
-      if (minute <= current - 1440 || minute > current) this.#minutes.delete(minute);
-    }
-  }
-
   summary() {
-    const current = Math.floor(this.#now() / 60000);
-    this.#expire(current);
-    let hour = 0, day = 0;
-    for (const [minute, count] of this.#minutes) {
-      if (minute > current - 60) hour += count;
-      day += count;
-    }
-    return { queued: this.#queued, minute: this.#minutes.get(current) ?? 0, hour, day, ...this.pacing?.(),
+    return { queued: this.#queued, ...this.#volume.totals(this.#now()), ...this.pacing?.(),
       usage: { ...this.#usage, averageQueueMs: Math.round(this.#queueMs / Math.max(1, this.#dispatched)) },
       averageMs: Math.round(this.#elapsed / Math.max(1, this.#finished)), floodWaits: this.#waits,
       methods: Array.from(this.#methods.values(), counts => ({ ...counts })).sort((a, b) => b.requests - a.requests) };

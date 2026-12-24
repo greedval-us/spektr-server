@@ -81,7 +81,8 @@ export function startUnreadReader({ accountName = '', userId, waits, scan, healt
         retry.reset();
         health?.finish();
         if (health?.hasBacklog) wakeRequested = true;
-        earliest = Date.now() + schedule.minimumSweepGapMs;
+        const fresh = health?.discussions?.nextCheckMs();
+        earliest = Date.now() + Math.min(schedule.minimumSweepGapMs, fresh ?? Infinity);
       } else {
         health?.fail();
         earliest = Date.now() + schedule.retryMs;

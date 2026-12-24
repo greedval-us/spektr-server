@@ -24,7 +24,8 @@ function historyQueries(chat, peer, { client, request }) {
     /** @param {number} since */
     async before(since) {
       const [prior] = await request(() => client.getMessages(peer, { offsetDate: since, limit: 1, ...topic }), method);
-      return prior && prior.date < since ? prior.id : 0;
+      return prior?.peerId && utils.getPeerId(prior.peerId) === utils.getPeerId(peer) &&
+        prior.date > 0 && prior.date < since ? prior.id : 0;
     },
     page: () => request(() => client.getMessages(peer, {
       reverse: true, minId: chat.cursor, limit: unreadSchedule.pageSize, ...end, ...topic,

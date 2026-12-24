@@ -74,14 +74,16 @@ export async function processGroupPage(options, context) {
     cursor = message.id;
   }
 
+  let latestCommentDate;
   for (const { message, origin } of verified) {
     if (!isActive()) return;
     if (protectedChat || origin.protectedSource || protectedPosts.has(Number(origin.postId))) {
       rememberRestrictedThread?.({ ...origin, protectedSource: true });
     } else if (!excludesCapture(message)) {
       await processMessage(message, origin);
+      latestCommentDate = message.date;
     }
     reads.set(Number(origin.rootId), message.id);
   }
-  return { cursor, reads };
+  return { cursor, reads, latestCommentDate };
 }

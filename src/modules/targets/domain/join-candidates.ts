@@ -1,7 +1,8 @@
+import { AssignmentPlan, type Capacity, type Demand } from './assignment-plan.ts';
 import { targetStatus } from '../../../contracts/targets.js';
 import type { JoinWork, TargetRow } from './target.ts';
 
-export type EligibleAccount = {
+export type EligibleAccount = Capacity & {
   accountName: string;
   acceptsJoins: boolean;
   atCapacity: boolean;
@@ -18,15 +19,19 @@ export type DueTarget = Pick<TargetRow, 'id' | 'account'> & {
 export class JoinCandidates {
   readonly approvalAccounts: readonly string[];
   readonly joinAccounts: readonly string[];
+  readonly plan: AssignmentPlan;
   readonly #reader: string | undefined;
 
-  constructor(eligible: readonly EligibleAccount[], excluded = new Set<string>()) {
+  constructor(eligible: readonly EligibleAccount[], excluded = new Set<string>(), demand: Demand = { pending: 0, oldestSeconds: 0 }) {
     this.approvalAccounts = eligible.map(a => a.accountName);
     const readers = eligible.filter(a => !excluded.has(a.accountName) && !a.atCapacity && !a.restricted);
     const writers = readers.filter(a => a.acceptsJoins);
-    this.joinAccounts = writers.filter(a => !a.paced).map(a => a.accountName);
+    this.plan = new AssignmentPlan(writers, demand);
+    this.joinAccounts = this.plan.ordered;
     this.#reader = writers.length ? undefined : readers[0]?.accountName;
   }
+
+  get canAssignPending() { return !!this.plan.next || this.#reader !== undefined; }
 
   get canCheckNewTargets() {
     return this.joinAccounts.length > 0 || this.#reader !== undefined;
@@ -40,7 +45,7 @@ export class JoinCandidates {
     // Only an unstarted assignment can move to another session.
     const retained = account !== null && this.joinAccounts.includes(account);
     if (status === targetStatus.joining && !retained) return null;
-    const accountName = retained ? account : this.joinAccounts[0] ?? this.#reader;
+    const accountName = retained ? account : this.plan.next ?? this.#reader;
     if (!accountName) return null;
     return { id, accountName, previousAccount: account, readOnly: this.joinAccounts.length === 0 };
   }
