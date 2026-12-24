@@ -68,23 +68,24 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
           sample?.behind ? sample.stalled ? 'stalled' : sample.recentCheckedAt ? 'recovering' : 'lagging' : phase;
         const historyLagSeconds = ['current', 'checking', 'lagging', 'retrying'].includes(state)
           ? health?.historyLag?.(row.chatId) : undefined;
-        if (state !== 'paused' && (!['current', 'visitor'].includes(state) || row.conflict || row.exhausted || row.pending ||
+        if (state !== 'paused' && (!['current', 'visitor'].includes(state) || row.historyBoundary || row.conflict || row.exhausted || row.pending ||
           (commentsState && commentsState !== 'paused' && commentsState !== 'current'))) incomplete++;
         pending += row.pending;
         exhausted += row.exhausted;
-        if (historyLagSeconds || ['lagging','stale'].includes(state) || ['lagging','stalled','recovering'].includes(commentsState)) delayed++;
+        if (row.historyBoundary || historyLagSeconds || ['lagging','stale'].includes(state) || ['lagging','stalled','recovering'].includes(commentsState)) delayed++;
         if (state === 'error' || commentsState === 'error') errors++;
         if (index >= offset && index < offset + sourcePageSize) {
           const discussion = commentsState === 'current' || (['recovering','lagging','stalled'].includes(commentsState) && sample?.behind)
             ? sample : undefined;
           sources.push({ ...row, state, commentsState,
-            collectionState: collectionState({state,phase,behind:sample?.behind,blocked:!!sample?.boundaryReason,
+            collectionState: collectionState({state,phase,behind:sample?.behind,blocked:!!row.historyBoundary || !!sample?.boundaryReason,
               stalled:sample?.stalled,exhausted:row.exhausted,pending:row.pending}), checkedAt: health?.checkedAt(row.chatId) ?? '',
             ...(historyLagSeconds !== undefined && { historyLagSeconds }),
             ...(discussion && { discussion }) });
         }
       }
-      return { ...await revisions?.(), ...(writes && { writes: writes.snapshot() }),
+      const performance = offset === 0 && !search ? await store.metrics?.().catch(() => undefined) : undefined;
+      return { ...(performance && { performance }), ...await revisions?.(), ...(writes && { writes: writes.snapshot() }),
         sources, incomplete, total: rows.length, pending, exhausted, delayed, errors };
     },
     async deferred(identity: Identity, afterId: number) {

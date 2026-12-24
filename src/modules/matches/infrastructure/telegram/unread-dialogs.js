@@ -26,6 +26,8 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
   const readable = new Map();
   /** @type {Map<string, string>} */
   const versions = new Map();
+  /** @type {Map<string,number>} */
+  const tops = new Map();
   // New arrivals can move above a failed offset. Restart with a fresh index.
   const { rows, stalled } = await reads.run('messages.GetDialogs', attempt => readDialogIndex(invoke,
     attempt === 1 ? unreadSchedule.pageSize : unreadSchedule.dialogRetryPageSize));
@@ -44,6 +46,7 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
     if (forum) {
       pending.set(id, { entity, topics: { offsets: new Set(), complete: new Map(), offsetTopic: 0, offsetDate: 0, offsetId: 0 } });
     } else {
+      tops.set(id, dialog.topMessage);
       const range = dialogRange(dialog, historyKey(id), snapshot);
       if (range) pending.set(id, { entity, ...range });
       if (snapshot && !entity.noforwards) health?.timeline?.(id, topDate, !!range);
@@ -54,7 +57,7 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
     }
     if (!entity.noforwards && !forum) health?.chat(id, pending.has(id) ? 'checking' : 'current');
   }
-  return { pending: [...pending.values()], discussions, readable, versions, stalled };
+  return { pending: [...pending.values()], discussions, readable, versions, tops, stalled };
 }
 
 /** @param {Awaited<ReturnType<typeof unreadDialogs>>} dialogs
@@ -97,6 +100,13 @@ export async function unreadTopicPage(forum, peer, invoke, snapshot, stalled) {
     if (full) {
       const range = dialogRange(topic, historyKey(utils.getPeerId(peer), topic.id), snapshot);
       if (range) next.push({ entity: forum.entity, joinedAt: forum.joinedAt, topicId: topic.id, ...range });
+      else if (snapshot?.boundaries && topic.topMessage > 0) {
+        const key = historyKey(utils.getPeerId(peer), topic.id);
+        const saved = snapshot.cursors.get(key);
+        if (saved !== undefined && saved >= topic.topMessage) {
+          await snapshot.boundaries.scope('history:' + key, snapshot.startedAt, saved).resolve();
+        }
+      }
     }
   }
   // Short or incomplete topic lists cannot establish that a forum is quiet.

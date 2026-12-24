@@ -1,4 +1,5 @@
 import { discussionSchedule } from '../../../../config/telegram.js';
+import { FreshCommentPlanner } from '../../domain/fresh-comment-planner.ts';
 import { DiscussionCadence } from '../../domain/discussion-cadence.ts';
 import type { DiscussionProgress } from '../../domain/discussion-progress.ts';
 import type { SweepBudget } from '../../domain/sweep-budget.ts';
@@ -14,6 +15,11 @@ type Dialogs = Awaited<ReturnType<typeof unreadDialogs>>;
 export class DiscussionChecks {
   readonly #cache = new DiscussionLinks();
   readonly #cadence = new DiscussionCadence();
+  readonly #planner = new FreshCommentPlanner(this.#cadence);
+  readonly due = () => this.#cadence.due();
+  readonly delay = () => this.#cadence.delay();
+  #available = new Set<string>();
+  #all: Dialogs['discussions'] = new Map();
   #versions = new Map<string, string>();
 
   sweep(progress: DiscussionProgress): DiscussionSweep {
@@ -24,6 +30,7 @@ export class DiscussionChecks {
     idleChecks: IdleChecks, health: HistoryOptions['health']) {
     const { versions, discussions } = dialogs;
     if (!dialogs.stalled) progress.retain(discussions);
+    this.#all = new Map(discussions);
     this.#versions = versions;
     this.#cache.refresh(versions, requested);
     this.#cadence.retain(discussions);
@@ -39,21 +46,34 @@ export class DiscussionChecks {
 
   complete(channel: string, group: string, count: number) {
     // IdleChecks already validates both sides of joined pairs.
-    if (this.#versions.has(group)) this.#cadence.invalidate(channel);
-    else this.#cadence.complete(channel, count, this.#versions.get(channel));
+    this.#cadence.complete(channel, count, this.#versions.has(group) ? undefined : this.#versions.get(channel));
   }
+
+  visited(id: string) { this.#available.add(id); }
 
   invalidate(id: string) {
     this.#cache.links.delete(id);
     this.#cadence.invalidate(id);
   }
 
-  refreshes({ progress, sampled }: DiscussionSweep, dialogs: Dialogs, budget: SweepBudget) {
+  refreshes({ progress, sampled }: DiscussionSweep, dialogs: Dialogs, budget: SweepBudget,
+    signals = new Set<string>(), immediate: readonly string[] = []) {
+    // A later event can arrive for a quiet peer or one visited earlier in this sweep.
+    this.#available = new Set([...this.#all.keys()].filter(id => !immediate.includes(id)));
+    const queue = this.#planner.queue(this.#available, signals);
+    let extra = discussionSchedule.recentChannels;
     let remaining = discussionSchedule.recentChannels;
     const interval = () => progress.nextCheckMs() ?? discussionSchedule.recentIntervalMs;
     let next = performance.now() + interval();
     return () => {
-      if (!remaining || !sampled.size || performance.now() < next || !budget.available(true)) return;
+      if (!budget.available(true)) return;
+      const urgent = extra && queue();
+      if (urgent) {
+        extra--;
+        sampled.delete(urgent);
+        return this.#all.get(urgent);
+      }
+      if (!remaining || !sampled.size || performance.now() < next) return;
       next = performance.now() + interval();
       const id = progress.waiting().find(id => sampled.has(id) && progress.due(id));
       if (!id) return;

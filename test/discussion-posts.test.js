@@ -176,3 +176,28 @@ test('unresolved historical thread receives fresh comments and releases post rot
   assert.equal(position,0);
   assert.deepEqual(saved,[800]);
 });
+
+test('an overdue thread outside both post pages retries by ID and survives a failed checkpoint',async()=>{
+  const {BoundaryRegistry}=await import('../src/modules/matches/domain/boundary-registry.ts');
+  const source=['discussion',utils.getPeerId(channel),groupId,21].join(':');
+  const boundaries=new BoundaryRegistry('reader',[{source,start:100,cursor:99,upper:0,reason:'empty_page',attempt:1,retryAt:1}]);
+  let cursor=99, fail=true;
+  const writes=new Set();
+  const options={channel,groupId,userId:'1',boundaries,monitoringStartedAt:100,localProgress:true,
+    isActive:()=>true,request:run=>run(),invoke:async()=>({messages:[comment(1,35)],chats:[group]}),
+    store:{open:async()=>({startedAt:100,cursor:0,offsetId:0}),threadCursors:async()=>new Map([[21,cursor]]),
+      advanceThread:async row=>{if (fail) throw Error('checkpoint');cursor=row.cursor;}},
+    client:{getMessages:async(_,q)=>{
+      if(q.ids){assert.deepEqual(q.ids,[21]);return [post(21)];}
+      if(!q.replyTo) return [];
+      assert.equal(q.replyTo,21);
+      return [comment(100,100),comment(110,102)];
+    }},processMessage:async m=>writes.add(m.id)};
+  await assert.rejects(scanDiscussionPosts(options),/checkpoint/);
+  assert.equal(boundaries.due().length,1);
+  fail=false;
+  await scanDiscussionPosts(options);
+  assert.deepEqual([...writes],[100,110]);
+  assert.equal(cursor,110);
+  assert.equal(boundaries.due().length,0);
+});

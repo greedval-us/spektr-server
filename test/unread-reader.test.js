@@ -315,3 +315,26 @@ test('synchronous wake during wait lookup never starts overlapping scans or bypa
     assert.equal(scans, 2);
   } finally { blocked.resolve(); await reader.stop(); }
 });
+
+test('a disconnected session consumes its expired collection deadline only once',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','Date']});
+  let online=true, scans=0, polls=0;
+  const scan=Object.assign(async()=>{scans++;},{nextDelay:()=>15000});
+  const reader=startUnreadReader({userId:'5',schedule,waits:{remaining:async()=>0},scan,
+    isActive(){polls++;return online;}});
+  t.after(reader.stop);
+  t.mock.timers.tick(0);
+  await flush();
+  assert.equal(scans,1);
+  online=false;
+  t.mock.timers.tick(15000);
+  await flush();
+  const before=polls;
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(polls,before);
+  online=true;
+  t.mock.timers.tick(schedule.retryMs-1);
+  await flush();
+  assert.equal(scans,2);
+});

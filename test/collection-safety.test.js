@@ -64,25 +64,25 @@ test('boundary retries persist, expire and are isolated by source, window and cu
   assert.equal(db.size,0);
 });
 
-test('six workloads share a saturated dispatcher while unused slots stay available',async()=>{
+test('eight workloads share a saturated dispatcher while unused slots stay available',async()=>{
   const {RequestOrder}=await import('../src/telegram/request-priority.ts');
   const order=new RequestOrder(true);
-  const counts={live:0,messages:0,background:0,recovery:0,retry:0,maintenance:0};
+  const counts={fresh:0,join:0,live:0,messages:0,background:0,recovery:0,retry:0,maintenance:0};
   const waiting=new Set(Object.keys(counts).map(priority=>({priority,probe:false})));
   for(let i=0;i<100;i++){
     const task=order.take(waiting,()=>true);
     counts[task.priority]++;
     waiting.add(task);
   }
-  assert.deepEqual(counts,{live:40,messages:25,background:10,recovery:15,retry:5,maintenance:5});
+  assert.deepEqual(counts,{fresh:30,join:2,live:10,messages:25,background:8,recovery:12,retry:8,maintenance:5});
 });
 
-test('a silent discussion gets a safety poll after three minutes',async()=>{
+test('a silent discussion backs off for at most fifteen minutes',async()=>{
   const {DiscussionCadence}=await import('../src/modules/matches/domain/discussion-cadence.ts');
   let now=10000;
   const cadence=new DiscussionCadence(()=>now);
   for(let i=0;i<5;i++) cadence.complete('a',0,'v');
-  now+=180000;
+  now+=900000;
   assert.equal(cadence.skip('a','v'),false);
 });
 

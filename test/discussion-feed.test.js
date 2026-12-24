@@ -486,7 +486,7 @@ test('two overlapping bursts persist distinct open intervals and drain after res
   assert.deepEqual(f.saved.map(m=>m.id).sort((a,b)=>a-b),history.slice(1).map(m=>m.id));
 });
 
-test('recovery and live reads have separate RPC budgets including nested lookups', async()=>{
+test('recovery and fresh comment reads have separate RPC budgets including nested lookups', async()=>{
   const f=fixture([root(5,15),...Array.from({length:800},(_,i)=>reply(i+101,i+101,5))]);
   f.state.cursor=100;
   const calls=[];
@@ -498,7 +498,7 @@ test('recovery and live reads have separate RPC budgets including nested lookups
     return q.reverse?rows:rows.reverse();
   }};
   await f.scan({...managed(),client,forWork:kind=>({request:async fn=>{calls.push(kind);return fn()}})});
-  assert.deepEqual(calls,['live','live','recovery','recovery','recovery','recovery']);
+  assert.deepEqual(calls,['fresh','fresh','recovery','recovery','recovery','recovery']);
 });
 
 test('a valid anchor at the end of exactly one pre-window page resumes immediately',async()=>{

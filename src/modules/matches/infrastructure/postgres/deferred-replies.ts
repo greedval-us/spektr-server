@@ -1,5 +1,6 @@
 import { replyBatchLimit, replyPageSize } from '../../../../config/telegram.js';
 import type { Pool } from 'pg';
+import { fields, due, scope, oldest, admitted, replySelection } from './reply-selection.ts';
 import { reviewOne } from './reply-review.ts';
 import { deferredBatch } from '../../../../config/database.js';
 import type { PendingReply, Reply, ReplyOutcome, ReplyCheck, ReplyQueue } from '../../ports/history.ts';
@@ -8,23 +9,6 @@ import type { WriteLoad } from '../../application/write-load.ts';
 
 type ReplyRow = Omit<PendingReply, 'editPts'> & { editPts: number | null };
 type QueuedReply = Reply & { userId: string; key: string };
-const fields = `SELECT chat_id::text AS "chatId", message_id AS "messageId",
-  revision::text, edited, edit_pts AS "editPts"`;
-// Recheck the database even for a stale dialog list or an in-flight Telegram RPC.
-// A fresh membership snapshot can confirm admission ahead of the approval worker.
-const admitted = `chat_id NOT IN (
-  SELECT t.chat_id FROM telegram_join_targets t JOIN telegram_accounts a USING(account)
-  WHERE a.telegram_user_id=$1 AND t.chat_id IS NOT NULL AND t.status='awaiting_approval'
-    AND NOT EXISTS (
-      SELECT 1 FROM telegram_membership_snapshots s JOIN telegram_memberships m USING(account)
-      WHERE s.account=t.account AND s.telegram_user_id=$1 AND m.chat_id=t.chat_id
-        AND s.scan_started_at>=coalesce(t.approval_requested_at,t.created_at)
-    )
-)`;
-const scope = 'FROM telegram_deferred_replies WHERE telegram_user_id=$1 AND ' + admitted;
-const due = scope + ' AND retry_at <= now()';
-const oldest = 'ORDER BY retry_at, chat_id, message_id';
-
 export class DeferredReplies implements ReplyQueue {
   readonly #pool: Pool;
   readonly #pending = new Map<string, { row: QueuedReply; saved: Promise<void> }>();
@@ -68,25 +52,19 @@ export class DeferredReplies implements ReplyQueue {
       rows.map(r => r.edited ?? false), rows.map(r => r.editPts), rows.map(r => r.parentId), rows.map(r => r.rootId)]);
   }
 
+  async nextDelay(userId: string, readable: ReadonlySet<string>) {
+    if (!readable.size) return;
+    const result = await this.#pool.query<{ ms: number }>(`SELECT
+      greatest(0,extract(epoch FROM retry_at-now())*1000)::float8 AS ms ${scope}
+      AND retry_at IS NOT NULL AND chat_id=ANY($2::bigint[]) ${oldest} LIMIT 1`, [userId,[...readable]]);
+    return result.rows[0]?.ms;
+  }
+
   async due(userId: string, priority?: ReadonlySet<string>, members?: ReadonlySet<string>, readable?: ReadonlySet<string>) {
     // Missing dialogs retain their revision and attempts until visibility returns.
     // Filter before LIMIT so inaccessible chats cannot consume the entire batch.
     if (readable?.size === 0) return [];
-    const values: (string | string[])[] = [userId];
-    if (priority?.size) values.push([...priority]);
-    // A review never displaces a scheduled retry in chronological order (NULLS LAST).
-    const available = readable
-      ? scope + ' AND (retry_at <= now() OR (review_pending AND retry_at IS NULL))' +
-        ' AND chat_id=ANY($' + values.push([...readable]) + '::bigint[])'
-      : due;
-    // Limit both index scans before merging. At least eight places remain
-    // available in chronological order even under constant manual refresh.
-    const candidates = `SELECT chat_id, message_id, revision, edited, edit_pts, retry_at ${available}`;
-    const selection = priority?.size ? `WITH requested AS (
-      ${candidates} AND chat_id=ANY($2::bigint[]) ${oldest} LIMIT 4
-    ), batch AS (SELECT * FROM requested UNION (${candidates} ${oldest} LIMIT ${replyPageSize}))
-    ${fields} FROM batch ORDER BY (chat_id,message_id) IN (SELECT chat_id,message_id FROM requested) DESC,
-      retry_at, chat_id, message_id LIMIT ${replyPageSize}` : `${fields} ${available} ${oldest} LIMIT ${replyPageSize}`;
+    const { selection, values } = replySelection(userId, priority, readable);
     const { rows } = await this.#pool.query<ReplyRow>(selection, values);
     // Keep the fair first page. Only expand existing member batches. Previews
     // stay bounded by the first page and recovery keeps its scheduled slots.
@@ -101,9 +79,13 @@ export class DeferredReplies implements ReplyQueue {
         rows.push(...extra.rows);
       }
     }
-    if (!rows.length && members?.size && readable) {
+    if (members?.size && readable) {
       const eligible = [...members].filter(id => readable.has(id));
-      if (eligible.length) rows.push(...await reviewOne(this.#pool,userId,eligible));
+      if (eligible.length) {
+        const safety = await reviewOne(this.#pool,userId,eligible);
+        if (safety.length && rows.length >= replyBatchLimit) rows.pop();
+        rows.push(...safety);
+      }
     }
     return rows.map(({ edited, editPts, ...row }) => ({
       ...row, ...(edited && { edited }), ...(editPts != null && { editPts }),

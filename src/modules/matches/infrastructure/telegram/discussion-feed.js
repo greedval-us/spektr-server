@@ -81,7 +81,7 @@ export async function scanDiscussionFeed(options) {
   /** @param {number} cursor */
   const recent = async cursor => {
     if (!sweep || protectedChat || sweep.sampled.has(channelId) ||
-        sweep.sampled.size >= discussionSchedule.recentChannels || (!options.hinted && !sweep.progress.due(channelId)) ||
+        (!options.recentOnly && (sweep.sampled.size >= discussionSchedule.recentChannels || (!options.hinted && !sweep.progress.due(channelId)))) ||
         (options.budget && !options.budget.available(true)) || !isActive()) return;
     sweep.sampled.add(channelId);
     await collectRecent(options, sweep.progress, { key, state, linked, peer, start, cursor });
@@ -119,6 +119,7 @@ export async function scanDiscussionFeed(options) {
   if (!batch.page.length && !protectedChat) options.onEmptyGroup?.(groupId);
   const advanced = result.cursor > state.cursor;
   if (advanced) await store.advance({ ...key, cursor: result.cursor },state.cursor);
+  await batch.resolve();
   const more = advanced && batch.page.length === PAGE_SIZE && (batch.page[0]?.id ?? 0) > batch.after;
   if (!more && !protectedChat && !recentFailure) options.onCompleteGroup?.(groupId, batch.page.length);
   if (protectedChat) sweep?.progress.forget(channelId);

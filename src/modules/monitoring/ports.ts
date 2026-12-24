@@ -1,9 +1,11 @@
+import type { measureCollection } from './collection-metrics.ts';
 export type Identity = { accountName: string; userId: string; chatId: string };
 export type Setting = Identity & { ignoreEdits: boolean; mode: string; revision: string };
 export const sourcePageSize = 50;
 export type Source = Setting & {
   accessStatus: string;
   dueReplies: number; recovering: number; nextReplyAt: string; replyReasons: Record<string, number>;
+  historyBoundary?: {boundaryReason:string; retryAt:number} | null;
   historyCursor: string; conflict: boolean; title: string; paused: boolean; scenario: string; pending: number; exhausted: number;
 };
 export type Command = Identity & { revision: string; action: string };
@@ -12,6 +14,7 @@ export type DeferredInfo = {
   reason: string; stage: string; result: string; rpc: string; checkedAt: string; retryAt: string;
 };
 export interface SourceStore {
+  metrics?(): ReturnType<typeof measureCollection>;
   deferred(identity: Identity, afterId: number): Promise<{ items: DeferredInfo[]; hasMore: boolean }>;
   list(search: string, offset: number): Promise<Source[]>;
   settings(): Promise<Setting[]>;

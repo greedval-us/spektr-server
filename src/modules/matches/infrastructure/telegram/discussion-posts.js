@@ -7,6 +7,7 @@ import { Api, utils } from 'teleproto';
 import { discussionSchedule } from '../../../../config/telegram.js';
 import { excludesCapture, isProtectedChat } from './message-dto.js';
 import { readDiscussionRange } from './discussion-range.ts';
+import { recoverThreads } from './thread-recovery.ts';
 import { discussionPost } from './discussion-post.ts';
 import { rpcErrorName } from '../../../../telegram/group-errors.js';
 import { acknowledgeDiscussion, isMissingPost } from './discussion-receipts.js';
@@ -30,7 +31,7 @@ async function processThreadPage(options, { post, peer, since, root, origin, pro
   if (!page) {
     // A held post must not pin the rotation. Sample its head without a receipt or checkpoint.
     if (!options.localProgress || protectedThread || !isActive()) return;
-    const reader = options.forWork?.('live') ?? options;
+    const reader = options.forWork?.('fresh') ?? options;
     const rows = await reader.request(() => options.client.getMessages(peer, {
       replyTo: post.id, minId: cursor, limit: discussionSchedule.commentsPerPage,
     }), 'messages.GetReplies');
@@ -49,7 +50,7 @@ async function processThreadPage(options, { post, peer, since, root, origin, pro
     }
     cursor = message.id;
   }
-  return { cursor, readMaxId, deferred: !batch, full: page.length === discussionSchedule.commentsPerPage };
+  return { cursor, readMaxId, resolve: batch?.resolve, deferred: !batch, full: page.length === discussionSchedule.commentsPerPage };
 }
 
 /** @param {ThreadOptions} options @param {DiscussionPost} post @param {ThreadState} thread */
@@ -80,6 +81,7 @@ async function scanPost(options, post, { key, state, peer, since, previous }) {
     }
     if (!isActive() || page.cursor <= previous) return false;
     await store.advanceThread({ ...thread, cursor: page.cursor },previous);
+    await page.resolve?.();
     return page.full;
   } catch (error) {
     if (isMissingPost(error) || rpcErrorName(error) === 'CHANNEL_PRIVATE') return unavailable();
@@ -107,8 +109,18 @@ export async function scanDiscussionPosts(options, opened) {
   if (!isActive()) return false;
   const hints = getHintedPosts?.(channel) ?? [];
   const posts = discussionPosts([...hints, ...recent, ...older], key);
+  const retries = await recoverThreads(options,posts);
+  if (!isActive()) return false;
   const cursors = await store.threadCursors({ ...key, postIds: [...posts.keys()] });
   const revisited = new Set([...hints, ...recent].map(post => post?.id));
+  for (const id of retries) {
+    revisited.add(id);
+    const top = posts.get(id)?.maxId;
+    const saved = Math.max(state.cursor,cursors.get(id) ?? 0);
+    if (top && top <= saved) {
+      await options.boundaries?.scope(['discussion',key.channelId,groupId,id].join(':'),state.startedAt,saved).resolve();
+    }
+  }
   const since = Math.max(state.startedAt, channel.date ?? 0, options.localProgress ? monitoringStartedAt : 0);
   let more = false;
   let holdRotation = false;
@@ -122,12 +134,16 @@ export async function scanDiscussionPosts(options, opened) {
   const split = candidates.findIndex(post => post.id === last) + 1;
   let lastChecked = 0;
   let checked = 0;
-  for (const post of [...candidates.slice(split), ...candidates.slice(0, split)]) {
+  const ordered = [...candidates.slice(split), ...candidates.slice(0, split)];
+  ordered.sort((a,b) => Number(retries.has(b.id)) - Number(retries.has(a.id)));
+  for (const post of ordered) {
     if (options.budget && (checked >= 8 || !options.budget.thread())) {
       if (lastChecked) await store.saveThreadPosition?.({ ...key, postId: lastChecked });
       options.budget.postpone(key.channelId);
       more = true;
-      if (split + checked < candidates.length) holdRotation = true;
+      if (split + checked < candidates.length || (retries.size && ordered.slice(checked).some(p => !revisited.has(p.id)))) {
+        holdRotation = true;
+      }
       break;
     }
     lastChecked = post.id;

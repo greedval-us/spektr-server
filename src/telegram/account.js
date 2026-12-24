@@ -23,7 +23,8 @@ export function createAccountAdapter(entry, { signal, requireActive, active, onM
     wakeReader() { if (active(entry)) entry.reader?.wake(); },
     /** @param {import('../modules/targets/domain/target.ts').TargetReference} target @param {() => Promise<boolean>} [beforeJoin] */
     async join(target, beforeJoin) {
-      const result = await membership.join(target, beforeJoin);
+      const run = () => membership.join(target, beforeJoin);
+      const result = await (client.withDispatchCheck ? client.withDispatchCheck(requireActive, run, 'join') : run());
       if (result.status === 'joined' && active(entry)) {
         entry.reader?.wake();
         onMembershipChange?.({ accountName: name, userId });

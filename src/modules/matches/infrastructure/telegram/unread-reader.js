@@ -22,6 +22,7 @@ export function startUnreadReader({ accountName = '', userId, waits, scan, healt
   let running;
   let earliest = 0;
   let scheduledAt = Infinity;
+  let deadlineAt = Infinity;
   let wakeRequested = false;
   const active = () => !controller.signal.aborted && isActive();
 
@@ -44,7 +45,7 @@ export function startUnreadReader({ accountName = '', userId, waits, scan, healt
         // A temporary disconnect can cancel a scan without throwing. Recheck
         // locally, but never shorten an existing Telegram wait or retry deadline.
         const interval = active() ? schedule.sweepMs : schedule.retryMs;
-        arm(wakeRequested ? earliest : Math.max(earliest, Date.now() + interval));
+        arm(wakeRequested ? earliest : Math.max(earliest, Math.min(deadlineAt, Date.now() + interval)));
         wakeRequested = false;
       });
     }, Math.min(maxTimerDelayMs, Math.max(0, at - Date.now())));
@@ -60,6 +61,7 @@ export function startUnreadReader({ accountName = '', userId, waits, scan, healt
   }
 
   async function run() {
+    deadlineAt = Infinity;
     if (!active() || Date.now() < earliest) return;
     const trace = new SweepTrace();
     try {
@@ -82,7 +84,11 @@ export function startUnreadReader({ accountName = '', userId, waits, scan, healt
         health?.finish();
         if (health?.hasBacklog) wakeRequested = true;
         const fresh = health?.discussions?.nextCheckMs();
-        earliest = Date.now() + Math.min(schedule.minimumSweepGapMs, fresh ?? Infinity);
+        const planned = scan.nextDelay?.() ?? Infinity;
+        const deadline = Math.max(15000, Math.min(fresh ?? Infinity, planned));
+        const gap = Math.min(schedule.minimumSweepGapMs, deadline);
+        earliest = Date.now() + gap;
+        deadlineAt = Date.now() + deadline;
       } else {
         health?.fail();
         earliest = Date.now() + schedule.retryMs;

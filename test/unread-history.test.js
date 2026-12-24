@@ -258,7 +258,7 @@ test('invite previews require an unexpired Telegram grant and stop after the tar
   assert.equal(f.reads.length, 0);
 });
 
-test('linked quiet check deadlines cap at three minutes and never apply to an unseen linked group', () => {
+test('linked quiet check deadlines cap at fifteen minutes and never apply to an unseen linked group', () => {
   let now = 0;
   const checks = new IdleChecks(unreadSchedule.idleIntervalsMs, () => now);
   const sweep = (linked = true) => {
@@ -268,7 +268,7 @@ test('linked quiet check deadlines cap at three minutes and never apply to an un
     return checks.skip('feed');
   };
   assert.equal(sweep(), false);
-  for (const minutes of [2, 3, 3, 3]) {
+  for (const minutes of [5, 10, 15, 15]) {
     checks.empty('feed', 'group');
     now += minutes * 60000 - 1;
     assert.equal(sweep(), true);

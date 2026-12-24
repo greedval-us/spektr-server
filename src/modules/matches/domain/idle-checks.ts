@@ -1,3 +1,5 @@
+const linkedIntervals = [300000, 600000, 900000] as const;
+
 type Check = { step: number; until: number; linkedId: string | undefined };
 
 // Per connection. Only a complete, empty read may extend a quiet interval.
@@ -38,8 +40,9 @@ export class IdleChecks {
   empty(id: string, linkedId?: string) {
     if (!this.#versions.has(id) || (linkedId && !this.#versions.has(linkedId))) return;
     const prior = this.#previous.get(id);
-    const step = prior && prior.linkedId === linkedId ? Math.min(prior.step + 1, this.#intervals.length - 1) : 0;
-    const delay = this.#intervals[step];
-    if (delay) this.#current.set(id, { linkedId, step, until: this.#now() + (linkedId ? Math.min(delay,180000) : delay) });
+    const intervals = linkedId ? linkedIntervals : this.#intervals;
+    const step = prior && prior.linkedId === linkedId ? Math.min(prior.step + 1, intervals.length - 1) : 0;
+    const delay = intervals[step];
+    if (delay) this.#current.set(id, { linkedId, step, until: this.#now() + delay });
   }
 }

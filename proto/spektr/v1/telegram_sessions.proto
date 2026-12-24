@@ -220,6 +220,8 @@ message SessionInfo {
   optional uint32 comment_eta_seconds = 33;
   optional double comment_recovery_rate = 34;
   optional uint32 scheduler_usage_percent = 35;
+  optional CollectionLatency request_wait = 36;
+  optional uint32 next_assignment_seconds = 37;
 }
 
 message RpcActivity {
@@ -249,6 +251,8 @@ message RpcUsage {
   optional uint32 recovery = 8;
   optional uint32 messages = 9;
   optional uint32 maintenance = 10;
+  optional uint32 fresh = 11;
+  optional uint32 join = 12;
 }
 
 message RpcMethodCount {
@@ -324,6 +328,12 @@ message SourceMonitor {
   optional string collection_state = 24;
   // Normal dialog timeline, independent of linked comments. Omitted if either date is unknown.
   optional uint32 history_lag_seconds = 23;
+  HistoryBoundary history_boundary = 25;
+}
+
+message HistoryBoundary {
+  string boundary_reason = 1;
+  int64 retry_at = 2;
 }
 
 // One verified session, linked group timeline. Missing lag means no comparable sample yet.
@@ -343,6 +353,25 @@ message DiscussionProgress {
   optional int64 retry_at = 13;
 }
 
+message CollectionLatency {
+  uint32 count = 1;
+  double p50_ms = 2;
+  double p90_ms = 3;
+  double p95_ms = 4;
+  double maximum_ms = 5;
+  string sampled_at = 6;
+}
+
+message CollectionPerformance {
+  CollectionLatency messages = 1;
+  CollectionLatency comments = 2;
+  CollectionLatency history = 3;
+  uint32 overdue_holds = 4;
+  uint32 overdue_replies = 5;
+  uint32 oldest_seconds = 6;
+  uint32 reviews = 7;
+}
+
 message MonitorPage {
   repeated SourceMonitor sources = 1;
   uint32 total = 2;
@@ -355,6 +384,7 @@ message MonitorPage {
   bool rules_stale = 9;
   uint32 incomplete = 10;
   CollectionWrites writes = 11;
+  CollectionPerformance performance = 12;
 }
 
 message CollectionWrites {
@@ -371,6 +401,8 @@ message WriteQueueStats {
   uint64 batches = 6;
   uint32 last_batch_ms = 7;
   uint64 pauses = 8;
+  CollectionLatency waiting = 9;
+  CollectionLatency duration = 10;
 }
 
 message SessionListRequest {

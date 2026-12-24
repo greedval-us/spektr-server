@@ -34,8 +34,8 @@ function historyQueries(chat, peer, { client, request }) {
       const [row] = await request(() => client.getMessages(peer, { ...topic, offsetId, limit: 1 }), method);
       return row;
     },
-    page: () => request(() => client.getMessages(peer, {
-      reverse: true, minId: chat.cursor, limit: unreadSchedule.pageSize, ...end, ...topic,
+    page: (bounded = true) => request(() => client.getMessages(peer, {
+      reverse: true, minId: chat.cursor, limit: unreadSchedule.pageSize, ...(bounded ? end : {}), ...topic,
     }), method),
   };
 }
@@ -101,7 +101,8 @@ export async function readUnreadPage(chat, options) {
 
   const start = Math.max(chat.joinedAt, monitoringStart(snapshot, utils.getPeerId(peer)), chat.initialSince ?? 0);
   const chatId = utils.getPeerId(peer);
-  const scope = snapshot?.boundaries?.scope(['history',chatId,chat.topicId ?? 0].join(':'),start,chat.cursor);
+  const boundary = () => snapshot?.boundaries?.scope(['history',chatId,chat.topicId ?? 0].join(':'),start,chat.cursor);
+  let scope = boundary();
   const guard = new CursorGuard(start, /** @param {Api.Message} m */ m => !!m.peerId && utils.getPeerId(m.peerId) === chatId);
   const sampleHeld = async () => {
     options.stalled?.();
@@ -120,8 +121,18 @@ export async function readUnreadPage(chat, options) {
   };
   if (scope?.paused) { await sampleHeld(); return []; }
   const queries = historyQueries(chat, peer, options);
-  if (!await initialize(chat, start, queries, options)) { await scope?.resolve(); return []; }
-  const received = await queries.page();
+  if (!await initialize(chat, start, queries, options)) {
+    if (chat.cursor === chat.top && (!eligible || await eligible())) await scope?.resolve();
+    return [];
+  }
+  scope = boundary();
+  let received = await queries.page();
+  if (scope?.retry && chat.top !== undefined && !received.some(m => m.id > chat.cursor && m.id <= (chat.top ?? 0))) {
+    check();
+    if (eligible && !await eligible()) return [];
+    // Retry without Telegram's exclusive end filter. Still validate and clip to the original top below.
+    received = await queries.page(false);
+  }
   if (eligible && !await eligible()) return [];
   guard.page(received, 0);
   const page = received.filter(m => m.id > chat.cursor && (chat.top === undefined || m.id <= chat.top));

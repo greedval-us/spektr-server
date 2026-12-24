@@ -56,6 +56,9 @@ export async function readDiscussionRange(options: DiscussionOptions,
     }
     page = await read(after);
   }
-  await scope.resolve();
-  return { page, after };
+  if (!page.length && scope.retry && top && after < top) {
+    return deferred(await scope.defer('empty_page',scope.upper));
+  }
+  // Resolve only after the caller has committed the corresponding writes and position.
+  return { page, after, resolve: scope.resolve };
 }

@@ -968,3 +968,32 @@ databaseTest('a paced newcomer keeps its quota and a newly synced identity can j
   assert.equal(await queue.processNext(),true);
   assert.deepEqual(submissions,[['new','first_new'],['later','second_new']]);
 });
+
+databaseTest('critical traffic reserves only one global lease and prefers a healthy light reader', async pool => {
+  const { reserveNextTarget } = await import('../src/modules/targets/infrastructure/postgres/join-queue.ts');
+  const sessions = ['old','light','warm'].map((accountName,i)=>({accountName,userId:String(i+1)}));
+  await pool.query(`INSERT INTO telegram_accounts(account,telegram_user_id,accepts_joins)
+    VALUES ('old',1,true),('light',2,true),('warm',3,true);
+    INSERT INTO telegram_join_targets(target_kind,target_value,account,chat_id,status)
+    SELECT 'username','previous_'||i,'old',-2000-i,'joined' FROM generate_series(1,90) AS i;
+    INSERT INTO telegram_join_targets(target_kind,target_value)
+    SELECT 'username','new_'||i FROM generate_series(1,318) AS i`);
+  const published=new Map();
+  const pick=()=>reserveNextTarget(pool,()=>sessions,()=>true,undefined,{
+    workload:name=>({pressure:'critical',warming:name==='warm',queueMs:1500,fresh:0,delay:1,stalled:0,suspended:false}),
+    publish:(name,_,plan)=>published.set(name,plan),
+  });
+  assert.equal((await pick()).accountName,'light');
+  assert.equal(published.get('light').planned,1);
+  assert.equal(await pick(),null);
+  assert.ok(published.get('light').nextSeconds>880);
+  await pool.query("UPDATE telegram_admission_clock SET reserved_at=now()-interval '16 minutes'");
+  await pool.query(`INSERT INTO telegram_accounts(account,telegram_user_id,accepts_joins) VALUES ('offline',4,true);
+    INSERT INTO telegram_join_targets(target_kind,target_value,account,status,next_join_at)
+    VALUES ('username','transferable','offline','assigned',now()-interval '1 hour')`);
+  const transfer=await pick();
+  assert.equal(transfer.accountName,'light');
+  assert.equal(transfer.previousAccount,'offline');
+  assert.equal(await pick(),null);
+  assert.equal((await pool.query("SELECT count(*) FROM telegram_join_targets WHERE account='old'")).rows[0].count,'90');
+});

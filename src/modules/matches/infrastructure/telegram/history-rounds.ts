@@ -14,6 +14,7 @@ type RoundOptions = {
   availableHistory(): boolean;
   after: string | null;
   priority: Set<string>;
+  retries?: ReadonlySet<string>;
   replay(checkpoint: () => Promise<void>): Promise<void>;
   saveHistory(id: string): Promise<void>;
   savePosition(id: string): Promise<void>;
@@ -31,8 +32,13 @@ export async function readInRounds(dialogs: Dialogs, options: RoundOptions) {
     ...rotation.selected.map(id => dialogs.discussions.get(id)).filter(chat => chat !== undefined)];
   // Start the requested chats before an unrelated batch of deferred replies.
   const manual: HistoryTask[] = [], recent: HistoryTask[] = [], background: HistoryTask[] = [];
+  let retries = 4;
   for (const task of ordered) {
     if (priority.has(idOf(task))) manual.push(task);
+    else if (!task.discussion && retries && options.retries?.has(idOf(task))) {
+      recent.push(task);
+      retries--;
+    }
     else if (task.discussion && (rotation.urgent.has(idOf(task)) || rotation.recent.includes(idOf(task)))) recent.push(task);
     else background.push(task);
   }

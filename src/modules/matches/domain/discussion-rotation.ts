@@ -14,7 +14,7 @@ export class DiscussionRotation {
   #deferred = 0;
 
   constructor(ids: Iterable<string>, after: string | null, limit: number, priority = new Set<string>(),
-    changed = new Set<string>(), progress?: DiscussionProgress, recoveryLimit?: number) {
+    changed = new Set<string>(), progress?: DiscussionProgress, recoveryLimit?: number, due: readonly string[] = []) {
     if (recoveryLimit !== undefined) this.#extra = recoveryLimit;
     this.#progress = progress;
     const channels = rotateChats(ids, after, id => id);
@@ -26,8 +26,11 @@ export class DiscussionRotation {
     const eligible = new Set(ordinary);
     this.recent = (progress?.waiting() ?? []).filter(id => eligible.has(id))
       .slice(0, Math.min(slots, discussionSchedule.recentChannels));
-    const live = new Set([...this.recent, ...ordinary.filter(id => changed.has(id) && !this.recent.includes(id))].slice(0, slots));
-    this.urgent = new Set([...live].filter(id => changed.has(id)));
+    const arrivals = ordinary.filter(id => changed.has(id));
+    const timed = due.filter(id => eligible.has(id));
+    const candidates = [...arrivals.slice(0, Math.ceil(slots/2)), ...this.recent, ...timed, ...arrivals];
+    const live = new Set([...new Set(candidates)].slice(0, slots));
+    this.urgent = new Set([...live].filter(id => changed.has(id) || timed.includes(id)));
     this.selected = [...manual,...this.urgent,...[...live].filter(id => !this.urgent.has(id)),
       ...ordinary.filter(id => !live.has(id))].slice(0,limit);
     this.#remaining = limit;
