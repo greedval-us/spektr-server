@@ -57,8 +57,9 @@ async function lockAccounts(client: PoolClient, names: string[], ids: string[], 
     FOR UPDATE OF a`, [names, ids]);
   const { rows: [demand] } = await client.query<Demand>(`
     SELECT count(*)::int AS pending,
-      coalesce(extract(epoch FROM now() - greatest(min(next_join_at),
-        (SELECT max(assigned_from_queue_at) FROM telegram_join_targets)))::int,0) AS "oldestSeconds"
+      coalesce(extract(epoch FROM now()-min(next_join_at))::int,0) AS "oldestSeconds",
+      coalesce(extract(epoch FROM now()-greatest((SELECT max(assigned_from_queue_at) FROM telegram_join_targets),
+        (SELECT reserved_at FROM telegram_admission_clock)))::int,2147483647) AS "secondsSinceAssignment"
     FROM telegram_join_targets WHERE status='pending' AND next_join_at <= now()`);
   const identities = new Map(names.map((name,i) => [name,ids[i]!]));
   for (const row of rows) {
@@ -130,6 +131,10 @@ export async function reserveNextTarget(pool: Pool, connectedSessions: () => Ses
     await client.query(`
       UPDATE telegram_join_targets SET next_join_at = now() + $2 * interval '1 second' WHERE id = $1`,
     [work.id, joinWorkerSchedule.reservationSeconds]);
+    if (candidates.plan.limited && work.previousAccount !== work.accountName) {
+      await client.query(`INSERT INTO telegram_admission_clock (reserved_at) VALUES (clock_timestamp())
+        ON CONFLICT (singleton) DO UPDATE SET reserved_at=excluded.reserved_at`);
+    }
     return work;
   });
 }

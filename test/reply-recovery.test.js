@@ -64,7 +64,8 @@ test('local recovery of 314 exhausted replies isolates 634 active rows and rejec
     const first = await queue.due('3', undefined, members);
     assert.equal(first.length, 48);
     assert.equal(new Set(first.map(r => r.messageId)).size, 48);
-    assert.ok(first.every(r => r.messageId > 1000));
+    assert.equal(first.filter(r => r.messageId > 1000).length, 47);
+    assert.equal(first.filter(r => r.messageId < 1000).length, 1);
     // Move only the test clock's recovery slots forward. Existing work stays scheduled.
     await pool.query(`UPDATE telegram_deferred_replies SET retry_at=now()-interval '2 hours' WHERE attempts=8`);
     const seen = new Set();

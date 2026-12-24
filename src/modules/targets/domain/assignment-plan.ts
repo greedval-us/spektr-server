@@ -1,4 +1,4 @@
-import { admission } from './capacity-policy.ts';
+import { admission, GlobalAdmission } from './capacity-policy.ts';
 
 export type Workload = {
   pressure?: 'normal'|'elevated'|'high'|'critical';
@@ -21,8 +21,8 @@ export type Capacity = {
   waiting?: number;
   workload?: Workload;
 };
-export type Demand = { pending: number; oldestSeconds: number };
-export type Allocation = { load: number; planned: number; reason: string };
+export type Demand = { pending: number; oldestSeconds: number; secondsSinceAssignment?: number };
+export type Allocation = { load: number; planned: number; reason: string; nextSeconds?: number };
 
 // Scores are comparable across sessions. One hundred points corresponds to
 // a busy reference account, not an imposed Telegram membership limit.
@@ -42,12 +42,19 @@ function score(row: Capacity) {
 export class AssignmentPlan {
   readonly ordered: string[];
   readonly allocations = new Map<string, Allocation>();
+  readonly limited: boolean;
   readonly next: string | undefined;
 
-  constructor(rows: Capacity[], { pending, oldestSeconds }: Demand) {
+  constructor(rows: Capacity[], demand: Demand) {
+    const global = new GlobalAdmission(demand);
+    const oldestSeconds = Math.min(demand.oldestSeconds, demand.secondsSinceAssignment ?? Infinity);
     const ranked = rows.map(row => ({ row, load: score(row) })).sort((a,b) => a.load - b.load);
     this.ordered = ranked.filter(x => !x.row.paced).map(x => x.row.accountName);
-    const pool = ranked.filter(x => !admission(x.row));
+    const open = ranked.filter(x => !admission(x.row));
+    const permit = !open.length && !global.wait ? ranked.find(x => global.eligible(x.row,x.load)) : undefined;
+    this.limited = !!permit;
+    const pool = permit ? [permit] : open;
+    const pending = permit ? 1 : demand.pending;
     const step = 25 / 80;
     let remaining = pending;
     let level = pool[0]?.load ?? 0;
@@ -79,8 +86,10 @@ export class AssignmentPlan {
       // assignment progressed for two hours, lift the soft limit for one turn.
       const spread = load - (pool[0]?.load ?? 0);
       const balanced = !pending || spread <= 1 || (planned > 0 && spread <= 5) || oldestSeconds >= 7200;
-      const reason = admission(row) || (row.paced ? 'cooldown' : !balanced ? 'balancing' : '');
-      this.allocations.set(row.accountName, { load: Math.round(load), planned, reason });
+      const eligible = global.eligible(row,load);
+      const reason = admission(row, permit?.row === row) || (row.paced ? 'cooldown' : !balanced ? 'balancing' : '');
+      this.allocations.set(row.accountName, { load: Math.round(load), planned, reason,
+        ...(eligible && global.wait && {nextSeconds:global.wait}) });
       if (!reason) this.next ??= row.accountName;
     }
   }

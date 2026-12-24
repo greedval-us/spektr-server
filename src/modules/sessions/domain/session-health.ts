@@ -17,9 +17,9 @@ const iso = (time: number) => new Date(time).toISOString();
 export class SessionHealth {
   readonly discussions: DiscussionProgress;
   readonly #volume = new RollingVolume();
-  #plan: { load: number; planned: number; reason: string } | undefined;
+  #plan: { load: number; planned: number; reason: string; nextSeconds?: number } | undefined;
 
-  allocation(plan: { load: number; planned: number; reason: string }) { this.#plan = plan; }
+  allocation(plan: { load: number; planned: number; reason: string; nextSeconds?: number }) { this.#plan = plan; }
 
   workload() {
     const { hour, day } = this.#volume.totals(this.#now());
@@ -41,7 +41,10 @@ export class SessionHealth {
   readonly #timelines = new Map<string, { top: number; cursor: number }>();
 
   timeline(id: string, top: number, pending: boolean) {
-    this.#timelines.set(id, { top, cursor: pending ? this.#timelines.get(id)?.cursor ?? 0 : top });
+    const previous = this.#timelines.get(id);
+    // A quiet chat can receive a message hours after its last fully read page.
+    const partial = previous && previous.top > previous.cursor ? previous.cursor : 0;
+    this.#timelines.set(id, { top, cursor: pending ? partial : top });
   }
 
   timelinePage(id: string, date: number, more: boolean) {
@@ -153,9 +156,11 @@ export class SessionHealth {
     const behind = this.#phase === 'current' && (this.#replyBacklog ||
       discussions.recoveringDiscussions || Array.from(this.#chats.values()).some(chat => chat.state === 'lagging'));
     const collectionState = !hasRules ? 'no_rules' : this.waiting ? 'waiting' : stale ? 'stale' : behind ? 'lagging' : this.#phase;
-    return { rpcActivity: this.rpc.summary(), collectionState, failedChats, ...this.#sweep,
+    const requestWait = this.rpc.waitTimes.snapshot();
+    return { ...(requestWait && { requestWait }), rpcActivity: this.rpc.summary(), collectionState, failedChats, ...this.#sweep,
       ...discussions,
-      ...(this.#plan && { assignmentLoad: this.#plan.load, plannedGroups: this.#plan.planned, assignmentReason: this.#plan.reason }),
+      ...(this.#plan && { assignmentLoad: this.#plan.load, plannedGroups: this.#plan.planned, assignmentReason: this.#plan.reason,
+        nextAssignmentSeconds: this.#plan.nextSeconds }),
       checkedMessages: this.#checked, matchedMessages: this.#matched,
       lastRequestAt: iso(this.lastRequest),
       ...(this.#lastMessage && { lastMessageAt: iso(this.#lastMessage) }),

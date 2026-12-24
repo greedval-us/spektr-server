@@ -16,6 +16,7 @@ export type ReplyOutcome = RootFailure | boolean | null | 'transient' | 'access'
 export interface ReplyQueue {
   beginEdit?(userId: string, item: Reply): Promise<EditReceipt>;
   enqueue(userId: string, item: Reply): Promise<void>;
+  nextDelay?(userId: string, readable: ReadonlySet<string>): Promise<number | undefined>;
   due(userId: string, priority?: ReadonlySet<string>, members?: ReadonlySet<string>, readable?: ReadonlySet<string>): Promise<PendingReply[]>;
   recordLimit?(userId: string, item: PendingReply, check: ReplyCheck): Promise<void>;
   settle(userId: string, item: PendingReply, resolved: ReplyOutcome, check?: ReplyCheck): Promise<void>;

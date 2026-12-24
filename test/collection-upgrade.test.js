@@ -16,7 +16,7 @@ const start = 1700000000;
 async function installPreviousSchema(pool, before='056_') {
   const directory = new URL('../migrations/', import.meta.url);
   const names = (await readdir(directory)).filter(name => /^\d+_.*\.sql$/.test(name) && name < before).sort();
-  assert.equal(names.at(-1), before==='056_'?'055_match_sender.sql':'056_recent_discussions.sql');
+  assert.equal(names.at(-1), before==='056_'?'055_match_sender.sql':before==='057_'?'056_recent_discussions.sql':'057_collection_safety.sql');
   await transaction(pool, async client => {
     await client.query('CREATE TABLE schema_migrations (filename text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())');
     for (const name of names) {
@@ -161,4 +161,43 @@ test('056 to 057 preserves outstanding intervals and isolates retries across res
     assert.equal(current.cursors.get(historyKey('-42')),902);
     assert.equal(current.cursors.get(historyKey('-43',51)),805);
     assert.equal(current.cursors.get(historyKey('-43',1)),702);
+  });
+
+test('057 to 058 keeps active holds, positions and reverse gaps and measures delivery',
+  {skip:!process.env.TEST_DATABASE_URL}, async t=>{
+    const schema='safety_'+randomUUID().replaceAll('-','');
+    const url=new URL(process.env.TEST_DATABASE_URL);
+    const admin=createPool(url.toString());
+    await admin.query('CREATE SCHEMA '+schema);
+    url.searchParams.set('options','-c search_path='+schema);
+    const pool=createPool(url.toString());
+    t.after(async()=>{
+      await pool.end();
+      try {await admin.query('DROP SCHEMA '+schema+' CASCADE');} finally {await admin.end();}
+    });
+    await installPreviousSchema(pool,'058_');
+    await seedPositions(pool);
+    await pool.query(`UPDATE telegram_discussion_cursors SET recent_gaps='[{"floor":560,"before":630}]'`);
+    await pool.query("INSERT INTO telegram_collection_holds VALUES ($1,'history:-42:0',1,901,1000,'empty_page',2,now()-interval '1 minute')",[userId]);
+    const before=await snapshot(pool,true);
+    await migrate(pool);
+    await migrate(pool);
+    assert.deepEqual(await snapshot(pool,true),before);
+    const history=createHistoryStore(pool);
+    const row=(await history.snapshot('reader',userId,start)).boundaries;
+    assert.equal(row.due()[0].attempt,2);
+    const {PostgresSources}=await import('../src/modules/monitoring/postgres.ts');
+    await pool.query(`INSERT INTO captured_messages (account,chat_id,message_id,body,sent_at,message_details)
+      VALUES ('reader',-42,1,'sample',now()-interval '2 seconds','{}'),
+      ('reader',-42,2,'sample',now()-interval '90 seconds','{"discussion":{}}'),
+      ('reader',-42,3,'sample',now()-interval '1 day','{"discussion":{}}')`);
+    const metrics=await new PostgresSources(pool).metrics();
+    assert.equal(metrics.messages.p50Ms,2000);
+    assert.equal(metrics.comments.p90Ms,90000);
+    assert.equal(metrics.history.count,1);
+    assert.equal(metrics.overdueHolds,1);
+    const stale=row.scope('history:-42:0',1,901);
+    await (await history.snapshot('reader',userId,start)).boundaries.scope('history:-42:0',1,901).defer('empty_page');
+    await stale.resolve();
+    assert.equal((await history.snapshot('reader',userId,start)).boundaries.scope('history:-42:0',1,901).paused.attempt,3);
   });

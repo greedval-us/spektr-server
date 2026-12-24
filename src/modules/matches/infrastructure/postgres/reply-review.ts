@@ -1,7 +1,7 @@
 import type { Pool } from 'pg';
 import { reviewableReasons } from '../../domain/reply-disposition.ts';
 
-// Only use an idle retry slot. Claim by revision and leave a normal due marker on crash.
+// One reserved review per sweep. Claim by revision and leave a normal due marker on crash.
 export async function reviewOne(pool: Pool, userId: string, members: string[]) {
   const { rows } = await pool.query<{ chatId: string; messageId: number; revision: string; edited: boolean; editPts: number|null }>(
     `WITH candidate AS (

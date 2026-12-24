@@ -1,3 +1,5 @@
+import { LatencyWindow } from '../../../shared/latency-window.ts';
+
 type Thresholds = { rows: number; bytes?: number };
 
 // Readers only need the ability to wait. They never own a database connection.
@@ -10,6 +12,8 @@ export class WriteLoad {
   readonly #rows: number;
   readonly #bytes: number;
   readonly #readers = new Set<() => void>();
+  readonly waiting = new LatencyWindow();
+  readonly duration = new LatencyWindow();
   #pendingRows = 0;
   #pendingBytes = 0;
   #committedRows = 0;
@@ -38,6 +42,7 @@ export class WriteLoad {
   finish(rows: number, bytes: number, elapsedMs: number, committed: boolean) {
     this.#pendingRows -= rows;
     this.#pendingBytes -= bytes;
+    this.duration.add(elapsedMs);
     this.#batches++;
     this.#lastBatchMs = Math.round(elapsedMs);
     if (committed) this.#committedRows += rows;
@@ -64,6 +69,7 @@ export class WriteLoad {
 
   snapshot() {
     return {
+      waiting: this.waiting.snapshot() ?? null, duration: this.duration.snapshot() ?? null,
       paused: this.#paused, pendingRows: this.#pendingRows, pendingBytes: this.#pendingBytes,
       committedRows: this.#committedRows, failedRows: this.#failedRows, batches: this.#batches,
       lastBatchMs: this.#lastBatchMs, pauses: this.#pauses,

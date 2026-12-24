@@ -1,3 +1,4 @@
+import { CollectionMetrics } from './collection-metrics.ts';
 import type { Pool } from 'pg';
 import { missingMembership } from '../targets/infrastructure/postgres/target-coverage.ts';
 import { transaction } from '../../db/pool.js';
@@ -13,7 +14,10 @@ const membership = `FROM telegram_memberships m JOIN telegram_membership_snapsho
 
 export class PostgresSources implements SourceStore {
   #pool: Pool;
-  constructor(pool: Pool) { this.#pool = pool; }
+  readonly #metrics: CollectionMetrics;
+  constructor(pool: Pool) { this.#pool = pool; this.#metrics = new CollectionMetrics(pool); }
+
+  metrics() { return this.#metrics.read(); }
 
   async deferred({ accountName, userId, chatId }: Identity, afterId: number) {
     const limit = 20;
@@ -100,7 +104,10 @@ export class PostgresSources implements SourceStore {
       CASE WHEN m.access_status IN ('awaiting_approval','membership_missing','detached') THEN 0 ELSE coalesce(counts.due,0) END AS "dueReplies",
       CASE WHEN m.access_status IN ('awaiting_approval','membership_missing','detached') THEN 0 ELSE coalesce(counts.recovering,0) END AS recovering,
       CASE WHEN m.access_status IN ('awaiting_approval','membership_missing','detached') THEN '' ELSE coalesce(counts.next_at,'') END AS "nextReplyAt",
-      coalesce(counts.reasons,'{}') AS "replyReasons",
+      (SELECT jsonb_build_object('boundaryReason',b.reason,'retryAt',floor(extract(epoch FROM b.retry_at)*1000))
+          FROM telegram_collection_holds b WHERE b.telegram_user_id=m.telegram_user_id
+          AND b.source='history:'||m.chat_id||':0') AS "historyBoundary",
+        coalesce(counts.reasons,'{}') AS "replyReasons",
       coalesce(counts.pending,0) AS pending, coalesce(counts.exhausted,0) AS exhausted, coalesce(h.cursor::text,'') AS "historyCursor"
       FROM filtered m
       LEFT JOIN page USING (account, chat_id, telegram_user_id)

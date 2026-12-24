@@ -1,10 +1,10 @@
 export type BoundaryReason = 'empty' | 'wrong_peer' | 'invalid' | 'not_before' | 'no_progress' | 'empty_page' | 'stale_page';
 export type Boundary = {
-  source: string; start: number; cursor: number; upper: number; reason: BoundaryReason; attempt: number; retryAt: number;
+  revision?: string; source: string; start: number; cursor: number; upper: number; reason: BoundaryReason; attempt: number; retryAt: number;
 };
 export interface BoundaryStore {
-  put(row: Boundary): Promise<void>;
-  clear(source: string): Promise<void>;
+  put(row: Boundary, revision?: string): Promise<string | void | null>;
+  clear(source: string, revision?: string): Promise<void>;
 }
 export type BoundaryScope = ReturnType<BoundaryRegistry['scope']>;
 
@@ -25,24 +25,39 @@ export class BoundaryRegistry {
     this.#report = report;
   }
 
+  due() {
+    const now = this.#now();
+    return [...this.#rows.values()].filter(row => row.retryAt <= now).sort((a,b) => a.retryAt - b.retryAt);
+  }
+
+  nextDelay() {
+    let next = Infinity;
+    const now = this.#now();
+    for (const row of this.#rows.values()) next = Math.min(next, row.retryAt);
+    return next === Infinity ? undefined : Math.max(0, next - now);
+  }
+
   scope(source: string, start: number, cursor: number) {
     const row = this.#rows.get(source);
     const previous = row?.start === start && row.cursor === cursor ? row : undefined;
     return {
+      retry: !!previous && previous.retryAt <= this.#now(),
       upper: previous?.upper ?? 0,
       paused: previous && previous.retryAt > this.#now() ? previous : undefined,
       defer: async (reason: BoundaryReason, upper = 0) => {
         const attempt = Math.min(3, (previous?.attempt ?? 0) + 1);
         const minutes = attempt === 1 ? 5 : attempt === 2 ? 15 : 60;
-        const next = { source, start, cursor, upper, reason, attempt, retryAt: this.#now() + minutes * 60000 };
-        await this.#store?.put(next);
+        const next: Boundary = { source, start, cursor, upper, reason, attempt, retryAt: this.#now() + minutes * 60000 };
+        const revision = await this.#store?.put(next, row?.revision);
+        if (revision === null) return next;
+        if (typeof revision === 'string') next.revision = revision;
         this.#rows.set(source, next);
         this.#report?.(this.#account, next);
         return next;
       },
       resolve: async () => {
-        if (!row) return;
-        await this.#store?.clear(source);
+        if (!row || this.#rows.get(source) !== row) return;
+        await this.#store?.clear(source, row.revision);
         this.#rows.delete(source);
       },
     };

@@ -105,7 +105,7 @@ test('session usage counts a promoted shared read once at dispatch and isolates 
   const { usage, day } = activity();
   assert.equal(day, 3);
   assert.deepEqual({ ...usage, averageQueueMs: 0 },
-    { interactive: 1, background: 0, live: 1, recovery: 0, maintenance: 0, messages: 0, retry: 1, probes: 0, sharedReads: 1, averageQueueMs: 0 });
+    { interactive: 1, background: 0, live: 1, recovery: 0, maintenance: 0, messages: 0, join: 0, fresh: 0, retry: 1, probes: 0, sharedReads: 1, averageQueueMs: 0 });
   usage.interactive = 100;
   assert.equal(activity().usage.interactive, 1);
 });

@@ -1,0 +1,42 @@
+import type { Pool } from 'pg';
+import { LatencyWindow } from '../../shared/latency-window.ts';
+
+// Read only the latest IDs. A burst cannot turn a monitoring refresh into a full scan.
+export async function measureCollection(pool: Pool) {
+  const {rows} = await pool.query<{ detected: Date; ms: number; comment: boolean }>(`
+    SELECT first_detected_at AS detected, extract(epoch FROM first_detected_at-sent_at)::float8 * 1000 AS ms,
+      jsonb_typeof(message_details->'discussion') = 'object' AS comment
+    FROM (SELECT first_detected_at,sent_at,message_details FROM captured_messages
+          ORDER BY id DESC LIMIT 12000) recent
+    WHERE first_detected_at >= now()-interval '1 hour' AND sent_at <= first_detected_at`);
+  const messages = new LatencyWindow(12000), comments = new LatencyWindow(12000), history = new LatencyWindow(12000);
+  for (const row of rows) {
+    const metric = row.ms > 3600000 ? history : row.comment ? comments : messages;
+    metric.add(row.ms,row.detected.getTime());
+  }
+  const {rows:[counts]} = await pool.query<{overdueHolds:number; overdueReplies:number; oldestSeconds:number; reviews:number}>(`
+    SELECT (SELECT count(*)::int FROM telegram_collection_holds WHERE retry_at<=now()) AS "overdueHolds",
+      count(*) FILTER (WHERE retry_at<=now())::int AS "overdueReplies",
+      count(*) FILTER (WHERE review_pending)::int AS reviews,
+      greatest(0,extract(epoch FROM now()-least(min(retry_at),
+        (SELECT min(retry_at) FROM telegram_collection_holds)))::int) AS "oldestSeconds"
+    FROM telegram_deferred_replies`);
+  return { ...counts, messages: messages.snapshot() ?? null, comments: comments.snapshot() ?? null,
+    history: history.snapshot() ?? null };
+}
+
+export class CollectionMetrics {
+  readonly #pool: Pool;
+  #pending?: ReturnType<typeof measureCollection>;
+  #until = 0;
+
+  constructor(pool: Pool) { this.#pool = pool; }
+
+  read() {
+    if (!this.#pending || Date.now() >= this.#until) {
+      this.#until = Date.now()+30000;
+      this.#pending = measureCollection(this.#pool).catch(error => { this.#until = 0; throw error; });
+    }
+    return this.#pending;
+  }
+}

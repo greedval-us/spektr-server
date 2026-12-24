@@ -55,7 +55,8 @@ function reader(account,sources,clock,stats) {
   const byId = new Map(), cursors=new Map(), expected=new Map(), written=new Map();
   const chats=sources.map(s=>s.entity);
   let lastDiscussionId=null, lastHistoryChat=null, interrupted=false;
-  const fresh=new Set();
+  const fresh=new Map(), regular=new Set();
+  let wave=0;
   const changedDiscussions=new Set();
   const active=sources.find(s=>s.discussion && s.count===640) ?? sources.find(s=>s.discussion);
   const issue = (s,first) => {
@@ -63,13 +64,16 @@ function reader(account,sources,clock,stats) {
     for(let i=first;i<s.count;i++) {
       const key=id+':'+(100+i*2);
       expected.set(key,clock.now);
-      if(first && s.discussion && i===s.count-1) fresh.add(key);
+      if (first && i===s.count-1) {
+        if (s.discussion) fresh.set(key,s===active);
+        else regular.add(key);
+      }
     }
   };
   for (const s of sources) {
     byId.set(utils.getPeerId(s.entity),s);
     byId.set(utils.getPeerId(s.group),s);
-    if (!s.discussion) cursors.set(utils.getPeerId(s.entity)+':0',99);
+    cursors.set(utils.getPeerId(s.entity)+':0',s.discussion ? 9 : 99);
     issue(s,0);
   }
   const client={
@@ -79,7 +83,7 @@ function reader(account,sources,clock,stats) {
     async invoke(rpc) {
       if (rpc instanceof Api.messages.GetDialogs) {
         const dialogs=sources.map(s=>new Api.Dialog({peer:utils.getPeer(s.entity),
-          topMessage:s.discussion?0:98+2*s.count,readInboxMaxId:0,unreadCount:0}));
+          topMessage:s.discussion?9:98+2*s.count,readInboxMaxId:0,unreadCount:0}));
         return new Api.messages.Dialogs({chats,dialogs,messages:[],users:[]});
       }
       assert.ok(rpc instanceof Api.channels.GetFullChannel);
@@ -140,10 +144,22 @@ function reader(account,sources,clock,stats) {
     if(written.has(key)) {stats.replays++;return;}
     written.set(key,clock.now);
     if(origin) stats.comments++; else stats.messages++;
+    // Inject a burst with other pages in flight after the restart.
+    if (wave===1 && !origin) {
+      wave++;
+      changedDiscussions.add(utils.getPeerId(active.entity));
+      const first = active.count;
+      active.count += 18;
+      issue(active,first);
+      const before = s.count;
+      s.count += 7;
+      issue(s,before);
+    }
   };
   return async()=>{
     let read=scan();
-    for(let pass=0;pass<40;pass++){
+    for(let pass=0;pass<80;pass++){
+      if (pass) clock.ready.set(account,clock.now+Math.min(60000,Math.max(15000,read.nextDelay() ?? Infinity)));
       try {await read({processMessage,isActive:()=>true,pause:()=>{}});}
       catch(error) {
         if(!interrupted || pass!==0) throw error;
@@ -151,6 +167,7 @@ function reader(account,sources,clock,stats) {
         read=scan();
       }
       if(pass===0) {
+        wave=1;
         changedDiscussions.add(utils.getPeerId(active.entity));
         for(const s of sources){
           const previous=s.count;
@@ -160,8 +177,9 @@ function reader(account,sources,clock,stats) {
       } else if (sources.every(s=>(s.discussion?s.state.cursor:cursors.get(utils.getPeerId(s.entity)+':0'))===98+2*s.count)){
         for(const key of expected.keys()) assert.ok(written.has(key),'missing '+key);
         assert.equal(written.size,expected.size);
-        for(const key of fresh) {
-          const hinted=key.startsWith(utils.getPeerId(active.group)+':');
+        assert.equal(wave,2);
+        for (const key of regular) stats.messageDelay.push(written.get(key)-expected.get(key));
+        for(const [key,hinted] of fresh) {
           (hinted?stats.activeDelay:stats.lastCommentDelay).push(written.get(key)-expected.get(key));
         }
         stats.expected+=expected.size;
@@ -172,23 +190,27 @@ function reader(account,sources,clock,stats) {
   };
 }
 
-for(const [sessions,total] of [[13,750],[20,1500],[30,3000],[50,5000]]) {
+for(const [sessions,total] of [[13,750],[13,1200],[20,1500],[30,3000],[50,5000]]) {
   const clock=new Clock();
-  const stats={expected:0,messages:0,comments:0,replays:0,interrupted:0,lastCommentDelay:[],activeDelay:[]};
+  const time=Date.now;
+  Date.now=()=>1700000000000+clock.now;
+  const stats={messageDelay:[],expected:0,messages:0,comments:0,replays:0,interrupted:0,lastCommentDelay:[],activeDelay:[]};
   const buckets=Array.from({length:sessions},()=>[]);
   for(let i=0;i<total;i++) buckets[Math.floor(i*sessions/total)].push(source(i));
+  assert.equal(buckets.reduce((sum,rows)=>sum+rows.length,0),total);
   const tasks=buckets.map((sources,i)=>reader(String(i+1),sources,clock,stats));
   const started=performance.now();
-  await Promise.all(tasks.map(run=>run()));
+  try { await Promise.all(tasks.map(run=>run())); } finally { Date.now=time; }
   assert.equal(stats.interrupted,sessions);
   assert.equal(stats.messages+stats.comments,stats.expected);
-  const {lastCommentDelay,activeDelay,...totals}=stats;
-  activeDelay.sort((a,b)=>a-b);
-  lastCommentDelay.sort((a,b)=>a-b);
-  const percentile=p=>Math.round(lastCommentDelay[Math.ceil(p*lastCommentDelay.length)-1]/1000);
+  const {lastCommentDelay,activeDelay,messageDelay,...totals}=stats;
+  const distribution = values => {
+    values.sort((a,b)=>a-b);
+    const seconds = p => Math.round(values[Math.ceil(p*values.length)-1]/1000);
+    return {n:values.length,p50:seconds(.5),p90:seconds(.9),p95:seconds(.95),max:seconds(1)};
+  };
   console.log(JSON.stringify({sessions,total,...totals,requests:clock.requests,
-    activeP50:Math.round(activeDelay[Math.ceil(sessions*.5)-1]/1000),
-    activeP90:Math.round(activeDelay[Math.ceil(sessions*.9)-1]/1000),
-    latestP50Seconds:percentile(.5),latestP90Seconds:percentile(.9),
+    commentsPollAndHints:distribution([...activeDelay,...lastCommentDelay]),
+    hints:distribution(activeDelay),poll:distribution(lastCommentDelay),messagePoll:distribution(messageDelay),
     virtualSeconds:Math.round(clock.now/1000),elapsedMs:Math.round(performance.now()-started)}));
 }

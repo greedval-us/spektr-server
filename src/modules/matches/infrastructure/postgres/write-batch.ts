@@ -2,7 +2,7 @@ import type { WriteLoad } from '../../application/write-load.ts';
 
 type Limits = { rows: number; bytes?: number };
 type Options = { key?: string; bytes?: number };
-type Write<T> = { value: T; options: Options; result: PromiseWithResolvers<void> };
+type Write<T> = { queued: number; value: T; options: Options; result: PromiseWithResolvers<void> };
 
 // Split only definite data or constraint failures. Losing the connection
 // during COMMIT leaves the outcome unknown and must not trigger a replay.
@@ -29,7 +29,7 @@ export class WriteBatch<T> {
   add(value: T, options: Options = {}) {
     const result = Promise.withResolvers<void>();
     this.#load?.admit(options.bytes ?? 0);
-    this.#waiting.push({ value, options, result });
+    this.#waiting.push({ value, options, result, queued: performance.now() });
     if (!this.#running) {
       this.#running = true;
       setImmediate(() => { void this.#flush(); });
@@ -56,6 +56,7 @@ export class WriteBatch<T> {
     const bytes = batch.reduce((sum, item) => sum + (item.options.bytes ?? 0), 0);
     try {
       await this.#write(batch.map(item => item.value));
+      this.#load?.waiting.add(started - batch[0]!.queued);
       this.#load?.finish(batch.length, bytes, performance.now() - started, true);
       for (const item of batch) item.result.resolve();
     } catch (error) {
@@ -64,6 +65,7 @@ export class WriteBatch<T> {
         await this.#commit(batch.slice(0, middle));
         await this.#commit(batch.slice(middle));
       } else {
+        this.#load?.waiting.add(started - batch[0]!.queued);
         this.#load?.finish(batch.length, bytes, performance.now() - started, false);
         for (const item of batch) item.result.reject(error);
       }

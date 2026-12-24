@@ -45,7 +45,7 @@ export interface ReaderOptions {
   health?: SessionHealth | undefined;
   userId: string;
   waits: Pick<UnreadWaitStore, 'remaining' | 'postpone'>;
-  scan: Scan;
+  scan: Scan & { nextDelay?: () => number };
   isActive(): boolean;
   processMessage: ProcessMessage;
   schedule?: { sweepMs: number; minimumSweepGapMs: number; retryMs: number; requestGapMs: number;
@@ -101,7 +101,7 @@ export type ReadOptions = MessageReader & {
   unavailable?: () => void;
 };
 export type DiscussionOptions = Pick<ReadOptions, 'client' | 'request' | 'invoke' | 'processMessage'> & UpdateHooks & {
-  forWork?(kind: 'live' | 'recovery'): Pick<MessageReader,'request'> & { invoke: Invoke };
+  forWork?(kind: 'fresh' | 'recovery'): Pick<MessageReader,'request'> & { invoke: Invoke };
   boundaries?: Snapshot['boundaries'];
   sweep?: DiscussionSweep;
   hinted?: boolean;

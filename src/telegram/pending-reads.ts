@@ -14,12 +14,12 @@ class SharedRead {
   readonly #subscribers = new Set<Subscriber>();
 
   priority = (): RequestPriority => {
-    let best: RequestPriority = 'retry';
+    let best: RequestPriority | undefined;
     for (const { context } of this.#subscribers) {
       const priority = currentPriority(context?.priority);
-      if (priorityRank[priority] > priorityRank[best]) best = priority;
+      if (!best || priorityRank[priority] > priorityRank[best]) best = priority;
     }
-    return best;
+    return best ?? 'retry';
   };
 
   subscribe(signal: AbortSignal | undefined, context: ReadContext | undefined) {

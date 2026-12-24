@@ -24,7 +24,7 @@ export async function collectRecent(options: DiscussionOptions, progress: Discus
   const guard = new CursorGuard<Api.Message>(start,m => !!m.peerId && utils.getPeerId(m.peerId) === groupId);
 
   async function read(after: number, offsetId = 0) {
-    const scoped = options.forWork?.(offsetId ? 'recovery' : 'live');
+    const scoped = options.forWork?.(offsetId ? 'recovery' : 'fresh');
     const reader = scoped ? { ...options, ...scoped } : options;
     const rows = await reader.request(() => client.getMessages(peer, {
       minId: after, limit, ...(offsetId && { offsetId }),

@@ -125,7 +125,7 @@ test('RPC metrics exclude local rejections and queued time and expire by minute'
   await assert.rejects(rpc.track('ignored', async () => { throw Error('blocked'); }, assert.fail));
   rpc.flood('updates.GetState');
   assert.deepEqual(rpc.summary(), { queued: 0, minute: 1, hour: 1, day: 1, averageMs: 150, floodWaits: 1,
-    usage: { averageQueueMs: 3000, sharedReads: 0, probes: 1, interactive: 0, live: 0, recovery: 0, maintenance: 0, messages: 0, background: 0, retry: 0 },
+    usage: { averageQueueMs: 3000, sharedReads: 0, probes: 1, interactive: 0, live: 0, recovery: 0, maintenance: 0, messages: 0, join: 0, fresh: 0, background: 0, retry: 0 },
     methods: [{ method: 'updates.GetState', requests: 1, floodWaits: 1 }] });
   now = 3600000;
   assert.equal(rpc.summary().hour, 0);

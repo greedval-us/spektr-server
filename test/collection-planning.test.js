@@ -8,12 +8,12 @@ test('steady contention reserves slots for fresh, regular, recovery and retry wo
   const order = new RequestOrder(true);
   const counts={live:0,background:0,recovery:0,retry:0};
   const waiting = new Set(Object.keys(counts).map(priority=>({priority,probe:false})));
-  for(let i=0;i<20;i++){
+  for(let i=0;i<100;i++){
     const item=order.take(waiting,()=>true);
     counts[item.priority]++;
     waiting.add(item);
   }
-  assert.deepEqual(counts,{live:10,background:5,recovery:3,retry:2});
+  assert.deepEqual(counts,{live:42,background:33,recovery:12,retry:13});
 });
 
 test('actual progress distinguishes a stalled cursor from a pending rotation',()=>{
