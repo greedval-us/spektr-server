@@ -2,7 +2,7 @@ import { isValidAccountName } from '../contracts/telegram.js';
 
 type Level = 'info' | 'warn' | 'error';
 type Output = Record<Level, (line: string) => void>;
-type Definition = readonly [Level, string, ('account' | 'connection' | 'scan')?];
+type Definition = readonly [Level, string, ('account' | 'connection' | 'scan' | 'boundary')?];
 
 // The template and severity are always selected here, never by data returned
 // from a database, Telegram or an RPC client.
@@ -30,7 +30,7 @@ const catalog = {
   'telegram.journal.failed': ['warn', 'Не удалось записать ошибку Telegram API в PostgreSQL.'],
   'telegram.wait.failed': ['warn', 'Не удалось сохранить паузу Telegram. Повторим запись при следующем запросе.'],
   'telegram.limit.failed': ['warn', 'Не удалось сохранить ограничение Telegram. Сервер повторит запись при следующем запросе.'],
-  'telegram.discussion.seek.unresolved': ['warn', 'Не удалось подтвердить границу мониторинга обсуждения. Продолжим с проверенной страницы.'],
+  'telegram.discussion.seek.unresolved': ['warn', 'Discussion boundary deferred for {account}', 'boundary'],
   'telegram.unread.wait.failed': ['warn', 'Не удалось сохранить срок паузы Telegram для чтения.'],
   'telegram.unread.scan.failed': ['warn', 'Не удалось завершить проверку непрочитанных сообщений для {account}.', 'scan'],
 } as const satisfies Record<string, Definition>;
@@ -38,7 +38,9 @@ const catalog = {
 export type LogEvent = keyof typeof catalog;
 export const logEvents = Object.freeze(Object.keys(catalog) as LogEvent[]);
 
+const reasons = new Set(['empty','wrong_peer','invalid','not_before','no_progress','empty_page','stale_page']);
 type LogContext = {
+  boundary: { accountName: string; reason: string; attempt: number };
   scan: ScanLog;
   account: { accountName: string };
   connection: { accountName: string; code: unknown };
@@ -95,6 +97,10 @@ export function createLogger(output: Output) {
     if (fields) {
       const name = context?.accountName;
       message = message.replace('{account}', isValidAccountName(name) ? JSON.stringify(name) : '<unknown>');
+      if (fields === 'boundary') {
+        const { reason, attempt } = (context ?? {}) as LogContext['boundary'];
+        message += ' ' + (reasons.has(reason) ? reason : 'unknown') + ' ' + (Number.isSafeInteger(attempt) ? attempt : 0);
+      }
       if (fields === 'scan') message += ' ' + scanFields(context ?? {});
       if (fields === 'connection') {
         const code = context && typeof context === 'object' && 'code' in context ? context.code : undefined;

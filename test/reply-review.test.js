@@ -30,7 +30,9 @@ test('legacy 337 + 70 markers get a single bounded review without duplicate or p
         CASE WHEN n<=300 OR n BETWEEN 329 AND 365 THEN 'unknown' ELSE 'unresolved' END
       FROM generate_series(1,407) n`);
     await pool.query(await migration('053_reply_context_review.sql'));
-    await pool.query(await migration('054_reply_checks.sql'));
+    for (const name of (await readdir(directory)).filter(n=>n.endsWith('.sql') && n>='054_').sort()) {
+      await pool.query(await migration(name));
+    }
     await pool.query(`
       INSERT INTO telegram_accounts(account,telegram_user_id) VALUES ('review',7);
       INSERT INTO telegram_membership_snapshots(account,telegram_user_id,synced_at) VALUES ('review',7,now());
@@ -72,6 +74,16 @@ test('legacy 337 + 70 markers get a single bounded review without duplicate or p
       count(*) FILTER (WHERE attempts=7 AND retry_at>now())::int AS scheduled
       FROM telegram_deferred_replies`);
     assert.deepEqual(rows, [{ total: 407, scheduled: 79 }]);
+    await pool.query(`UPDATE telegram_deferred_replies SET checked_at=now()-interval '25 hours'
+      WHERE attempts=8 AND last_reason='root_missing'`);
+    assert.equal((await queue.due('7',undefined,new Set(),allowed)).length,0);
+    const review=await queue.due('7',undefined,allowed,allowed);
+    assert.equal(review.length,1);
+    await queue.settle('7',review[0],'root_missing');
+    const next=await queue.due('7',undefined,allowed,allowed);
+    assert.equal(next.length,1);
+    assert.notEqual(next[0].messageId,review[0].messageId);
+    await queue.settle('7',next[0],'root_restricted');
     const marker = { chatId: '-45', messageId: 408, parentId: 90, rootId: 51 };
     await queue.enqueue('7',marker);
     const [original] = await queue.due('7');

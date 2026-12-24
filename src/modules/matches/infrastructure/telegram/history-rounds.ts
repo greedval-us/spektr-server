@@ -14,7 +14,7 @@ type RoundOptions = {
   availableHistory(): boolean;
   after: string | null;
   priority: Set<string>;
-  replay(): Promise<void>;
+  replay(checkpoint: () => Promise<void>): Promise<void>;
   saveHistory(id: string): Promise<void>;
   savePosition(id: string): Promise<void>;
   readPage(chat: HistoryTask, recentOnly?: boolean): Promise<HistoryPage[]>;
@@ -33,32 +33,34 @@ export async function readInRounds(dialogs: Dialogs, options: RoundOptions) {
   const manual: HistoryTask[] = [], recent: HistoryTask[] = [], background: HistoryTask[] = [];
   for (const task of ordered) {
     if (priority.has(idOf(task))) manual.push(task);
-    else if (task.discussion && rotation.recent.includes(idOf(task))) recent.push(task);
+    else if (task.discussion && (rotation.urgent.has(idOf(task)) || rotation.recent.includes(idOf(task)))) recent.push(task);
     else background.push(task);
   }
   let pending: (HistoryTask | RoundOptions['replay'])[] = [...manual, ...recent, options.replay, ...background];
   let lastHistory = '';
   let firstRound = true;
   let failure;
+  async function checkpoint() {
+    const refresh = options.nextRecent?.();
+    if (!refresh) return;
+    try {
+      await readPage(refresh, true);
+    } catch (error) {
+      const classified = safeError(error);
+      if (classified.code === 'RESOURCE_EXHAUSTED') throw classified;
+      check();
+      failure ??= classified;
+    }
+  }
   // A large backlog gets one page per round, as do quieter peers.
   while (pending.length) {
     const next: HistoryPage[] = [];
     for (const chat of pending) {
       // Give recent reads a checkpoint even when a sweep takes many minutes.
       // Never run a second writer in parallel or advance either rotation here.
-      const refresh = options.nextRecent?.();
-      if (refresh) {
-        try {
-          await readPage(refresh, true);
-        } catch (error) {
-          const classified = safeError(error);
-          if (classified.code === 'RESOURCE_EXHAUSTED') throw classified;
-          check();
-          failure ??= classified;
-        }
-      }
+      await checkpoint();
       if (typeof chat === 'function') {
-        await chat();
+        await chat(checkpoint);
         continue;
       }
       if (chat.discussion && !rotation.takePage(idOf(chat))) continue;

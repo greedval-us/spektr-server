@@ -1,4 +1,11 @@
+import { admission } from './capacity-policy.ts';
+
 export type Workload = {
+  pressure?: 'normal'|'elevated'|'high'|'critical';
+  stalled?: number;
+  fresh?: number;
+  warming?: boolean;
+  queueMs?: number;
   discussions?: number;
   requests: number;
   messages: number;
@@ -9,6 +16,7 @@ export type Capacity = {
   accountName: string;
   paced: boolean;
   groups?: number;
+  secondsSinceJoin?: number;
   channels?: number;
   waiting?: number;
   workload?: Workload;
@@ -24,7 +32,9 @@ function score(row: Capacity) {
   const waiting = row.waiting ?? 0;
   return 25 * groups / 80 + 25 * (work?.discussions ?? row.channels ?? 0) / 50 +
     20 * (work?.requests ?? 0) / 1200 + 15 * (work?.messages ?? 0) / 5000 +
-    10 * Math.min(1, (work?.delay ?? 0) / 900) + 5 * waiting / 10;
+    10 * Math.min(1, (work?.delay ?? 0) / 900) + 5 * waiting / 10 +
+    10 * Math.min(1, (work?.fresh ?? 0) / 180) + 10 * Math.min(1, (work?.queueMs ?? 0) / 5000) +
+    10 * Math.min(1, work?.stalled ?? 0);
 }
 
 // Raise the lightest accounts together. Compute shares in O(n log n) even
@@ -37,7 +47,7 @@ export class AssignmentPlan {
   constructor(rows: Capacity[], { pending, oldestSeconds }: Demand) {
     const ranked = rows.map(row => ({ row, load: score(row) })).sort((a,b) => a.load - b.load);
     this.ordered = ranked.filter(x => !x.row.paced).map(x => x.row.accountName);
-    const pool = ranked.filter(x => !x.row.workload?.suspended);
+    const pool = ranked.filter(x => !admission(x.row));
     const step = 25 / 80;
     let remaining = pending;
     let level = pool[0]?.load ?? 0;
@@ -69,7 +79,7 @@ export class AssignmentPlan {
       // assignment progressed for two hours, lift the soft limit for one turn.
       const spread = load - (pool[0]?.load ?? 0);
       const balanced = !pending || spread <= 1 || (planned > 0 && spread <= 5) || oldestSeconds >= 7200;
-      const reason = row.workload?.suspended ? 'unhealthy' : row.paced ? 'cooldown' : !balanced ? 'balancing' : '';
+      const reason = admission(row) || (row.paced ? 'cooldown' : !balanced ? 'balancing' : '');
       this.allocations.set(row.accountName, { load: Math.round(load), planned, reason });
       if (!reason) this.next ??= row.accountName;
     }

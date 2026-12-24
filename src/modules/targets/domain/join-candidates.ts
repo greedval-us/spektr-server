@@ -1,3 +1,4 @@
+import { admission } from './capacity-policy.ts';
 import { AssignmentPlan, type Capacity, type Demand } from './assignment-plan.ts';
 import { targetStatus } from '../../../contracts/targets.js';
 import type { JoinWork, TargetRow } from './target.ts';
@@ -28,7 +29,7 @@ export class JoinCandidates {
     const writers = readers.filter(a => a.acceptsJoins);
     this.plan = new AssignmentPlan(writers, demand);
     this.joinAccounts = this.plan.ordered;
-    this.#reader = writers.length ? undefined : readers[0]?.accountName;
+    this.#reader = writers.length ? undefined : readers.find(row => !admission(row))?.accountName;
   }
 
   get canAssignPending() { return !!this.plan.next || this.#reader !== undefined; }

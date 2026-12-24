@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
+import { createMatchWriter } from '../src/modules/matches/infrastructure/postgres/messages.js';
 import { createDiscussionStore } from '../src/modules/matches/infrastructure/postgres/discussion-store.js';
 import { createPool, migrate, saveMatches } from '../src/db/index.js';
 
@@ -29,6 +30,19 @@ test('PostgreSQL persists discussion cursors and enriches previous captures', {
       const state = await createDiscussionStore(pool).open(id);
       assert.equal(state.cursor, 20);
       assert.deepEqual(state.recent, recent);
+    });
+    await t.test('checked writes cannot overwrite a newer cursor or discard pending intervals',async()=>{
+      const id={...key,userId:'5430'};
+      const store=createDiscussionStore(pool);
+      await store.open(id,100);
+      await store.advance({...id,cursor:10},0);
+      await assert.rejects(store.advance({...id,cursor:90},0));
+      const recent={floor:20,top:800,before:120,gaps:[{floor:450,before:620}]};
+      await store.saveRecent(id,recent,null);
+      await assert.rejects(store.saveRecent(id,{floor:900,top:900,before:0},null));
+      const state=await createDiscussionStore(pool).open(id);
+      assert.equal(state.cursor,10);
+      assert.deepEqual(state.recent,recent);
     });
     await t.test('restart retains the initial monitoring date, post rotation and highest thread cursor', async () => {
       const other = { ...key, userId: '71423' };
@@ -94,6 +108,30 @@ test('PostgreSQL persists discussion cursors and enriches previous captures', {
       await saveMatches(pool, { ...replay, messageId: '13' }, []);
       const legacy = await pool.query('SELECT message_details FROM captured_messages WHERE message_id = 13');
       assert.deepEqual(legacy.rows[0].message_details, { discussion });
+    });
+    await t.test('50 accounts and 5000 sources persist each message and comment once after full replay',async()=>{
+      const write=createMatchWriter(pool);
+      const evidence=[{kind:'phrase',value:'event',matchedText:'event',priority:1,ruleId:'1'}];
+      for(let pass=0;pass<2;pass++){
+        for(let batch=0;batch<100;batch++){
+          const events=[];
+          for(let i=0;i<50;i++){
+            const account='load-'+i,chatId=String(-1000100000000-batch*50-i);
+            for(const isComment of [false,true]){
+              const details=isComment?{discussion:{channelId:'-1000999999999',rootId:'5',postId:'3'}}:{};
+              events.push(write({account,chatId,messageId:isComment?'12':'11',senderId:'8',
+                sentAt:new Date('2026-01-01T00:00:00Z'),text:'event',details},evidence));
+            }
+          }
+          await Promise.all(events);
+        }
+      }
+      const {rows}=await pool.query(`SELECT count(*)::int AS n,
+        count(DISTINCT (c.account,c.chat_id,c.message_id))::int AS unique_events,
+        count(*) FILTER (WHERE c.message_details ? 'discussion')::int AS comments
+        FROM captured_messages c JOIN message_matches m ON m.captured_message_id=c.id
+        WHERE c.account LIKE 'load-%'`);
+      assert.deepEqual(rows,[{n:10000,unique_events:10000,comments:5000}]);
     });
   } finally {
     await pool.end();

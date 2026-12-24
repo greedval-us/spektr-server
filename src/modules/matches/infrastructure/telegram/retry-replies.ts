@@ -16,6 +16,7 @@ import { safeError } from '../../../../telegram/group-errors.js';
 type RetryOptions = Pick<MessageReader, 'client'> & {
   memberships?: SweepMemberships;
   due?: PendingReply[];
+  checkpoint?(): Promise<void>;
   check?(): void; failed?(chatId: string, transient: boolean): void;
   requestsFor(check: () => void, chatId: string): { invoke: Invoke; request: MessageReader['request'] };
   snapshot: Snapshot; store: HistoryStore; account: string; userId: string;
@@ -29,6 +30,7 @@ export async function retryReplies(options: RetryOptions) {
   const batches = new ReplyBatches(options.client, due);
   const memberships = options.memberships ?? new SweepMemberships();
   for (const item of due) {
+    await options.checkpoint?.();
     options.check?.();
     const { chatId, messageId } = item;
     const check = new ReplyInspection();

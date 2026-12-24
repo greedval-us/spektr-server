@@ -89,10 +89,11 @@ export interface MessageReader {
   request<T>(run: () => Promise<T>, method?: string): Promise<T>;
 }
 export type ReadOptions = MessageReader & {
+  fresh?: Pick<MessageReader,'request'>;
   memberships?: SweepMemberships;
   invoke: Invoke; check(): void; processMessage: ProcessMessage;
   snapshot?: Snapshot | undefined;
-  advance?: ((topic: number, cursor: number) => Promise<void>) | undefined;
+  advance?: ((topic: number, cursor: number, expected: number) => Promise<void>) | undefined;
   eligible?: (() => Promise<boolean>) | undefined;
   defer?: ((id: number, ids: ReplyIds) => Promise<void>) | undefined;
   stalled?: () => void;
@@ -100,7 +101,10 @@ export type ReadOptions = MessageReader & {
   unavailable?: () => void;
 };
 export type DiscussionOptions = Pick<ReadOptions, 'client' | 'request' | 'invoke' | 'processMessage'> & UpdateHooks & {
+  forWork?(kind: 'live' | 'recovery'): Pick<MessageReader,'request'> & { invoke: Invoke };
+  boundaries?: Snapshot['boundaries'];
   sweep?: DiscussionSweep;
+  hinted?: boolean;
   recentOnly?: boolean;
   budget?: SweepBudget;
   localProgress?: boolean;

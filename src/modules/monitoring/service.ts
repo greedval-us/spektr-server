@@ -1,3 +1,5 @@
+import { collectionState } from './source-health.ts';
+import { replyDisposition } from '../matches/domain/reply-disposition.ts';
 import { sourcePageSize } from './ports.ts';
 import type { SourceStore, Identity, Command } from './ports.ts';
 import type { IncomingMessage } from '../matches/domain/message.ts';
@@ -58,7 +60,6 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
         const reading = row.paused || row.mode === 'off' ? 'paused' : !health ? 'offline' : !enabled ? 'no_rules' :
           health.waiting ? 'waiting' : health.stalled ? 'stale' : health.reading(row.chatId);
         const state = ['membership_missing', 'detached'].includes(row.accessStatus) ? 'unavailable' :
-          reading === 'current' && row.exhausted ? 'error' :
           reading === 'current' && row.pending ? 'retrying' : reading;
         const sample = health?.discussions?.report(row.chatId);
         const phase = health?.commentsState(row.chatId) ?? '';
@@ -76,7 +77,9 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
         if (index >= offset && index < offset + sourcePageSize) {
           const discussion = commentsState === 'current' || (['recovering','lagging','stalled'].includes(commentsState) && sample?.behind)
             ? sample : undefined;
-          sources.push({ ...row, state, commentsState, checkedAt: health?.checkedAt(row.chatId) ?? '',
+          sources.push({ ...row, state, commentsState,
+            collectionState: collectionState({state,phase,behind:sample?.behind,blocked:!!sample?.boundaryReason,
+              stalled:sample?.stalled,exhausted:row.exhausted,pending:row.pending}), checkedAt: health?.checkedAt(row.chatId) ?? '',
             ...(historyLagSeconds !== undefined && { historyLagSeconds }),
             ...(discussion && { discussion }) });
         }
@@ -89,7 +92,8 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
       positiveId(identity.userId);
       requireChatId(identity.chatId);
       if (!Number.isInteger(afterId) || afterId < 0 || afterId > 0x7fffffff) throw failure('INVALID_ARGUMENT');
-      return store.deferred(identity, afterId);
+      const page = await store.deferred(identity, afterId);
+      return { ...page, items: page.items.map(row => ({ ...row, disposition: replyDisposition(row.reason) })) };
     },
     async control(input: Command) {
       const { accountName, userId, chatId, action, revision } = input;

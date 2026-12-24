@@ -440,3 +440,71 @@ test('the first fast sample after a restart reads all 250 recent replies even wi
   assert.equal(f.state.cursor,200);
   assert.ok(f.state.recent.before>f.state.cursor);
 });
+
+test('an unresolved date does not consume pre-monitoring pages on every sweep or starve fresh replies',async()=>{
+  const f=fixture([root(5,15),...Array.from({length:700},(_,i)=>msg(100+i,50)),reply(830,102,5)],rpc=>{
+    if(rpc instanceof Api.messages.GetHistory && (rpc.offsetDate || (rpc.offsetId && !rpc.addOffset)))
+      return new Api.messages.Messages({messages:[],chats:[channel,group],users:[]});
+  });
+  f.state.cursor=99;
+  const { BoundaryRegistry }=await import('../src/modules/matches/domain/boundary-registry.ts');
+  const boundaries=new BoundaryRegistry('worker');
+  for(let i=0;i<3;i++) await f.scan({...managed(),boundaries});
+  assert.equal(f.state.cursor,99);
+  assert.ok(f.saved.some(row=>row.id===830));
+  assert.equal(f.calls.filter(r=>r instanceof Api.messages.GetHistory && r.addOffset<0).length,1);
+});
+
+test('foreign or unordered pages cannot commit across an unchecked interval',async()=>{
+  for(const bad of [[msg(110,110,{peerId:utils.getPeer(channel)})],[msg(115,112),msg(113,111)]]) {
+    const f=fixture([],rpc=>{
+      if(rpc instanceof Api.messages.GetHistory)
+        return new Api.messages.Messages({messages:[...bad].reverse(),chats:[channel,group],users:[]});
+    });
+    f.state.cursor=100;
+    await f.scan({...managed(),client:{getMessages:async()=>bad}}).catch(()=>{});
+    assert.equal(f.state.cursor,100);
+  }
+});
+
+test('two overlapping bursts persist distinct open intervals and drain after restart', async()=>{
+  const history=[root(5,15),...Array.from({length:1100},(_,i)=>reply(i+101,i+101,5))];
+  const f=fixture(history);
+  f.state.cursor=100;
+  const sweep=async()=>{
+    const o=managed();
+    o.sweep.progress.history(key.channelId,key.groupId,100,100,true);
+    await f.scan({...o,recentOnly:true});
+  };
+  await sweep();
+  for(let i=1201;i<=1600;i++) history.push(reply(i,i,5));
+  await sweep();
+  assert.equal(f.state.recent.top,1600);
+  assert.ok(f.state.recent.gaps.length);
+  for(let i=0;i<8;i++) await sweep();
+  assert.deepEqual(f.state.recent,{floor:1600,top:1600,before:0});
+  assert.deepEqual(f.saved.map(m=>m.id).sort((a,b)=>a-b),history.slice(1).map(m=>m.id));
+});
+
+test('recovery and live reads have separate RPC budgets including nested lookups', async()=>{
+  const f=fixture([root(5,15),...Array.from({length:800},(_,i)=>reply(i+101,i+101,5))]);
+  f.state.cursor=100;
+  const calls=[];
+
+  const client={getMessages:async(p,q)=>{
+    if(q.ids)return q.ids.map(id=>root(id,id+10));
+    const start=q.reverse?q.minId+1:(q.offsetId??901)-100;
+    const rows=Array.from({length:100},(_,i)=>reply(start+i,start+i,Math.floor(start/100)+1));
+    return q.reverse?rows:rows.reverse();
+  }};
+  await f.scan({...managed(),client,forWork:kind=>({request:async fn=>{calls.push(kind);return fn()}})});
+  assert.deepEqual(calls,['live','live','recovery','recovery','recovery','recovery']);
+});
+
+test('a valid anchor at the end of exactly one pre-window page resumes immediately',async()=>{
+  const f=fixture([root(5,15),...Array.from({length:100},(_,i)=>msg(100+i,50)),reply(200,100,5)]);
+  f.state.cursor=99;
+  await f.scan(managed());
+  assert.equal(f.state.cursor,200);
+  assert.deepEqual(f.saved.map(r=>r.id),[200]);
+});

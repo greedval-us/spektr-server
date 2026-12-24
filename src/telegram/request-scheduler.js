@@ -1,3 +1,4 @@
+import { CapacityWindow } from './capacity-window.ts';
 import { GlobalPace } from './global-pace.ts';
 /** @import { RequestSchedule, RpcReporter, ScheduleRequest } from './types.ts' */
 import { DialogBackoff } from './dialog-backoff.ts';
@@ -10,6 +11,7 @@ import { createRequestLimits } from './request-limits.ts';
 export function createRequestScheduler(waits, { globalGapMs, accountGapMs, maxQueued = 128, adaptive = false }) {
   if (!waits) throw new Error('Telegram scheduling requires a wait store.');
   const globalPace = new GlobalPace(globalGapMs, adaptive);
+  const capacity = new CapacityWindow(globalGapMs);
   const dispatcher = new RequestDispatcher(globalPace);
   const paces = new AccountPaces(accountGapMs);
   const limitsFor = createRequestLimits(waits, id => globalPace.flood(id, performance.now()));
@@ -33,6 +35,7 @@ export function createRequestScheduler(waits, { globalGapMs, accountGapMs, maxQu
           check?.();
           limits.checkWait();
         } }, async now => {
+          capacity.started(now,globalPace.gapMs(now));
           pace.started(now);
           try {
             const result = await send(signal);
@@ -50,6 +53,6 @@ export function createRequestScheduler(waits, { globalGapMs, accountGapMs, maxQu
         });
       }, priority, isDialog ? dialogs.readyAt : undefined);
     };
-    return Object.assign(schedule, { pacing: () => pace.snapshot() });
+    return Object.assign(schedule, { pacing: () => pace.snapshot(), pressure: () => capacity.level(performance.now()) });
   };
 }

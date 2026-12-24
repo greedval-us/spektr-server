@@ -1,5 +1,6 @@
 import { replyBatchLimit, replyPageSize } from '../../../../config/telegram.js';
 import type { Pool } from 'pg';
+import { reviewOne } from './reply-review.ts';
 import { deferredBatch } from '../../../../config/database.js';
 import type { PendingReply, Reply, ReplyOutcome, ReplyCheck, ReplyQueue } from '../../ports/history.ts';
 import { WriteBatch } from './write-batch.ts';
@@ -55,7 +56,7 @@ export class DeferredReplies implements ReplyQueue {
     await this.#pool.query(`INSERT INTO telegram_deferred_replies AS q (telegram_user_id, chat_id, message_id, edited, edit_pts, parent_message_id, root_message_id)
       SELECT * FROM unnest($1::bigint[], $2::bigint[], $3::integer[], $4::boolean[], $5::integer[], $6::integer[], $7::integer[])
       ON CONFLICT (telegram_user_id,chat_id,message_id)
-      DO UPDATE SET revision=DEFAULT, edited=true, attempts=0, retry_at=now(), last_reason='queued', review_pending=false,
+      DO UPDATE SET revision=DEFAULT, edited=true, attempts=0, safety_reviewed=false, retry_at=now(), last_reason='queued', review_pending=false,
         parent_message_id=excluded.parent_message_id, root_message_id=excluded.root_message_id,
         check_stage=NULL, check_result=NULL, telegram_error=NULL, checked_at=NULL,
         edit_pts=greatest(q.edit_pts, excluded.edit_pts)
@@ -99,6 +100,10 @@ export class DeferredReplies implements ReplyQueue {
           replyBatchLimit - replyPageSize]);
         rows.push(...extra.rows);
       }
+    }
+    if (!rows.length && members?.size && readable) {
+      const eligible = [...members].filter(id => readable.has(id));
+      if (eligible.length) rows.push(...await reviewOne(this.#pool,userId,eligible));
     }
     return rows.map(({ edited, editPts, ...row }) => ({
       ...row, ...(edited && { edited }), ...(editPts != null && { editPts }),
