@@ -17,6 +17,19 @@ test('PostgreSQL persists discussion cursors and enriches previous captures', {
   try {
     await migrate(pool);
     const key = { userId: '9007199254740993', channelId: '-1000000000101', groupId: '-1000000000500' };
+    await t.test('a recent gap survives restart separately from the chronological position', async () => {
+      const id = { ...key, userId: '5414' };
+      const store = createDiscussionStore(pool);
+      await store.open(id, 100);
+      await store.advance({ ...id, cursor: 20 });
+      const recent = { floor: 100, top: 800, before: 502 };
+      await store.saveRecent(id, recent);
+      await store.saveRecent(id, { ...recent, before: 700 });
+      await store.saveRecent(id, { floor: 100, top: 600, before: 401 });
+      const state = await createDiscussionStore(pool).open(id);
+      assert.equal(state.cursor, 20);
+      assert.deepEqual(state.recent, recent);
+    });
     await t.test('restart retains the initial monitoring date, post rotation and highest thread cursor', async () => {
       const other = { ...key, userId: '71423' };
       const thread = { ...other, postId: 861 };

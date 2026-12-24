@@ -5,6 +5,7 @@
 import { Api, utils } from 'teleproto';
 import { discussionSchedule } from '../../../../config/telegram.js';
 import { excludesCapture, isProtectedChat } from './message-dto.js';
+import { readDiscussionRange } from './discussion-range.ts';
 import { discussionPost } from './discussion-post.ts';
 import { rpcErrorName } from '../../../../telegram/group-errors.js';
 import { acknowledgeDiscussion, isMissingPost } from './discussion-receipts.js';
@@ -22,13 +23,9 @@ function discussionPosts(candidates, key) {
 
 /** @param {ThreadOptions} options @param {ThreadPage} page */
 async function processThreadPage(options, { post, peer, since, root, origin, protectedThread, cursor }) {
-  const { client, request, groupId, isActive, processMessage } = options;
-  if (cursor === 0 && post.date < since) {
-    const [prior] = await request(() => client.getMessages(peer, { replyTo: post.id, offsetDate: since, limit: 1 }), 'messages.GetReplies');
-    if (prior && prior.date < since && prior.peerId && utils.getPeerId(prior.peerId) === groupId) cursor = prior.id;
-  }
-  const page = await request(() => client.getMessages(peer, { replyTo: post.id, reverse: true,
-    minId: cursor, limit: discussionSchedule.commentsPerPage }), 'messages.GetReplies');
+  const { groupId, isActive, processMessage } = options;
+  const { page, after } = await readDiscussionRange(options, { peer, groupId, cursor, start: since, thread: post });
+  cursor = after;
   let readMaxId;
   for (const message of page) {
     if (!isActive()) return;

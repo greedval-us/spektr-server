@@ -89,3 +89,18 @@ test('monitoring exposes independent timeline and discussion delay without messa
   assert.equal(result.historyLagSeconds, 0);
   assert.equal(result.discussion, undefined);
 });
+
+test('waiting for rotation is distinct from a measured comment delay', async () => {
+  const health = new SessionHealth(900000);
+  health.chat('-1','current');
+  health.comments('-1','pending');
+  const store = {list:async()=>[{accountName:'a',chatId:'-1',userId:'1',mode:'all',pending:0,exhausted:0}]};
+  const monitor=createMonitoring(store,new SourceModes(store),{healthFor:()=>health},()=>true);
+  assert.equal((await monitor.list('',0)).delayed,0);
+  health.discussions.history('-1','-2',3,100,true);
+  health.discussions.recent('-1','-2',200,500);
+  const page=await monitor.list('',0);
+  assert.equal(page.delayed,1);
+  assert.equal(page.sources[0].commentsState,'recovering');
+  assert.equal(page.sources[0].discussion.lagSeconds,400);
+});

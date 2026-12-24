@@ -1,6 +1,8 @@
 // @ts-check
-/** @import { DiscussionOptions, MessageReader } from './types.ts' */
+/** @import { DiscussionOptions } from './types.ts' */
 /** @import { DiscussionState } from '../../ports/history.ts' */
+import { readDiscussionRange } from './discussion-range.ts';
+import { collectRecent } from './recent-discussion.ts';
 import { Api, utils } from 'teleproto';
 import { processGroupPage } from './discussion-page.js';
 import { createDiscussionResolver } from './discussion-origin.js';
@@ -37,22 +39,6 @@ async function linkedDiscussion({ channel, invoke, isActive, sweep }) {
       resolve: createDiscussionResolver(), protectedPosts: new Set() });
   }
   return linked;
-}
-
-/** @param {MessageReader} reader @param {Api.TypeInputPeer} peer @param {number} start @param {number} cursor */
-async function readGroupPage({ client, request }, peer, start, cursor) {
-  try {
-    if (cursor === 0) {
-      // Seek strictly before the boundary, including comments in the first monitored second.
-      const [prior] = await request(() => client.getMessages(peer, { offsetDate: start, limit: 1 }), 'messages.GetHistory');
-      if (prior && prior.date < start) cursor = prior.id;
-    }
-    const page = await request(() => client.getMessages(peer, { reverse: true, minId: cursor, limit: PAGE_SIZE }), 'messages.GetHistory');
-    return { page, after: cursor };
-  } catch (error) {
-    if (!isVisitorRestriction(error)) throw error;
-    return null;
-  }
 }
 
 /** @param {DiscussionOptions} options @param {Map<number, number>} reads @param {Api.TypeInputPeer} peer @param {Api.Channel} group */
@@ -92,24 +78,13 @@ export async function scanDiscussionFeed(options) {
   const start = Math.max(state.startedAt, channel.date ?? 0, options.localProgress ? options.monitoringStartedAt : 0);
   const peer = utils.getInputPeer(group);
   const sweep = options.localProgress ? options.sweep : undefined;
-  // The newest window has its own in-memory watermark. A jump over an unseen
-  // interval is safe here only because the durable cursor never follows it.
   /** @param {number} cursor */
   const recent = async cursor => {
     if (!sweep || protectedChat || sweep.sampled.has(channelId) ||
         sweep.sampled.size >= discussionSchedule.recentChannels || !sweep.progress.due(channelId) ||
         (options.budget && !options.budget.available(true)) || !isActive()) return;
     sweep.sampled.add(channelId);
-    const after = sweep.progress.beginRecent(channelId, groupId, cursor);
-    const latest = await options.request(() => options.client.getMessages(peer, { minId: after, limit: PAGE_SIZE }), 'messages.GetHistory');
-    if (!isActive()) return;
-    const page = latest.filter(m => m.id > after).reverse();
-    if (page.length) {
-      const result = await processGroupPage(options, { page, after, peer, start, linked });
-      if (!result || !isActive()) return;
-    }
-    const head = latest[0];
-    sweep.progress.recent(channelId, groupId, head?.id ?? after, head?.date ?? 0);
+    await collectRecent(options, sweep.progress, { key, state, linked, peer, start, cursor });
   };
   let recentFailure;
   try {
@@ -122,8 +97,13 @@ export async function scanDiscussionFeed(options) {
     recentFailure = error;
   }
   if (options.recentOnly || !isActive()) return;
-  const batch = await readGroupPage(options, peer, start, state.cursor);
-  if (!batch) return readPosts(state);
+  let batch;
+  try {
+    batch = await readDiscussionRange(options, { peer, groupId, start, cursor: state.cursor });
+  } catch (error) {
+    if (isVisitorRestriction(error)) return readPosts(state);
+    throw error;
+  }
   const result = await processGroupPage(options, { ...batch, peer, start, linked });
   if (!result) return;
   // A failed write, lookup or read receipt leaves the page available for replay.
@@ -133,9 +113,10 @@ export async function scanDiscussionFeed(options) {
   const advanced = result.cursor > state.cursor;
   if (advanced) await store.advance({ ...key, cursor: result.cursor });
   const more = advanced && batch.page.length === PAGE_SIZE && (batch.page[0]?.id ?? 0) > batch.after;
+  if (!more && !protectedChat && !recentFailure) options.onCompleteGroup?.(groupId, batch.page.length);
   if (protectedChat) sweep?.progress.forget(channelId);
   else {
-    sweep?.progress.history(channelId, groupId, result.cursor, batch.page.at(-1)?.date ?? 0, more);
+    sweep?.progress.history(channelId, groupId, result.cursor, batch.page.at(-1)?.date ?? 0, more, result.latestCommentDate);
     if (more && !recentFailure) await recent(result.cursor);
   }
   if (recentFailure) throw recentFailure;

@@ -29,10 +29,12 @@ export interface HistoryStore {
 }
 
 export type DiscussionKey = { userId: string; channelId: string; groupId: string };
-export type DiscussionState = { cursor: number; offsetId: number; startedAt: number };
+export type RecentRange = { floor: number; top: number; before: number };
+export type DiscussionState = { recent?: RecentRange; cursor: number; offsetId: number; startedAt: number };
 
 export interface DiscussionStore {
   open(key: DiscussionKey, startedAt?: number): Promise<DiscussionState>;
+  saveRecent(key: DiscussionKey, range: RecentRange): Promise<void>;
   advance(update: DiscussionKey & { cursor: number }): Promise<void>;
   threadPosition(key: DiscussionKey): Promise<number>;
   saveThreadPosition(update: DiscussionKey & { postId: number }): Promise<void>;

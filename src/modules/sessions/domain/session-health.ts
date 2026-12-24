@@ -1,7 +1,8 @@
+import { RollingVolume } from './rolling-volume.ts';
 import { RpcActivity } from './rpc-activity.ts';
 import { DiscussionProgress } from '../../matches/domain/discussion-progress.ts';
 
-export type Reading = 'current' | 'visitor' | 'paused' | 'unavailable' | 'protected' | 'error' | 'checking' | 'lagging';
+export type Reading = 'current' | 'visitor' | 'paused' | 'unavailable' | 'protected' | 'error' | 'checking' | 'lagging' | 'pending';
 type Chat = { state: Reading; expires?: number | undefined; checked: number };
 type SweepMetrics = {
   sweepRequests: number;
@@ -14,7 +15,23 @@ const iso = (time: number) => new Date(time).toISOString();
 
 // One instance per verified connection. No message bodies, credentials or invite links.
 export class SessionHealth {
-  readonly discussions = new DiscussionProgress();
+  readonly discussions: DiscussionProgress;
+  readonly #volume = new RollingVolume();
+  #plan: { load: number; planned: number; reason: string } | undefined;
+
+  allocation(plan: { load: number; planned: number; reason: string }) { this.#plan = plan; }
+
+  workload() {
+    const { hour, day } = this.#volume.totals(this.#now());
+    const rpc = this.rpc.summary();
+    return {
+      ...(this.#sweep && {discussions: this.#sweep.discussionChannels}),
+      requests: Math.max(rpc.hour, rpc.day / 24),
+      messages: Math.max(hour, day / 24),
+      delay: this.discussions.summary().commentLagSeconds ?? 0,
+      suspended: this.waiting || this.#phase === 'error' || this.#now() - this.#lastProgress > this.#staleMs,
+    };
+  }
   readonly #timelines = new Map<string, { top: number; cursor: number }>();
 
   timeline(id: string, top: number, pending: boolean) {
@@ -58,6 +75,7 @@ export class SessionHealth {
   probeFailures = 0;
 
   constructor(staleMs: number, now = Date.now) {
+    this.discussions = new DiscussionProgress(now);
     this.rpc = new RpcActivity(now);
     this.#now = now;
     this.#staleMs = staleMs;
@@ -66,7 +84,11 @@ export class SessionHealth {
 
   request() { this.lastRequest = this.#now(); this.probeFailures = 0; }
   message() { this.#lastMessage = this.#now(); }
-  processed(matched: boolean) { this.#checked++; if (matched) this.#matched++; }
+  processed(matched: boolean) {
+    this.#volume.add(this.#now());
+    this.#checked++;
+    if (matched) this.#matched++;
+  }
   wait(ms: number) { this.#waitUntil = Math.max(this.#waitUntil, this.#now() + ms); }
   get stalled() { return this.#phase === 'scanning' && !this.waiting && this.#now() - this.#lastProgress > this.#staleMs; }
   progress() { this.#lastProgress = this.#now(); }
@@ -121,9 +143,13 @@ export class SessionHealth {
     let failedChats = 0;
     for (const row of this.#chats.values()) if (row.state === 'error') failedChats++;
     const stale = this.#now() - this.#lastProgress > this.#staleMs;
-    const behind = this.#phase === 'current' && this.hasBacklog;
+    const discussions = this.discussions.summary();
+    const behind = this.#phase === 'current' && (this.#replyBacklog ||
+      discussions.recoveringDiscussions || Array.from(this.#chats.values()).some(chat => chat.state === 'lagging'));
     const collectionState = !hasRules ? 'no_rules' : this.waiting ? 'waiting' : stale ? 'stale' : behind ? 'lagging' : this.#phase;
     return { rpcActivity: this.rpc.summary(), collectionState, failedChats, ...this.#sweep,
+      ...discussions,
+      ...(this.#plan && { assignmentLoad: this.#plan.load, plannedGroups: this.#plan.planned, assignmentReason: this.#plan.reason }),
       checkedMessages: this.#checked, matchedMessages: this.#matched,
       lastRequestAt: iso(this.lastRequest),
       ...(this.#lastMessage && { lastMessageAt: iso(this.#lastMessage) }),

@@ -210,6 +210,16 @@ message SessionInfo {
   // Extra checks skipped during the last successful sweep of unchanged dialogs.
   optional uint32 idle_forums = 24;
   optional uint32 idle_discussions = 25;
+  optional uint32 assignment_load = 26;
+  optional uint32 planned_groups = 27;
+  optional string assignment_reason = 28;
+  optional uint32 comment_lag_seconds = 29;
+  optional uint32 fresh_comment_seconds = 30;
+  optional uint32 recovering_discussions = 31;
+  optional uint32 stalled_discussions = 32;
+  optional uint32 comment_eta_seconds = 33;
+  optional double comment_recovery_rate = 34;
+  optional uint32 scheduler_usage_percent = 35;
 }
 
 message RpcActivity {
@@ -320,6 +330,10 @@ message DiscussionProgress {
   string recent_checked_at = 5;
   uint32 pages = 6;
   bool behind = 7;
+  optional uint32 fresh_lag_seconds = 8;
+  optional double recovery_rate = 9;
+  optional uint32 eta_seconds = 10;
+  optional bool stalled = 11;
 }
 
 message MonitorPage {

@@ -22,7 +22,7 @@ type Candidate = {
 export class RequestDispatcher {
   readonly #pace: GlobalPace;
   readonly #waiting = new Set<Candidate>();
-  readonly #order = new RequestOrder();
+  readonly #order = new RequestOrder(true);
   #timer: NodeJS.Timeout | undefined;
   #armedAt = Infinity;
   #dispatching = false;

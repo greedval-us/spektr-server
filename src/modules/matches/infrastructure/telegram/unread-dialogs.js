@@ -49,7 +49,7 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
       if (snapshot && !entity.noforwards) health?.timeline?.(id, topDate, !!range);
     }
     if (!entity.noforwards && entity instanceof Api.Channel && dialog.topMessage > 0 && (forum || !pending.has(id))) {
-      versions.set(id, [entity.date, !!forum, !!entity.hasLink, dialog.topMessage, dialog.pts,
+      versions.set(id, [entity.date, String(entity.accessHash), !!entity.left, !!forum, !!entity.hasLink, dialog.topMessage, dialog.pts,
         dialog.unreadCount, dialog.readInboxMaxId].join(':'));
     }
     if (!entity.noforwards && !forum) health?.chat(id, pending.has(id) ? 'checking' : 'current');
@@ -79,7 +79,7 @@ export function planChecks(dialogs, checks, priority, health) {
       dialogs.discussions.delete(id);
       health?.comments(id, 'current');
       idleDiscussions++;
-    } else health?.comments(id, 'lagging');
+    } else health?.comments(id, 'pending');
   }
   return { idleForums, idleDiscussions };
 }

@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import { reserveNextTarget } from './infrastructure/postgres/join-queue.ts';
+import { reserveNextTarget, type Planning } from './infrastructure/postgres/join-queue.ts';
 import { processTargetRemoval, reconcileSharedChat } from './infrastructure/queue-maintenance.ts';
 import { createTargetCommands } from './application/commands.ts';
 import { createTargetQueries } from './application/queries.ts';
@@ -13,6 +13,7 @@ import type { MembershipDirectory } from './ports/accounts.ts';
 
 interface TargetDependencies {
   pool: Pool;
+  planning?: Planning;
   monitor: TelegramMonitor;
   assignmentProbes?: MembershipDirectory['assignmentProbes'];
   isReadyForAssignment?: MembershipDirectory['ready'];
@@ -24,7 +25,7 @@ interface TargetDependencies {
   onMembershipsChanged?: () => Promise<void>;
 }
 
-export function createTargetService({ pool, monitor, assignmentProbes, isReadyForAssignment = () => true, listSavedSessions,
+export function createTargetService({ pool, monitor, planning, assignmentProbes, isReadyForAssignment = () => true, listSavedSessions,
   refreshSessionMemberships, joinAttemptIntervalSeconds, sharedChatIds = [], sharedChatRetryMs, onMembershipsChanged }: TargetDependencies) {
   const directory: MembershipDirectory = {
     online: fallback => monitor?.connectedSessions?.() ?? (fallback ? [fallback] : []),
@@ -50,7 +51,7 @@ export function createTargetService({ pool, monitor, assignmentProbes, isReadyFo
     ...(onMembershipsChanged && { onMembershipsChanged }),
     processRemoval: () => processTargetRemoval(pool, monitor),
     reconcileShared: online => reconcileSharedChat(pool, monitor, online, sharedChatIds, sharedChatRetryMs),
-    reserve: () => reserveNextTarget(pool, directory.online, directory.ready, assignmentProbes),
+    reserve: () => reserveNextTarget(pool, directory.online, directory.ready, assignmentProbes, planning),
     join,
   });
   return { ...commands, ...createTargetQueries(repository), addBatch: batch.run, join, processNext: scheduler.processNext };
