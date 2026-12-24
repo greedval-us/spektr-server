@@ -1,7 +1,7 @@
 import type { PrioritySource, RequestPriority } from './types.ts';
 
 export const priorityRank = Object.freeze({
-  interactive: 3, live: 2, background: 1, recovery: 0.5, retry: 0,
+  interactive: 3, live: 2, messages: 2, maintenance: 0.25, background: 1, recovery: 0.5, retry: 0,
 } satisfies Record<RequestPriority, number>);
 
 export function currentPriority(source: PrioritySource = 'background'): RequestPriority {
@@ -14,9 +14,10 @@ export function currentPriority(source: PrioritySource = 'background'): RequestP
 type Candidate = { probe: boolean; priority: PrioritySource };
 const maxOvertakes = 4;
 // Under sustained contention. Unused slots immediately serve other work.
+
 const serviceOrder = [
-  'live','background','live','recovery','live','retry','live','background','live','recovery',
-  'live','background','live','background','live','retry','live','recovery','live','background',
+  'live','messages','background','live','recovery','live','messages','maintenance','live','messages',
+  'live','recovery','messages','live','background','live','messages','recovery','live','retry',
 ] as const;
 
 // Local and global queues each maintain their own fairness counter. A delayed
@@ -49,7 +50,7 @@ export class RequestOrder {
 
   *#ranked<T extends Candidate>(eligible: T[]) {
     const probes: T[] = [];
-    const groups: Record<RequestPriority, T[]> = { interactive: [], live: [], background: [], recovery: [], retry: [] };
+    const groups: Record<RequestPriority, T[]> = { interactive: [], live: [], messages: [], maintenance: [], background: [], recovery: [], retry: [] };
     for (const task of eligible) {
       if (task.probe) {
         probes.push(task);
@@ -65,7 +66,10 @@ export class RequestOrder {
     yield* groups.interactive;
     const preferred = this.#weighted ? serviceOrder[this.#slot] : undefined;
     if (preferred) yield* groups[preferred];
-    for (const key of ['live', 'background', 'recovery', 'retry'] as const) {
+    // Lend idle slots without moving another class's reservation.
+    if (preferred === 'maintenance') yield* groups.retry;
+    if (preferred === 'messages' && this.#slot < 10) yield* groups.background;
+    for (const key of ['live', 'messages', 'background', 'recovery', 'maintenance', 'retry'] as const) {
       if (key !== preferred) yield* groups[key];
     }
     if (this.#lastWasProbe) yield* probes;

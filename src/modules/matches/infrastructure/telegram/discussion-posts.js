@@ -2,6 +2,7 @@
 /** @import { ThreadOptions, ThreadPage, ThreadState } from './types.ts' */
 /** @import { DiscussionKey, DiscussionState } from '../../ports/history.ts' */
 /** @import { DiscussionPost } from './discussion-post.ts' */
+import { CursorGuard } from '../../domain/cursor-guard.ts';
 import { Api, utils } from 'teleproto';
 import { discussionSchedule } from '../../../../config/telegram.js';
 import { excludesCapture, isProtectedChat } from './message-dto.js';
@@ -24,8 +25,20 @@ function discussionPosts(candidates, key) {
 /** @param {ThreadOptions} options @param {ThreadPage} page */
 async function processThreadPage(options, { post, peer, since, root, origin, protectedThread, cursor }) {
   const { groupId, isActive, processMessage } = options;
-  const { page, after } = await readDiscussionRange(options, { peer, groupId, cursor, start: since, thread: post });
-  cursor = after;
+  const batch = await readDiscussionRange(options, { peer, groupId, cursor, start: since, thread: post, top: post.maxId });
+  let page = batch?.page;
+  if (!page) {
+    // A held post must not pin the rotation. Sample its head without a receipt or checkpoint.
+    if (!options.localProgress || protectedThread || !isActive()) return;
+    const reader = options.forWork?.('live') ?? options;
+    const rows = await reader.request(() => options.client.getMessages(peer, {
+      replyTo: post.id, minId: cursor, limit: discussionSchedule.commentsPerPage,
+    }), 'messages.GetReplies');
+    page = [...rows].reverse();
+    const guard = new CursorGuard(since, /** @param {Api.Message} m */ m => !!m.peerId && utils.getPeerId(m.peerId) === groupId);
+    guard.page(page,0);
+  }
+  cursor = batch?.after ?? cursor;
   let readMaxId;
   for (const message of page) {
     if (!isActive()) return;
@@ -36,7 +49,7 @@ async function processThreadPage(options, { post, peer, since, root, origin, pro
     }
     cursor = message.id;
   }
-  return { cursor, readMaxId, full: page.length === discussionSchedule.commentsPerPage };
+  return { cursor, readMaxId, deferred: !batch, full: page.length === discussionSchedule.commentsPerPage };
 }
 
 /** @param {ThreadOptions} options @param {DiscussionPost} post @param {ThreadState} thread */
@@ -60,12 +73,13 @@ async function scanPost(options, post, { key, state, peer, since, previous }) {
     if (protectedThread) rememberRestrictedThread?.({ ...origin, protectedSource: true });
     const page = await processThreadPage(options, { post, peer, since, root, origin, protectedThread, cursor });
     if (!page || !isActive()) return false;
+    if (page.deferred) return 'held';
     const group = discussion.chats?.find(chat => chat instanceof Api.Channel && utils.getPeerId(chat) === groupId);
     if (!options.localProgress && page.readMaxId && group instanceof Api.Channel && !group.min && group.accessHash != null) {
       await acknowledgeDiscussion(invoke, { peer: utils.getInputPeer(group), msgId: root.id, readMaxId: page.readMaxId }, true);
     }
     if (!isActive() || page.cursor <= previous) return false;
-    await store.advanceThread({ ...thread, cursor: page.cursor });
+    await store.advanceThread({ ...thread, cursor: page.cursor },previous);
     return page.full;
   } catch (error) {
     if (isMissingPost(error) || rpcErrorName(error) === 'CHANNEL_PRIVATE') return unavailable();
@@ -120,7 +134,12 @@ export async function scanDiscussionPosts(options, opened) {
     checked++;
     if (!isActive()) return false;
     const previous = cursors.get(post.id) ?? 0;
-    if (await scanPost(options, post, { key, state, peer, since, previous })) {
+    const outcome = await scanPost(options, post, { key, state, peer, since, previous });
+    if (outcome === 'held') {
+      options.budget?.unavailable.add(key.channelId);
+      continue;
+    }
+    if (outcome) {
       more = true;
       // Recent and hinted posts are checked again regardless of the historical cursor.
       if (!revisited.has(post.id)) holdRotation = true;

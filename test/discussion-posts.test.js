@@ -156,3 +156,23 @@ test('restricted timeline fallback recovers a stale thread without skipping the 
   assert.deepEqual(saved,[801,802,803]);
   assert.equal(cursor,803);
 });
+
+test('unresolved historical thread receives fresh comments and releases post rotation',async()=>{
+  const saved=[];
+  let position=75;
+  const source=post(21);
+  source.replies.maxId=800;
+  await scanDiscussionPosts({channel,groupId,userId:'1',monitoringStartedAt:100,localProgress:true,
+    isActive:()=>true,request:f=>f(),invoke:async()=>({messages:[comment(1,35)],chats:[group]}),
+    store:{open:async()=>({startedAt:100,cursor:0,offsetId:position}),threadCursors:async()=>new Map([[21,99]]),
+      setRotation:async row=>{position=row.offsetId;},advanceThread:async()=>assert.fail('unexpected advance')},
+    client:{getMessages:async(_,q)=>{
+      if(!q.replyTo) return q.offsetId?[source]:[];
+      if(q.reverse) return Array.from({length:100},(_,i)=>comment(100+i,50));
+      if(q.offsetDate || q.offsetId) return [];
+      return [comment(800,101)];
+    }},
+    processMessage:async m=>saved.push(m.id)});
+  assert.equal(position,0);
+  assert.deepEqual(saved,[800]);
+});

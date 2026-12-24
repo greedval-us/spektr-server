@@ -40,6 +40,6 @@ export class IdleChecks {
     const prior = this.#previous.get(id);
     const step = prior && prior.linkedId === linkedId ? Math.min(prior.step + 1, this.#intervals.length - 1) : 0;
     const delay = this.#intervals[step];
-    if (delay) this.#current.set(id, { linkedId, step, until: this.#now() + delay });
+    if (delay) this.#current.set(id, { linkedId, step, until: this.#now() + (linkedId ? Math.min(delay,180000) : delay) });
   }
 }

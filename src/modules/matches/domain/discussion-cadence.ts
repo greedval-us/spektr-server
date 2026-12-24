@@ -12,7 +12,7 @@ export class DiscussionCadence {
     const previous = this.#entries.get(id);
     const empty = count ? 0 : (previous?.version === version ? previous.empty : 0) + 1;
     const seconds = count >= 80 ? 15 : count >= 20 ? 60 : count ? 120 :
-      empty >= 4 ? 900 : empty >= 2 ? 600 : 300;
+      empty >= 4 ? 180 : empty >= 2 ? 120 : 60;
     this.#entries.set(id, { version, empty, until: this.#now() + seconds * 1000 });
   }
 

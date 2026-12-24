@@ -1,10 +1,11 @@
 // @ts-check
-/** @typedef {{cursor:number, started_at:Date, rotation_offset:number, recent_floor:number, recent_top:number, recent_before:number}} CursorRow */
+/** @typedef {{cursor:number, started_at:Date, rotation_offset:number, recent_floor:number, recent_top:number, recent_before:number, recent_gaps: import('../../ports/history.ts').Gap[]}} CursorRow */
+import { commitCursor } from './cursor-commit.ts';
 import { failure } from '../../../../errors.js';
 
 /** @param {import('pg').Pool} pool @returns {import('../../ports/history.ts').DiscussionStore} */
 export function createDiscussionStore(pool) {
-  const fields = 'cursor, started_at, rotation_offset, recent_floor, recent_top, recent_before';
+  const fields = 'cursor, started_at, rotation_offset, recent_floor, recent_top, recent_before, recent_gaps';
   return {
     async open({ userId, channelId, groupId }, startedAt) {
       const key = [userId, channelId, groupId];
@@ -24,23 +25,23 @@ export function createDiscussionStore(pool) {
         state = rows[0];
       }
       if (!state) throw failure('INTERNAL');
-      return { ...(state.recent_top && { recent: {floor: state.recent_floor, top: state.recent_top, before: state.recent_before} }),
+      return { ...(state.recent_top && { recent: {floor: state.recent_floor, top: state.recent_top, before: state.recent_before,
+        ...(state.recent_gaps.length && {gaps:state.recent_gaps})} }),
         cursor: state.cursor, startedAt: Math.floor(state.started_at.getTime() / 1000), offsetId: state.rotation_offset };
     },
-    async saveRecent({ userId, channelId, groupId }, { floor, top, before }) {
-      await pool.query(`UPDATE telegram_discussion_cursors
-        SET recent_floor=$4, recent_top=$5, recent_before=$6
+    async saveRecent({ userId, channelId, groupId }, { floor, top, before, gaps }, expected) {
+      const result = await pool.query(`UPDATE telegram_discussion_cursors
+        SET recent_floor=$4, recent_top=$5, recent_before=$6, recent_gaps=$7
         WHERE telegram_user_id=$1 AND channel_id=$2 AND group_id=$3
           AND recent_floor <= $4 AND recent_top <= $5
-          AND (recent_top < $5 OR $6 = 0 OR recent_before > $6)`,
-      [userId, channelId, groupId, floor, top, before]);
+          AND (recent_top < $5 OR recent_floor < $4 OR $6 = 0 OR recent_before > $6)
+          AND ($8::boolean OR (recent_floor=$9 AND recent_top=$10 AND recent_before=$11 AND recent_gaps=$12))`,
+      [userId, channelId, groupId, floor, top, before, JSON.stringify(gaps ?? []), expected === undefined,
+        expected?.floor ?? 0, expected?.top ?? 0, expected?.before ?? 0, JSON.stringify(expected?.gaps ?? [])]);
+      if (expected !== undefined && !result.rowCount) throw Error('Stale recent interval');
     },
-    async advance({ userId, channelId, groupId, cursor }) {
-      await pool.query(`
-        INSERT INTO telegram_discussion_cursors AS current (telegram_user_id, channel_id, group_id, cursor)
-        VALUES ($1, $2, $3, $4)
-        ON CONFLICT (telegram_user_id, channel_id, group_id) DO UPDATE SET cursor = excluded.cursor
-        WHERE current.cursor < excluded.cursor`, [userId, channelId, groupId, cursor]);
+    advance({ userId, channelId, groupId, cursor }, expected) {
+      return commitCursor(pool,'discussion',[userId,channelId,groupId],cursor,expected);
     },
     async threadPosition({ userId, channelId, groupId }) {
       /** @type {{ rows: {last_thread_id: number | null}[] }} */
@@ -64,11 +65,8 @@ export function createDiscussionStore(pool) {
       [userId, channelId, groupId, postIds]);
       return new Map(rows.map(row => [row.post_id, row.cursor]));
     },
-    async advanceThread({ userId, channelId, groupId, postId, cursor }) {
-      await pool.query(`INSERT INTO telegram_discussion_threads AS current (telegram_user_id, channel_id, group_id, post_id, cursor)
-        VALUES ($1, $2, $3, $4, $5) ON CONFLICT (telegram_user_id, channel_id, group_id, post_id)
-        DO UPDATE SET cursor = excluded.cursor WHERE current.cursor < excluded.cursor`,
-      [userId, channelId, groupId, postId, cursor]);
+    advanceThread({ userId, channelId, groupId, postId, cursor }, expected) {
+      return commitCursor(pool,'thread',[userId,channelId,groupId,postId],cursor,expected);
     },
   };
 }

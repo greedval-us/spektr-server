@@ -81,7 +81,7 @@ export async function scanDiscussionFeed(options) {
   /** @param {number} cursor */
   const recent = async cursor => {
     if (!sweep || protectedChat || sweep.sampled.has(channelId) ||
-        sweep.sampled.size >= discussionSchedule.recentChannels || !sweep.progress.due(channelId) ||
+        sweep.sampled.size >= discussionSchedule.recentChannels || (!options.hinted && !sweep.progress.due(channelId)) ||
         (options.budget && !options.budget.available(true)) || !isActive()) return;
     sweep.sampled.add(channelId);
     await collectRecent(options, sweep.progress, { key, state, linked, peer, start, cursor });
@@ -98,20 +98,27 @@ export async function scanDiscussionFeed(options) {
   }
   if (options.recentOnly || !isActive()) return;
   let batch;
+  const reader = options.hinted && sweep?.sampled.has(channelId)
+    ? { ...options, ...options.forWork?.('recovery') } : options;
   try {
-    batch = await readDiscussionRange(options, { peer, groupId, start, cursor: state.cursor });
+    batch = await readDiscussionRange(reader, { peer, groupId, start, cursor: state.cursor, top: state.recent?.top });
   } catch (error) {
     if (isVisitorRestriction(error)) return readPosts(state);
     throw error;
   }
-  const result = await processGroupPage(options, { ...batch, peer, start, linked });
+  if (!batch) {
+    if (!recentFailure) await recent(state.cursor);
+    if (recentFailure) throw recentFailure;
+    return true;
+  }
+  const result = await processGroupPage(reader, { ...batch, peer, start, linked });
   if (!result) return;
   // A failed write, lookup or read receipt leaves the page available for replay.
   if (!options.localProgress) await acknowledgePage(options, result.reads, peer, group);
   if (!isActive()) return false;
   if (!batch.page.length && !protectedChat) options.onEmptyGroup?.(groupId);
   const advanced = result.cursor > state.cursor;
-  if (advanced) await store.advance({ ...key, cursor: result.cursor });
+  if (advanced) await store.advance({ ...key, cursor: result.cursor },state.cursor);
   const more = advanced && batch.page.length === PAGE_SIZE && (batch.page[0]?.id ?? 0) > batch.after;
   if (!more && !protectedChat && !recentFailure) options.onCompleteGroup?.(groupId, batch.page.length);
   if (protectedChat) sweep?.progress.forget(channelId);

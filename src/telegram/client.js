@@ -61,6 +61,7 @@ export function createTelegramMonitor(options) {
           return recordError?.({ operation: 'rpc', accountName: name, userId, method, error, retryAt });
         });
         health.rpc.pacing = schedule.pacing;
+        health.rpc.pressure = schedule.pressure;
         client.onSharedRead = () => health.rpc.sharedRead();
         client.scheduleRequest = async (send, cancelled, method, check, priority) => {
           const result = await health.rpc.track(method, dispatch => schedule(dispatch, cancelled, method, check, priority),

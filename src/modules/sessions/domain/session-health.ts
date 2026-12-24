@@ -24,11 +24,17 @@ export class SessionHealth {
   workload() {
     const { hour, day } = this.#volume.totals(this.#now());
     const rpc = this.rpc.summary();
+    const discussions = this.discussions.summary();
     return {
+      pressure: this.rpc.pressure?.() ?? 'normal',
+      queueMs: rpc.usage.averageQueueMs,
+      stalled: discussions.stalledDiscussions ?? 0,
+      warming: !this.#lastSweep,
+      fresh: discussions.freshCommentSeconds ?? 0,
       ...(this.#sweep && {discussions: this.#sweep.discussionChannels}),
       requests: Math.max(rpc.hour, rpc.day / 24),
       messages: Math.max(hour, day / 24),
-      delay: this.discussions.summary().commentLagSeconds ?? 0,
+      delay: discussions.commentLagSeconds ?? 0,
       suspended: this.waiting || this.#phase === 'error' || this.#now() - this.#lastProgress > this.#staleMs,
     };
   }

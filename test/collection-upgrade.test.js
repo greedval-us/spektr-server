@@ -13,10 +13,10 @@ const key = { userId, channelId: '-1000000000101', groupId: '-1000000000500' };
 const thread = { ...key, postId: 87 };
 const start = 1700000000;
 
-async function installPreviousSchema(pool) {
+async function installPreviousSchema(pool, before='056_') {
   const directory = new URL('../migrations/', import.meta.url);
-  const names = (await readdir(directory)).filter(name => /^\d+_.*\.sql$/.test(name) && name < '056_').sort();
-  assert.equal(names.at(-1), '055_match_sender.sql');
+  const names = (await readdir(directory)).filter(name => /^\d+_.*\.sql$/.test(name) && name < before).sort();
+  assert.equal(names.at(-1), before==='056_'?'055_match_sender.sql':'056_recent_discussions.sql');
   await transaction(pool, async client => {
     await client.query('CREATE TABLE schema_migrations (filename text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())');
     for (const name of names) {
@@ -47,11 +47,11 @@ async function seedPositions(pool) {
   `);
 }
 
-async function snapshot(pool) {
+async function snapshot(pool, includeRecent = false) {
   const tables = ['telegram_history_starts', 'telegram_history_cursors', 'telegram_memberships',
     'telegram_discussion_cursors', 'telegram_discussion_threads', 'telegram_deferred_replies'];
   return Promise.all(tables.map(async name => (await pool.query(`
-    SELECT to_jsonb(t) - 'recent_floor' - 'recent_top' - 'recent_before' AS data
+    SELECT (to_jsonb(t) ${includeRecent ? '' : "- 'recent_floor' - 'recent_top' - 'recent_before'"} - 'recent_gaps' - 'safety_reviewed')::text AS data
     FROM ${name} t ORDER BY 1`)).rows));
 }
 
@@ -106,3 +106,59 @@ test('055 to 056 preserves collection positions, resumes and survives a second s
   const next = await createHistoryStore(pool).snapshot('reader', userId, start + 999);
   assert.equal(next.cursors.get(historyKey('-42')), 902);
 });
+
+test('056 to 057 preserves outstanding intervals and isolates retries across restarts and identities',
+  {skip:!process.env.TEST_DATABASE_URL}, async t=>{
+    const schema='safety_'+randomUUID().replaceAll('-','');
+    const url=new URL(process.env.TEST_DATABASE_URL);
+    const admin=createPool(url.toString());
+    await admin.query('CREATE SCHEMA '+schema);
+    url.searchParams.set('options','-c search_path='+schema);
+    const pool=createPool(url.toString());
+    t.after(async()=>{
+      await pool.end();
+      try {await admin.query('DROP SCHEMA '+schema+' CASCADE');} finally {await admin.end();}
+    });
+    await installPreviousSchema(pool,'057_');
+    await seedPositions(pool);
+    await pool.query('UPDATE telegram_discussion_cursors SET recent_floor=450,recent_top=980,recent_before=700 WHERE telegram_user_id=$1',[userId]);
+    await pool.query('INSERT INTO telegram_history_starts (telegram_user_id,started_at) VALUES (71423,to_timestamp($1))',[start]);
+    // Include the entire 056 reverse range, including the second identity's zeros.
+    const before=await snapshot(pool,true);
+    await migrate(pool);
+    assert.deepEqual(await snapshot(pool,true),before);
+    await migrate(pool);
+    assert.deepEqual(await snapshot(pool,true),before);
+    const state=await createDiscussionStore(pool).open(key);
+    assert.deepEqual(state.recent,{floor:450,top:980,before:700});
+    const history=createHistoryStore(pool);
+    const scope=async id=>(await createHistoryStore(pool).snapshot('reader',id,start)).boundaries.scope('d:1:1:0',start,450);
+    await (await scope(userId)).defer('empty');
+    await migrate(pool);
+    assert.equal((await scope(userId)).paused.reason,'empty');
+    assert.equal((await scope('71423')).paused,undefined);
+    await (await scope(userId)).resolve();
+    assert.equal((await scope(userId)).paused,undefined);
+    await assert.rejects(history.advance(userId,'-42',0,999,900));
+    await assert.rejects(createDiscussionStore(pool).advanceThread({...thread,cursor:999},300));
+    assert.deepEqual((await createDiscussionStore(pool).open(key)),state);
+    assert.deepEqual(await snapshot(pool,true),before);
+    const next=createDiscussionStore(pool);
+    await history.advance(userId,'-42',0,902,901);
+    await history.advance(userId,'-43',51,805,804);
+    await next.advance({...key,cursor:451},450);
+    await next.advanceThread({...thread,cursor:322},321);
+    const partial={...state.recent,before:600};
+    await next.saveRecent(key,partial,state.recent);
+    const resumed=await snapshot(pool,true);
+    await migrate(pool);
+    assert.deepEqual(await snapshot(pool,true),resumed);
+    const reopened=createDiscussionStore(pool);
+    assert.deepEqual(await reopened.open(key),{...state,cursor:451,recent:partial});
+    assert.equal(await reopened.threadPosition(key),87);
+    assert.deepEqual(await reopened.threadCursors({...key,postIds:[87,89]}),new Map([[87,322],[89,399]]));
+    const current=await createHistoryStore(pool).snapshot('reader',userId,start+100);
+    assert.equal(current.cursors.get(historyKey('-42')),902);
+    assert.equal(current.cursors.get(historyKey('-43',51)),805);
+    assert.equal(current.cursors.get(historyKey('-43',1)),702);
+  });

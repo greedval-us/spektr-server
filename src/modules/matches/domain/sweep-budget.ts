@@ -21,6 +21,8 @@ export class SweepBudget {
   constructor(cooldown = new ThreadCooldown()) { this.cooldown = cooldown; }
 
   #history = 0;
+  recentPages = 3;
+  limitRecovery() { this.recentPages = 2; }
   #discussion = 0;
   #threads = 0;
   #paused = new Set<string>();

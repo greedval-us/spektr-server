@@ -1,3 +1,5 @@
+import { commitCursor } from './cursor-commit.ts';
+import { collectionHolds } from './collection-holds.ts';
 import { DeferredReplies } from './deferred-replies.ts';
 import { historyKey } from '../../domain/history-position.ts';
 import type { Pool } from 'pg';
@@ -62,7 +64,7 @@ export function createHistoryStore(pool: Pool, deferred: ReplyQueue = new Deferr
       const targets = await pool.query<Visitor>(visitors, visitorParams(account, userId));
       return { startedAt: Math.floor(identity.started_at.getTime() / 1000), lastDiscussionId: identity.last_discussion_id,
         lastHistoryChat: identity.last_history_chat,
-        visitors: targets.rows, ...positions };
+        boundaries: await collectionHolds(pool, account, userId), visitors: targets.rows, ...positions };
     },
     async saveHistoryPosition(userId, chatId) {
       await pool.query('UPDATE telegram_history_starts SET last_history_chat=$2 WHERE telegram_user_id=$1', [userId, chatId]);
@@ -76,10 +78,8 @@ export function createHistoryStore(pool: Pool, deferred: ReplyQueue = new Deferr
         [...visitorParams(account, userId), target.id, target.chatId, target.value, target.kind]);
       return result.rowCount === 1;
     },
-    async advance(userId, chatId, topic, cursor) {
-      await pool.query(`INSERT INTO telegram_history_cursors AS h (telegram_user_id, chat_id, topic_id, cursor)
-        VALUES ($1, $2, $3, $4) ON CONFLICT (telegram_user_id, chat_id, topic_id)
-        DO UPDATE SET cursor = excluded.cursor WHERE h.cursor < excluded.cursor`, [userId, chatId, topic, cursor]);
+    advance(userId, chatId, topic, cursor, expected) {
+      return commitCursor(pool,'history',[userId,chatId,topic],cursor,expected);
     },
   };
 }

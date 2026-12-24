@@ -44,6 +44,8 @@ async function lockAccounts(client: PoolClient, names: string[], ids: string[], 
         WHERE m.account=a.account AND s.telegram_user_id=a.telegram_user_id AND m.kind='channel') AS channels,
       (SELECT count(*)::int FROM telegram_join_targets t WHERE t.account=a.account
         AND t.status IN ('assigned','joining','awaiting_approval')) AS waiting,
+      (SELECT extract(epoch FROM now()-max(t.assigned_from_queue_at))::int FROM telegram_join_targets t
+        WHERE t.account=a.account) AS "secondsSinceJoin",
       coalesce(p.next_attempt_at > now(), false) AS paced,
       EXISTS (SELECT 1 FROM telegram_account_restrictions r WHERE r.telegram_user_id = a.telegram_user_id) AS restricted
     FROM telegram_accounts a

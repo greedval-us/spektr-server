@@ -3,7 +3,7 @@ import { discussionSchedule } from '../../../config/telegram.js';
 
 // Per connection. Times from Telegram are seconds, observation times are local milliseconds.
 type Sample = {
-  advanced: number; trend: DiscussionTrend; freshLag?: number;
+  boundary?: { boundaryReason: string; retryAt: number }; advanced: number; trend: DiscussionTrend; freshLag?: number; sampledAt?: number;
   group: string; cursor: number; date: number; head: number; headDate: number;
   checked: number; recent: number; attempted: number; full: number; pages: number;
 };
@@ -28,14 +28,27 @@ export class DiscussionProgress {
     return sample;
   }
 
+  blocked(id: string, group: string, cursor: number, boundaryReason: string, retryAt: number) {
+    const row = this.#get(id, group);
+    row.boundary = { boundaryReason, retryAt };
+    row.cursor = cursor;
+    row.date = 0;
+    row.checked = this.#now();
+    row.full ||= 1;
+    row.trend = new DiscussionTrend();
+  }
+
   history(id: string, group: string, cursor: number, date: number, full: boolean, latestCommentDate?: number) {
     const row = this.#get(id, group);
+    delete row.boundary;
     if (cursor > row.cursor) row.advanced = this.#now();
     if (cursor !== row.cursor || date) row.date = date;
     row.cursor = cursor;
     row.pages++;
     row.checked = this.#now();
+    if (!full && !latestCommentDate) delete row.freshLag;
     if (!full && latestCommentDate && cursor >= row.head) {
+      row.sampledAt = row.checked;
       row.freshLag = Math.max(0, Math.floor(row.checked / 1000) - latestCommentDate);
     }
     row.full = full ? row.full + 1 : 0;
@@ -49,7 +62,9 @@ export class DiscussionProgress {
   recent(id: string, group: string, head: number, date: number, freshLag?: number) {
     const row = this.#get(id, group);
     row.recent = this.#now();
+    if (freshLag === undefined) delete row.freshLag;
     if (head > row.head) {
+      row.sampledAt = row.recent;
       row.head = head;
       row.headDate = date;
       if (freshLag !== undefined) row.freshLag = freshLag;
@@ -93,11 +108,15 @@ export class DiscussionProgress {
 
   allowance(id: string) {
     const row = this.#samples.get(id);
-    if (!row?.full) return 0;
+    if (!row?.full || row.boundary) return 0;
     const lag = row.date ? row.headDate - row.date : 0;
     if (lag >= 3600) return 16;
     if (lag >= 300 || row.full >= 4) return 8;
     return row.full >= 2 ? 4 : 2;
+  }
+
+  #validLag(row: Sample) {
+    return row.sampledAt !== undefined && this.#now() - row.sampledAt < 300000 && row.freshLag !== undefined;
   }
 
   summary() {
@@ -106,7 +125,7 @@ export class DiscussionProgress {
     let projection: { etaSeconds?: number; recoveryRate?: number } = {};
     let recoveringDiscussions = 0, stalledDiscussions = 0;
     for (const row of this.#samples.values()) {
-      if (row.freshLag !== undefined) freshCommentSeconds = Math.max(freshCommentSeconds ?? 0, row.freshLag);
+      if (this.#validLag(row)) freshCommentSeconds = Math.max(freshCommentSeconds ?? 0, row.freshLag!);
       if (!row.full) continue;
       recoveringDiscussions++;
       if (this.#now() - row.advanced > 900000) stalledDiscussions++;
@@ -133,8 +152,8 @@ export class DiscussionProgress {
       ? Math.max(0, row.headDate - row.date) : undefined;
     const stalled = !!row.full && this.#now() - row.advanced > 900000;
     return {
-      stalled, ...row.trend.estimate(lag, stalled),
-      ...(row.freshLag !== undefined && { freshLagSeconds: row.freshLag }),
+      ...row.boundary, stalled, ...row.trend.estimate(lag, stalled),
+      ...(this.#validLag(row) && { freshLagSeconds: row.freshLag }),
       ...(lag !== undefined && { lagSeconds: lag }),
       checkedAt: new Date(row.checked).toISOString(),
       ...(row.date && { cursorAt: new Date(row.date * 1000).toISOString() }),

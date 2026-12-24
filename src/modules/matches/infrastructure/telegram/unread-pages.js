@@ -10,6 +10,8 @@ import { safeError } from '../../../../telegram/group-errors.js';
 import { SweepMemberships } from './sweep-memberships.ts';
 import { unreadTopicPage } from './unread-dialogs.js';
 import { acknowledgeHistory } from './unread-receipts.js';
+import { probeBoundary } from '../../domain/boundary-probe.ts';
+import { CursorGuard } from '../../domain/cursor-guard.ts';
 import { paused } from './history-access.ts';
 
 export { unreadDialogs } from './unread-dialogs.js';
@@ -27,6 +29,11 @@ function historyQueries(chat, peer, { client, request }) {
       return prior?.peerId && utils.getPeerId(prior.peerId) === utils.getPeerId(peer) &&
         prior.date > 0 && prior.date < since ? prior.id : 0;
     },
+    /** @param {number} offsetId */
+    async probe(offsetId) {
+      const [row] = await request(() => client.getMessages(peer, { ...topic, offsetId, limit: 1 }), method);
+      return row;
+    },
     page: () => request(() => client.getMessages(peer, {
       reverse: true, minId: chat.cursor, limit: unreadSchedule.pageSize, ...end, ...topic,
     }), method),
@@ -35,12 +42,12 @@ function historyQueries(chat, peer, { client, request }) {
 
 /** @param {Unread} chat @param {number} start @param {ReturnType<typeof historyQueries>} queries @param {ReadOptions} options */
 async function initialize(chat, start, queries, { advance, eligible, check }) {
-  if (!advance || chat.initialSince === undefined) return true;
+  if (!advance || (chat.initialSince === undefined && chat.cursor !== 0)) return true;
   const prior = await queries.before(start);
   chat.cursor = chat.top === undefined ? prior : Math.min(chat.top, prior);
   check();
   if (eligible && !await eligible()) return false;
-  await advance(chat.topicId ?? timelineTopic, chat.cursor);
+  await advance(chat.topicId ?? timelineTopic, chat.cursor, 0);
   delete chat.initialSince;
   return chat.top === undefined || chat.cursor < chat.top;
 }
@@ -93,23 +100,60 @@ export async function readUnreadPage(chat, options) {
   if (chat.topics) return unreadTopicPage(chat, peer, invoke, snapshot, options.stalled);
 
   const start = Math.max(chat.joinedAt, monitoringStart(snapshot, utils.getPeerId(peer)), chat.initialSince ?? 0);
+  const chatId = utils.getPeerId(peer);
+  const scope = snapshot?.boundaries?.scope(['history',chatId,chat.topicId ?? 0].join(':'),start,chat.cursor);
+  const guard = new CursorGuard(start, /** @param {Api.Message} m */ m => !!m.peerId && utils.getPeerId(m.peerId) === chatId);
+  const sampleHeld = async () => {
+    options.stalled?.();
+    if (!scope || !advance || chat.top === undefined || chat.entity.noforwards) return;
+    const reader = options.fresh ?? options;
+    const topic = chat.topicId == null ? {} : {replyTo:chat.topicId};
+    const rows = await reader.request(() => options.client.getMessages(peer, {
+      ...topic, minId:chat.cursor, limit:unreadSchedule.pageSize,
+    }), chat.topicId == null ? 'messages.GetHistory' : 'messages.GetReplies');
+    check();
+    if (eligible && !await eligible()) return;
+    const page = [...rows].reverse();
+    guard.page(page,0);
+    const result = await processPage(chat,{peer,start,page},options);
+    if (result.writeError) throw result.writeError;
+  };
+  if (scope?.paused) { await sampleHeld(); return []; }
   const queries = historyQueries(chat, peer, options);
-  if (!await initialize(chat, start, queries, options)) return [];
-  const page = await queries.page();
+  if (!await initialize(chat, start, queries, options)) { await scope?.resolve(); return []; }
+  const received = await queries.page();
   if (eligible && !await eligible()) return [];
+  guard.page(received, 0);
+  const page = received.filter(m => m.id > chat.cursor && (chat.top === undefined || m.id <= chat.top));
+  if (chat.top !== undefined && chat.cursor < chat.top && !page.length) {
+    await scope?.defer('empty_page');
+    await sampleHeld();
+    return [];
+  }
   const result = await processPage(chat, { page, peer, start }, options);
   let cursor = result.processedThrough;
   const full = page.length === unreadSchedule.pageSize;
   // Seek over pre-join history without skipping the second of joining.
   if (chat.top !== undefined && cursor < chat.top && full && page.every(m => m.date < start)) {
-    cursor = Math.max(cursor, Math.min(await queries.before(start), chat.top));
+    let anchor = await queries.before(start);
+    if (anchor < cursor && scope) {
+      const probe = await probeBoundary(guard,scope,cursor,chat.top,queries.probe);
+      if (!probe.anchor) await scope.defer('stale_page',probe.upper);
+      anchor = probe.anchor;
+    }
+    if (anchor < cursor) {
+      await sampleHeld();
+      return [];
+    }
+    cursor = Math.min(anchor, chat.top);
   }
   if (cursor > chat.cursor) {
     check();
-    if (advance) await advance(chat.topicId ?? timelineTopic, cursor);
+    if (advance) await advance(chat.topicId ?? timelineTopic, cursor, chat.cursor);
     else await acknowledgeHistory(invoke, peer, chat.topicId, cursor);
   }
   if (result.writeError) throw result.writeError;
+  await scope?.resolve();
   const more = chat.top === undefined ? full : cursor < chat.top;
   if (!chat.topicId && !chat.visitor && cursor > chat.cursor) {
     options.processedThrough?.(page.findLast(m => m.id === cursor)?.date ?? 0, more);

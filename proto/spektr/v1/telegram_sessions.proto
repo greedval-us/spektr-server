@@ -246,6 +246,9 @@ message RpcUsage {
   uint32 probes = 6;
   // Subscribers joining a pending read, including later cancellations.
   uint32 shared_reads = 7;
+  optional uint32 recovery = 8;
+  optional uint32 messages = 9;
+  optional uint32 maintenance = 10;
 }
 
 message RpcMethodCount {
@@ -278,6 +281,7 @@ message DeferredReplyInfo {
   string rpc = 9;
   string checked_at = 10;
   string retry_at = 11;
+  optional string disposition = 12;
 }
 
 message DeferredReplyPage {
@@ -317,6 +321,7 @@ message SourceMonitor {
   // Non-empty only for non-member sources with a deferred queue. Read-only.
   optional string access_status = 21;
   DiscussionProgress discussion = 22;
+  optional string collection_state = 24;
   // Normal dialog timeline, independent of linked comments. Omitted if either date is unknown.
   optional uint32 history_lag_seconds = 23;
 }
@@ -334,6 +339,8 @@ message DiscussionProgress {
   optional double recovery_rate = 9;
   optional uint32 eta_seconds = 10;
   optional bool stalled = 11;
+  optional string boundary_reason = 12;
+  optional int64 retry_at = 13;
 }
 
 message MonitorPage {

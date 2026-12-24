@@ -79,7 +79,7 @@ test('manual checks raise the chosen chat while other history and deferred reads
   const health = { takeRequests: () => new Set([id(group)]), chat() {}, progress() {}, recordSweep() {} };
   const scan = createUnreadHistory(client, { historyStore, health });
   await scan({ isActive: () => true, pause() {}, async processMessage() {} });
-  assert.deepEqual(priorities, ['interactive', 'interactive', 'retry', 'background']);
+  assert.deepEqual(priorities, ['interactive', 'interactive', 'retry', 'messages']);
 });
 
 test('pausing a queued edit prevents dispatch and preserves the attempt budget', async t => {
