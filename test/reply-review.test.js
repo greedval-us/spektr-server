@@ -38,6 +38,17 @@ test('legacy 337 + 70 markers get a single bounded review without duplicate or p
       INSERT INTO telegram_membership_snapshots(account,telegram_user_id,synced_at) VALUES ('review',7,now());
       INSERT INTO telegram_memberships(account,chat_id,title,username,kind) VALUES ('review',-45,'Group','','channel')`);
     const sources = new PostgresSources(pool);
+    await pool.query(`INSERT INTO telegram_accounts(account,telegram_user_id) VALUES ('reassigned',8);
+      INSERT INTO telegram_membership_snapshots(account,telegram_user_id,synced_at) VALUES ('reassigned',7,now());
+      INSERT INTO telegram_memberships(account,chat_id,title,username,kind) VALUES ('reassigned',-90,'Old','','channel');
+      INSERT INTO telegram_deferred_replies (telegram_user_id,chat_id,message_id,retry_at)
+      VALUES (7,-90,411,now()), (7,-45,412,now())`);
+    const metrics = await sources.metrics();
+    assert.equal(metrics.commentWindowDays, 7);
+    assert.equal(metrics.overdueWithoutMembership, 1);
+    assert.equal(metrics.overdueReplies, 2);
+    await pool.query('DELETE FROM telegram_deferred_replies WHERE message_id IN (411,412)');
+    await pool.query("DELETE FROM telegram_membership_snapshots WHERE account='reassigned'");
     const [source] = await sources.list('', 0);
     assert.equal(source.pending, 407);
     assert.equal(source.recovering, 328);
@@ -90,6 +101,7 @@ test('legacy 337 + 70 markers get a single bounded review without duplicate or p
     for(const id of [1001,2001,2002,2003]) assert.ok(ids.has(id));
     const safety=saturated.filter(r=>r.messageId<329);
     assert.equal(safety.length,1);
+    assert.equal(safety[0].attempts, 8);
     assert.equal(await queue.nextDelay('7',allowed),0);
     await queue.settle('7',safety[0],'root_missing');
     await pool.query('DELETE FROM telegram_deferred_replies WHERE message_id>1000');
@@ -125,4 +137,11 @@ test('legacy 337 + 70 markers get a single bounded review without duplicate or p
     assert.equal(fresh.checkedAt,'');
     await queue.settle('7',(await queue.due('7'))[0],true);
     assert.deepEqual(await details(),[]);
+    await pool.query(`UPDATE telegram_deferred_replies SET checked_at=now()-interval '2 days'
+      WHERE attempts=8 AND last_reason='root_unverified' AND message_id=2`);
+    const [unverified] = await queue.due('7',undefined,allowed,allowed);
+    assert.equal(unverified.messageId, 2);
+    await queue.settle('7', unverified, 'root_unverified');
+    await pool.query("UPDATE telegram_deferred_replies SET checked_at=now()-interval '2 days' WHERE message_id=2");
+    assert.notEqual((await queue.due('7',undefined,allowed,allowed))[0]?.messageId, 2);
   });

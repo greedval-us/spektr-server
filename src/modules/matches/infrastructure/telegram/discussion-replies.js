@@ -1,9 +1,10 @@
 // @ts-check
 /** @import { LoadRoot, FetchRoots } from './types.ts' */
-/** @import { Discussion } from '../../domain/message.ts' */
-/** @typedef {Discussion | null | typeof pendingDiscussionCheck} Origin */
+/** @import { DiscussionOrigin } from '../../domain/message.ts' */
+/** @typedef {DiscussionOrigin | null | typeof pendingDiscussionCheck} Origin */
 import { Api, utils } from 'teleproto';
 import { discussionSchedule } from '../../../../config/telegram.js';
+import { CommentWindow } from '../../domain/comment-window.ts';
 import { discussionRootId, forwardedPost } from './discussion-origin.js';
 import { ReplyRootLoader, threadKey } from './reply-root-loader.ts';
 import { remember } from './discussion-cache.ts';
@@ -18,21 +19,25 @@ function classify(message, origin) {
   if (!candidate) return origin;
   // An automatic forward is itself a post. A send-as forward needs the
   // channel scan to verify which message is the actual discussion root.
-  if (!candidate.verified) return pendingDiscussionCheck;
+  if (!candidate.verified) {
+    // Keep an expired origin so the delivery gate discards the reply.
+    // An ambiguous forward cannot reopen that thread or become an ordinary message.
+    return CommentWindow.expired(origin.postDate) ? origin : pendingDiscussionCheck;
+  }
 }
 
 // One instance per account. Cache only identities, never Telegram messages.
 export class DiscussionReplies {
-  /** @type {Map<string, Discussion | null>} */
+  /** @type {Map<string, DiscussionOrigin | null>} */
   #threads = new Map();
   #loader = new ReplyRootLoader();
 
-  /** @param {string} key @param {Discussion | null} value */
+  /** @param {string} key @param {DiscussionOrigin | null} value */
   #remember(key, value) {
     remember(this.#threads, key, value, discussionSchedule.maxRecentThreads);
   }
 
-  /** @param {Discussion} origin */
+  /** @param {DiscussionOrigin} origin */
   rememberThread = origin => this.#remember(threadKey(origin.discussionChatId, origin.rootId), origin);
 
   /** @param {Api.Message} message */

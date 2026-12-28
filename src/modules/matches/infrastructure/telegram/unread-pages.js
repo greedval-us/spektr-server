@@ -104,8 +104,7 @@ export async function readUnreadPage(chat, options) {
   const boundary = () => snapshot?.boundaries?.scope(['history',chatId,chat.topicId ?? 0].join(':'),start,chat.cursor);
   let scope = boundary();
   const guard = new CursorGuard(start, /** @param {Api.Message} m */ m => !!m.peerId && utils.getPeerId(m.peerId) === chatId);
-  const sampleHeld = async () => {
-    options.stalled?.();
+  const readHead = async () => {
     if (!scope || !advance || chat.top === undefined || chat.entity.noforwards) return;
     const reader = options.fresh ?? options;
     const topic = chat.topicId == null ? {} : {replyTo:chat.topicId};
@@ -113,13 +112,29 @@ export async function readUnreadPage(chat, options) {
       ...topic, minId:chat.cursor, limit:unreadSchedule.pageSize,
     }), chat.topicId == null ? 'messages.GetHistory' : 'messages.GetReplies');
     check();
-    if (eligible && !await eligible()) return;
+    if (eligible && !await eligible()) throw paused;
     const page = [...rows].reverse();
     guard.page(page,0);
+    return page.filter(m => m.id > chat.cursor && m.id <= (chat.top ?? 0));
+  };
+  /** @param {Api.Message[] | undefined} page */
+  const sampleHeld = async page => {
+    options.stalled?.();
+    if (!page?.length) return;
     const result = await processPage(chat,{peer,start,page},options);
     if (result.writeError) throw result.writeError;
   };
-  if (scope?.paused) { await sampleHeld(); return []; }
+  if (scope?.paused) {
+    // An empty-page hold records the head we already sampled. A new top
+    // still receives a fresh read without advancing across an unknown gap.
+    const head = scope.sampledTop === chat.top ? undefined : await readHead();
+    await sampleHeld(head);
+    if (head && chat.top !== undefined) {
+      check();
+      await scope.rememberSample(chat.top);
+    }
+    return [];
+  }
   const queries = historyQueries(chat, peer, options);
   if (!await initialize(chat, start, queries, options)) {
     if (chat.cursor === chat.top && (!eligible || await eligible())) await scope?.resolve();
@@ -135,11 +150,20 @@ export async function readUnreadPage(chat, options) {
   }
   if (eligible && !await eligible()) return [];
   guard.page(received, 0);
-  const page = received.filter(m => m.id > chat.cursor && (chat.top === undefined || m.id <= chat.top));
+  let page = received.filter(m => m.id > chat.cursor && (chat.top === undefined || m.id <= chat.top));
   if (chat.top !== undefined && chat.cursor < chat.top && !page.length) {
-    await scope?.defer('empty_page');
-    await sampleHeld();
-    return [];
+    const head = await readHead();
+    // A reverse page can fail even for a single new message. Only commit
+    // the alternative read if it proves every ID from the cursor to the top.
+    if (!head || head.length !== chat.top - chat.cursor) {
+      await sampleHeld(head);
+      if (scope) {
+        check();
+        await scope.defer('empty_page', head ? chat.top : 0);
+      }
+      return [];
+    }
+    page = head;
   }
   const result = await processPage(chat, { page, peer, start }, options);
   let cursor = result.processedThrough;
@@ -153,7 +177,7 @@ export async function readUnreadPage(chat, options) {
       anchor = probe.anchor;
     }
     if (anchor < cursor) {
-      await sampleHeld();
+      await sampleHeld(await readHead());
       return [];
     }
     cursor = Math.min(anchor, chat.top);

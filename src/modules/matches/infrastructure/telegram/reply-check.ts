@@ -7,7 +7,7 @@ import { rpcErrorName } from '../../../../telegram/group-errors.js';
 // Never persist exception text, peer access hashes, message content or invite links.
 const safeNames = new Set(['CHANNEL_PRIVATE', 'CHAT_FORBIDDEN', 'USER_NOT_PARTICIPANT', 'CHANNEL_INVALID',
   'MSG_ID_INVALID', 'TOPIC_ID_INVALID', 'PEER_ID_INVALID', 'CHAT_ID_INVALID', 'USER_BANNED_IN_CHANNEL',
-  'INVITE_HASH_INVALID', 'INVITE_HASH_EXPIRED', 'TIMEOUT', 'RPC_CALL_FAIL', 'INTERNAL', 'AUTH_KEY_UNREGISTERED']);
+  'INVITE_HASH_INVALID', 'INVITE_HASH_EXPIRED', 'TIMEOUT', 'RPC_CALL_FAIL', 'RPC_ERROR', 'INTERNAL', 'AUTH_KEY_UNREGISTERED']);
 
 export function replyIds(message: Api.Message): ReplyIds {
   const header = message.replyTo;

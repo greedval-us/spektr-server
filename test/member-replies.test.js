@@ -5,6 +5,8 @@ import { createDiscussionUpdates } from '../src/modules/matches/infrastructure/t
 import { createMessageHandler } from '../src/modules/matches/infrastructure/telegram/incoming-messages.js';
 import { retryReplies } from '../src/modules/matches/infrastructure/telegram/retry-replies.ts';
 
+test.beforeEach(t => { t.mock.method(Date, 'now', () => 200_000); });
+
 function fixture(linked) {
   const group = new Api.Channel({ id: 777n, date: 10, accessHash: 7n, megagroup: true, hasLink: linked });
   const channel = new Api.Channel({ id: 333n, date: 10, accessHash: 3n, broadcast: true });
@@ -139,4 +141,111 @@ test('diagnostics identify a Telegram discussion proof pointing to a different g
   await retryReplies(options);
   assert.equal(checks.length,5);
   assert.ok(checks.every(check => check.stage === 'discussion' && check.result === 'wrong_peer' && check.rootId === 40));
+});
+
+test('the final member retry recovers a missing nested root once and still verifies its channel', async () => {
+  const { options, saved, results, root, calls } = fixture(true);
+  for (const row of options.due) row.attempts = 7;
+  const fetch = options.client.getMessages;
+  let probes = 0;
+  options.client.getMessages = async (peer, query) => {
+    if (!query.ids) {
+      probes++;
+      assert.deepEqual(query, { offsetId: 41, limit: 1 });
+      return [root];
+    }
+    if (query.ids.includes(40)) return [];
+    const replies = await fetch(peer, query);
+    for (const reply of replies) reply.replyTo = new Api.MessageReplyHeader({ replyToMsgId: 52, replyToTopId: 40 });
+    return replies;
+  };
+  await retryReplies(options);
+  assert.equal(probes, 1);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(results, Array(5).fill(true));
+  assert.equal(saved.length, 5);
+  assert.ok(saved.every(m => m.details.discussion.rootId === '40'));
+});
+
+test('a history probe never accepts a different ID or peer and never runs on early attempts', async () => {
+  const { options, saved, results, group } = fixture(true);
+  let probes = 0;
+  options.client.getMessages = async (_, query) => {
+    if (query.ids) return [];
+    probes++;
+    return [new Api.Message({ id: 61, date: 60, peerId: new Api.PeerChannel({ channelId: 999n }) }),
+      new Api.Message({ id: 60, date: 60, peerId: utils.getPeer(group) })];
+  };
+  await retryReplies(options);
+  assert.equal(probes, 0);
+  for (const row of options.due) row.attempts = 8;
+  await retryReplies(options);
+  assert.equal(probes, 1);
+  assert.deepEqual(saved, []);
+  assert.deepEqual(results, Array(10).fill('missing'));
+});
+
+test('an expired verified thread completes deferred edits without collecting or retrying', async t => {
+  t.mock.method(Date, 'now', () => (50 + 604800) * 1000);
+  const { options, saved, results } = fixture(true);
+  await retryReplies(options);
+  assert.deepEqual(saved, []);
+  assert.deepEqual(results, Array(5).fill(true));
+});
+
+test('the final history read recovers a reply, then applies the usual origin checks', async () => {
+  const { options, results, saved } = fixture(true);
+  options.due = [{ ...options.due[0], attempts: 7 }];
+  const fetch = options.client.getMessages;
+  options.client.getMessages = async (peer, query) => {
+    if (!query.ids) return fetch(peer, { ids: [61] });
+    return query.ids.includes(61) ? [] : fetch(peer, query);
+  };
+  await retryReplies(options);
+  assert.deepEqual(results, [true]);
+  assert.equal(saved[0].details.discussion.postId, '3');
+  assert.equal(Object.hasOwn(saved[0].details.discussion, 'postDate'), false);
+});
+
+test('a flood wait during a history supplement stops the batch immediately', async () => {
+  const { options, results, saved } = fixture(true);
+  options.due[0].attempts = 7;
+  const flood = { errorMessage: 'FLOOD_WAIT_90' };
+  options.client.getMessages = async (_, query) => {
+    if (!query.ids) throw flood;
+    return [];
+  };
+  await assert.rejects(retryReplies(options), error => error === flood);
+  assert.deepEqual(results, []);
+  assert.deepEqual(saved, []);
+});
+
+test('a timed out history supplement only delays missing messages in a shared batch', async () => {
+  const { options, results, saved } = fixture(true);
+  options.due[0].attempts = 7;
+  const fetch = options.client.getMessages;
+  options.client.getMessages = async (peer, query) => {
+    if (!query.ids) throw Error('TIMEOUT');
+    return (await fetch(peer, query)).filter(message => message.id !== 61);
+  };
+  await retryReplies(options);
+  assert.deepEqual(results, ['transient', true, true, true, true]);
+  assert.deepEqual(saved.map(m => m.messageId), ['62','63','64','65']);
+});
+
+test('a timed out root supplement preserves parents already recovered by Telegram', async () => {
+  const { options, results, saved, root } = fixture(true);
+  options.due[0].attempts = 7;
+  const fetch = options.client.getMessages;
+  options.client.getMessages = async (peer, query) => {
+    if (!query.ids) throw Error('TIMEOUT');
+    if (query.ids[0] instanceof Api.InputMessageReplyTo) return [root];
+    if (query.ids.includes(40)) return [];
+    const rows = await fetch(peer, query);
+    rows[0].replyTo = new Api.MessageReplyHeader({ replyToMsgId: 39 });
+    return rows;
+  };
+  await retryReplies(options);
+  assert.deepEqual(results, ['transient', true, true, true, true]);
+  assert.deepEqual(saved.map(m => m.messageId), ['62','63','64','65']);
 });

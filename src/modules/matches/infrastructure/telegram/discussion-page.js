@@ -1,7 +1,8 @@
 // @ts-check
-/** @import { Discussion } from '../../domain/message.ts' */
+/** @import { DiscussionOrigin } from '../../domain/message.ts' */
 /** @import { GroupPage, MessageReader, DiscussionOptions, LinkedGroup } from './types.ts' */
 import { Api, utils } from 'teleproto';
+import { CommentWindow } from '../../domain/comment-window.ts';
 import { createDiscussionResolver, discussionRootId } from './discussion-origin.js';
 import { excludesCapture, isProtectedChat } from './message-dto.js';
 import { isMissingPost } from './discussion-receipts.js';
@@ -35,8 +36,9 @@ export function createRootLoader({ client, request }, { page, peer, start }) {
 /** @param {DiscussionOptions} options @param {GroupPage & {after:number, linked: LinkedGroup}} context */
 export async function processGroupPage(options, context) {
   const { invoke, channel, isActive, processMessage, rememberRestrictedThread } = options;
-  const { page, after, start, linked: { channelId, groupId, protectedChat } } = context;
-  const findRoot = createRootLoader(options, context);
+  const { page, after, peer, linked: { channelId, groupId, protectedChat } } = context;
+  const start = Math.max(context.start, CommentWindow.firstSecond());
+  const findRoot = createRootLoader(options, { page, peer, start });
   let cursor = after;
   /** @param {number} id */
   const loadRoot = id => findRoot(id, cursor);
@@ -62,7 +64,7 @@ export async function processGroupPage(options, context) {
 
   // Complete all Telegram lookups before handing off any comment. A late
   // verification failure leaves this entire page eligible for another sweep.
-  /** @type {Array<{message: Api.Message, origin: Discussion}>} */
+  /** @type {Array<{message: Api.Message, origin: DiscussionOrigin}>} */
   const verified = [];
   for (const message of page) {
     if (!isActive()) return;
@@ -77,6 +79,7 @@ export async function processGroupPage(options, context) {
   let latestCommentDate;
   for (const { message, origin } of verified) {
     if (!isActive()) return;
+    if (!CommentWindow.accepts(origin.postDate, message.date)) continue;
     if (protectedChat || origin.protectedSource || protectedPosts.has(Number(origin.postId))) {
       rememberRestrictedThread?.({ ...origin, protectedSource: true });
     } else if (!excludesCapture(message)) {

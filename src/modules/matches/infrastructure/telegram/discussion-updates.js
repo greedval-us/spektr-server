@@ -1,8 +1,9 @@
 // @ts-check
-/** @import { Discussion } from '../../domain/message.ts' */
+/** @import { DiscussionOrigin } from '../../domain/message.ts' */
 import { Api, utils } from 'teleproto';
 import { discussionSchedule } from '../../../../config/telegram.js';
 import { DiscussionReplies } from './discussion-replies.js';
+import { CommentWindow } from '../../domain/comment-window.ts';
 import { discussionPost } from './discussion-post.ts';
 import { remember } from './discussion-cache.ts';
 import { excludesCapture } from './message-dto.js';
@@ -10,7 +11,7 @@ import { excludesCapture } from './message-dto.js';
 export { pendingDiscussionCheck } from './discussion-replies.js';
 
 export function createDiscussionUpdates() {
-  /** @type {Map<string, { hint: import('./discussion-post.ts').DiscussionPost | null, pts: number | undefined }>} */
+  /** @type {Map<string, { hint: import('./discussion-post.ts').DiscussionPost | undefined, restricted: boolean, pts: number | undefined }>} */
   const posts = new Map();
   const replies = new DiscussionReplies();
   /** @type {Set<string>} */
@@ -23,29 +24,28 @@ export function createDiscussionUpdates() {
       const key = utils.getPeerId(post.peerId) + ':' + post.id;
       const previous = posts.get(key);
       if (pts && previous?.pts && pts <= previous.pts) return false;
-      const hint = discussionPost(post);
-      if (hint?.protectedSource ?? excludesCapture(post)) {
-        // Preserve the restriction for cached discussion links without retaining the post.
-        remember(posts, key, { hint: null, pts }, discussionSchedule.maxPendingPostUpdates);
-        return false;
-      }
-      if (!hint) {
-        if (previous?.hint) posts.delete(key);
-        return false;
-      }
-      remember(posts, key, { hint, pts }, discussionSchedule.maxPendingPostUpdates);
-      return true;
+      const candidate = discussionPost(post);
+      const restricted = candidate?.protectedSource ?? excludesCapture(post);
+      const hint = !restricted && CommentWindow.open(candidate?.date) ? candidate : undefined;
+      // Retain the last sequence even when comments close. An old update
+      // must not restore a hint or lift a restriction on a cached thread.
+      if (!hint && !restricted && !previous) return false;
+      remember(posts, key, { hint, restricted: restricted || (!hint && !!previous?.restricted), pts: pts ?? previous?.pts },
+        discussionSchedule.maxPendingPostUpdates);
+      return !!hint;
     },
     /** @param {Api.Channel} channel */
     hintedPosts(channel) {
       const id = utils.getPeerId(channel);
       const hints = [];
-      for (const { hint: post } of posts.values()) if (post?.channelId === id) hints.push(post);
+      for (const { hint: post } of posts.values()) {
+        if (post?.channelId === id && CommentWindow.open(post.date)) hints.push(post);
+      }
       return hints;
     },
-    /** @param {Discussion} [origin] */
+    /** @param {DiscussionOrigin} [origin] */
     isProtectedSource(origin) {
-      return Boolean(origin && (origin.protectedSource || posts.get(origin.channelId + ':' + origin.postId)?.hint === null));
+      return Boolean(origin && (origin.protectedSource || posts.get(origin.channelId + ':' + origin.postId)?.restricted));
     },
     rememberThread: replies.rememberThread,
     liveOrigin: replies.liveOrigin,

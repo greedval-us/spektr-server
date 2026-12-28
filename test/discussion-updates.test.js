@@ -7,6 +7,8 @@ import { createDiscussionResolver } from '../src/modules/matches/infrastructure/
 import { createCapturePolicy } from '../src/modules/capture/domain/policy.ts';
 import { createMessageCollector } from '../src/modules/matches/application/collector.js';
 
+test.beforeEach(t => { t.mock.method(Date, 'now', () => 200_000); });
+
 test('a forwarded user reply respects the same channel pause in live and history delivery', async () => {
   const channel = new Api.PeerChannel({ channelId: 333n });
   const group = new Api.PeerChannel({ channelId: 777n });
@@ -46,7 +48,7 @@ test('a cached origin does not grant access to earlier or inaccessible group mes
   const discussions = createDiscussionUpdates();
   const entry = { name: 'reader', userId: '1', discussions, verified: { promise: Promise.resolve(true) } };
   const peerId = new Api.PeerChannel({ channelId: 777n });
-  const origin = { channelId: '-100333', discussionChatId: utils.getPeerId(peerId), postId: '3', rootId: '40' };
+  const origin = { channelId: '-100333', discussionChatId: utils.getPeerId(peerId), postId: '3', rootId: '40', postDate: 20 };
   discussions.rememberThread(origin);
   const delivered = [];
   const handler = createMessageHandler({ onMessage: message => delivered.push(message.messageId),
@@ -94,13 +96,15 @@ test('discussion hints keep plain scalar values and forget posts with closed com
   const replies = new Api.MessageReplies({ comments: true, channelId: 777n, replies: 5, maxId: 81 });
   const post = new Api.Message({ id: 10, date: 40, post: true, peerId, replies, message: 'large body',
     media: new Api.MessageMediaPhoto({}) });
-  updates.postUpdated(post);
+  updates.postUpdated(post, 10);
   replies.maxId = 100;
   const [hint] = updates.hintedPosts(peerId);
   assert.equal(hint.maxId, 81);
   assert.equal(Object.values(hint).every(value => ['number', 'string', 'boolean'].includes(typeof value)), true);
   assert.ok(Object.isFrozen(hint));
   replies.comments = false;
-  assert.equal(updates.postUpdated(post), false);
+  assert.equal(updates.postUpdated(post, 12), false);
+  replies.comments = true;
+  assert.equal(updates.postUpdated(post, 11), false);
   assert.deepEqual(updates.hintedPosts(peerId), []);
 });

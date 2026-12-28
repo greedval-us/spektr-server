@@ -370,6 +370,8 @@ message CollectionPerformance {
   uint32 overdue_replies = 5;
   uint32 oldest_seconds = 6;
   uint32 reviews = 7;
+  optional uint32 comment_window_days = 8;
+  optional uint32 overdue_without_membership = 9;
 }
 
 message MonitorPage {

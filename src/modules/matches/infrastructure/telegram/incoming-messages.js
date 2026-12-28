@@ -1,8 +1,9 @@
 // @ts-check
 /** @import { MessageEntry, MessageHandlerOptions, LoadRoot, FetchRoots } from './types.ts' */
-/** @import { Discussion, IncomingMessage } from '../../domain/message.ts' */
+/** @import { DiscussionOrigin, IncomingMessage } from '../../domain/message.ts' */
 /** @import { Edit, Reply } from '../../ports/history.ts' */
 import { replyIds } from './reply-check.ts';
+import { CommentWindow } from '../../domain/comment-window.ts';
 import { monitoringStart } from '../../domain/history-position.ts';
 import { LiveDeliveries } from '../../application/live-deliveries.ts';
 import { telegramConfig } from '../../../../config/telegram.js';
@@ -67,13 +68,17 @@ function readableInGroup({ chat, date }) {
   return !(chat instanceof Api.Channel && !chat.min && chat.date > date);
 }
 
-/** @param {MessageEntry} entry @param {Api.Message} message @param {string} chatId @param {Discussion} [discussion] @returns {IncomingMessage} */
+/** @param {MessageEntry} entry @param {Api.Message} message @param {string} chatId @param {DiscussionOrigin} [discussion] @returns {IncomingMessage} */
 function withOrigin(entry, message, chatId, discussion) {
   const normalized = toMessage(entry.name, message, chatId);
   const details = {
     ...normalized.details,
     ...(entry.userId && { sessionUserId: entry.userId }),
-    ...(discussion && { discussion: { ...discussion, ...discussionLinks(discussion, chatId, normalized.messageId) } }),
+    ...(discussion && { discussion: {
+      channelId: discussion.channelId, postId: discussion.postId,
+      discussionChatId: discussion.discussionChatId, rootId: discussion.rootId,
+      ...discussionLinks(discussion, chatId, normalized.messageId),
+    } }),
   };
   return { ...normalized, details };
 }
@@ -85,10 +90,10 @@ export function createMessageHandler({ historyEnabled = false, deferred, pressur
   /** @type {WeakSet<Promise<void>>} */
   const observedWrites = new WeakSet();
 
-  /** @param {MessageEntry} entry @param {Api.Message} message @param {Discussion} [source] @param {LoadRoot} [loadRoot] @param {string} [visitorId] @param {() => Promise<void>} [defer] @param {Edit} [edit] */
+  /** @param {MessageEntry} entry @param {Api.Message} message @param {DiscussionOrigin} [source] @param {LoadRoot} [loadRoot] @param {string} [visitorId] @param {() => Promise<void>} [defer] @param {Edit} [edit] */
   async function processMessage(entry, message, source, loadRoot, visitorId, defer, edit) {
     if (!isGroupMessage(message)) return;
-    /** @type {Discussion | typeof pendingDiscussionCheck | undefined} */
+    /** @type {DiscussionOrigin | typeof pendingDiscussionCheck | undefined} */
     let discussion = source;
     const chatId = utils.getPeerId(message.peerId);
     /** @param {string} id */
@@ -112,6 +117,7 @@ export function createMessageHandler({ historyEnabled = false, deferred, pressur
     if (discussion && (chatId !== discussion.discussionChatId || !allowed(discussion.channelId))) return;
     if (discussion && message.date < monitoringStart(entry.monitoring, discussion.channelId)) return;
     if (discussion && !visitorId) entry.discussions?.rememberThread(discussion);
+    if (discussion && !CommentWindow.accepts(discussion.postDate, message.date)) return;
     const incoming = withOrigin(entry, message, chatId, discussion);
     if (edit?.edited) {
       incoming.liveEdit = true;

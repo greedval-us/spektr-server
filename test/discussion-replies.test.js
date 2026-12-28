@@ -8,6 +8,8 @@ import { readUnreadPage } from '../src/modules/matches/infrastructure/telegram/u
 import { discussionSchedule } from '../src/config/telegram.js';
 import { WriteLoad } from '../src/modules/matches/application/write-load.ts';
 
+test.beforeEach(t => { t.mock.method(Date, 'now', () => 200_000); });
+
 const chat = new Api.Channel({ id: 777n, accessHash: 7n, date: 10, megagroup: true, hasLink: true });
 const group = utils.getPeer(chat);
 const channel = new Api.PeerChannel({ channelId: 333n });

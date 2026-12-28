@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { CommentWindow } from '../matches/domain/comment-window.ts';
 import { LatencyWindow } from '../../shared/latency-window.ts';
 
 // Read only the latest IDs. A burst cannot turn a monitoring refresh into a full scan.
@@ -14,14 +15,23 @@ export async function measureCollection(pool: Pool) {
     const metric = row.ms > 3600000 ? history : row.comment ? comments : messages;
     metric.add(row.ms,row.detected.getTime());
   }
-  const {rows:[counts]} = await pool.query<{overdueHolds:number; overdueReplies:number; oldestSeconds:number; reviews:number}>(`
+  const {rows:[counts]} = await pool.query<{
+    overdueHolds: number; overdueReplies: number; overdueWithoutMembership: number; oldestSeconds: number; reviews: number;
+  }>(`
     SELECT (SELECT count(*)::int FROM telegram_collection_holds WHERE retry_at<=now()) AS "overdueHolds",
       count(*) FILTER (WHERE retry_at<=now())::int AS "overdueReplies",
+      count(*) FILTER (WHERE retry_at<=now() AND NOT EXISTS (
+        SELECT 1 FROM telegram_membership_snapshots s
+        JOIN telegram_accounts a USING(account,telegram_user_id)
+        JOIN telegram_memberships m USING(account)
+        WHERE s.telegram_user_id=q.telegram_user_id AND m.chat_id=q.chat_id
+      ))::int AS "overdueWithoutMembership",
       count(*) FILTER (WHERE review_pending)::int AS reviews,
       greatest(0,extract(epoch FROM now()-least(min(retry_at),
         (SELECT min(retry_at) FROM telegram_collection_holds)))::int) AS "oldestSeconds"
-    FROM telegram_deferred_replies`);
-  return { ...counts, messages: messages.snapshot() ?? null, comments: comments.snapshot() ?? null,
+    FROM telegram_deferred_replies q`);
+  return { ...counts, commentWindowDays: CommentWindow.days,
+    messages: messages.snapshot() ?? null, comments: comments.snapshot() ?? null,
     history: history.snapshot() ?? null };
 }
 

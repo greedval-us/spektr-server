@@ -27,8 +27,11 @@ export function transientReason(error: unknown) {
   if (failure.code === 'DEADLINE_EXCEEDED') return 'TIMEOUT';
   if (failure.code !== 'UNAVAILABLE') return;
   const name = rpcErrorName(error);
+  const rpcCode = codeOf(error);
+  if (name === 'RPC_ERROR' && (rpcCode === 500 || rpcCode === '500')) return name;
+  if (!name && error instanceof Error && error.message === 'TIMEOUT') return 'TIMEOUT';
   if (name) return transientRpc.has(name) ? name : undefined;
-  const code = codeOf(error) ?? ('cause' in error ? codeOf(error.cause) : undefined);
+  const code = rpcCode ?? ('cause' in error ? codeOf(error.cause) : undefined);
   if (isTransportCode(code)) return code;
   if (connectionTimeout(error)) return 'TIMEOUT';
 }

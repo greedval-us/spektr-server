@@ -51,6 +51,15 @@ test('one preview grant and two batch reads verify twelve replies without seedin
   assert.deepEqual(state.results.slice(12), Array(12).fill('access'));
 });
 
+test('an exhausted guest retry never falls back to member history', async () => {
+  const { options, state } = fixture();
+  for (const item of options.due) item.attempts = 8;
+  options.client.getMessages = async (_, query) => { state.calls.push(query); return []; };
+  await retryReplies(options);
+  assert.deepEqual(state.calls, [{ ids: options.due.map(item => item.messageId) }]);
+  assert.deepEqual(state.results, Array(12).fill('missing'));
+});
+
 test('preview revocation during the shared root lookup prevents every write', async () => {
   const { options, state } = fixture();
   const fetch = options.client.getMessages;

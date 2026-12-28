@@ -1,7 +1,11 @@
 import { replyPageSize } from '../../../../config/telegram.js';
+import { replyAttemptLimit } from '../../domain/reply-disposition.ts';
+import type { PendingReply } from '../../ports/history.ts';
+
+export type ReplyRow = Omit<PendingReply, 'editPts'> & { attempts: number; editPts: number | null };
 
 export const fields = `SELECT chat_id::text AS "chatId", message_id AS "messageId",
-  revision::text, edited, edit_pts AS "editPts"`;
+  revision::text, attempts, edited, edit_pts AS "editPts"`;
 // Recheck the database even for a stale dialog list or an in-flight Telegram RPC.
 // A fresh membership snapshot can confirm admission ahead of the approval worker.
 export const admitted = `chat_id NOT IN (
@@ -25,13 +29,13 @@ export function replySelection(userId: string, priority?: ReadonlySet<string>, r
       ' AND chat_id=ANY($' + values.push([...readable]) + '::bigint[])'
     : due;
   // Bound each scan. Keep chronological service alongside manual and rare classes.
-  const candidates = `SELECT chat_id, message_id, revision, edited, edit_pts, retry_at ${available}`;
+  const candidates = `SELECT chat_id, message_id, revision, attempts, edited, edit_pts, retry_at ${available}`;
   const reserves = [
     ...(priority?.size ? [candidates + ' AND chat_id=ANY($2::bigint[]) ' + oldest + ' LIMIT 4'] : []),
     ...(readable ? [candidates + ' AND review_pending AND retry_at IS NULL ' + oldest + ' LIMIT 1'] : []),
     candidates + " AND last_reason IN ('transient','paused','request_failed') AND retry_at IS NOT NULL " + oldest + ' LIMIT 1',
     candidates + " AND last_reason IN ('access','root_restricted') AND retry_at IS NOT NULL " + oldest + ' LIMIT 1',
-    candidates + ' AND attempts>=8 AND retry_at IS NOT NULL ' + oldest + ' LIMIT 1',
+    candidates + ` AND attempts>=${replyAttemptLimit} AND retry_at IS NOT NULL ` + oldest + ' LIMIT 1',
   ];
   const selection = `WITH reserved AS ((${reserves.join(') UNION (')})),
     batch AS (SELECT * FROM reserved UNION (${candidates} ${oldest} LIMIT ${replyPageSize}))

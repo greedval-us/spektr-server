@@ -406,11 +406,12 @@ test('forum replay uses local topic progress even when Telegram has no unread me
   assert.deepEqual(f.reads, []);
 });
 
-test('a comment replayed through group history still obeys the linked channel pause and scenario', async () => {
+test('a comment replayed through group history still obeys the linked channel pause and scenario', async t => {
+  t.mock.method(Date, 'now', () => 600_000);
   const chat = new Api.Channel({ id: 777n, accessHash: 7n, date: 1, megagroup: true });
   const entry = { name: 'reader', userId: '923', discussions: createDiscussionUpdates() };
   const channelId = utils.getPeerId(channel);
-  entry.discussions.rememberThread({ channelId, postId: '9', discussionChatId: utils.getPeerId(chat), rootId: '40' });
+  entry.discussions.rememberThread({ channelId, postId: '9', postDate: 500, discussionChatId: utils.getPeerId(chat), rootId: '40' });
   for (const paused of [true, false]) {
     const capture = createCapturePolicy([
       { account: entry.name, userId: entry.userId, chatId: channelId, paused, collectionId: '1', minPriority: 3 },
@@ -1130,7 +1131,8 @@ test('history resumes past a removed chat despite Telegram reordering and honors
   }
 });
 
-test('51 discussions: recover a busy linked group, sample the head and keep rotating after a sweep', async () => {
+test('51 discussions: recover a busy linked group, sample the head and keep rotating after a sweep', async t => {
+  t.mock.method(Date, 'now', () => 250_000_000);
   const health = new SessionHealth(900000);
   const feeds = Array.from({ length: 51 }, (_, i) => new Api.Channel({
     id: BigInt(i + 1), date: 1, accessHash: 2n, broadcast: true, hasLink: true,

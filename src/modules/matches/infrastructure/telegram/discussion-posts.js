@@ -3,6 +3,7 @@
 /** @import { DiscussionKey, DiscussionState } from '../../ports/history.ts' */
 /** @import { DiscussionPost } from './discussion-post.ts' */
 import { CursorGuard } from '../../domain/cursor-guard.ts';
+import { CommentWindow } from '../../domain/comment-window.ts';
 import { Api, utils } from 'teleproto';
 import { discussionSchedule } from '../../../../config/telegram.js';
 import { excludesCapture, isProtectedChat } from './message-dto.js';
@@ -30,7 +31,7 @@ async function processThreadPage(options, { post, peer, since, root, origin, pro
   let page = batch?.page;
   if (!page) {
     // A held post must not pin the rotation. Sample its head without a receipt or checkpoint.
-    if (!options.localProgress || protectedThread || !isActive()) return;
+    if (!options.localProgress || protectedThread || !isActive() || !CommentWindow.open(post.date)) return;
     const reader = options.forWork?.('fresh') ?? options;
     const rows = await reader.request(() => options.client.getMessages(peer, {
       replyTo: post.id, minId: cursor, limit: discussionSchedule.commentsPerPage,
@@ -44,7 +45,8 @@ async function processThreadPage(options, { post, peer, since, root, origin, pro
   for (const message of page) {
     if (!isActive()) return;
     if (message.id <= cursor || !message.peerId || utils.getPeerId(message.peerId) !== groupId) continue;
-    if (message instanceof Api.Message && message.id !== root.id && message.date >= since) {
+    if (message instanceof Api.Message && message.id !== root.id && message.date >= since &&
+        CommentWindow.accepts(post.date, message.date)) {
       if (!protectedThread && !excludesCapture(message)) await processMessage(message, origin);
       readMaxId = message.id;
     }
@@ -66,14 +68,16 @@ async function scanPost(options, post, { key, state, peer, since, previous }) {
   if (post.maxId && post.maxId <= cursor) return false;
   try {
     const discussion = await invoke(new Api.messages.GetDiscussionMessage({ peer, msgId: post.id }));
+    if (!isActive() || !CommentWindow.open(post.date)) return false;
     const root = discussion.messages.at(-1);
     if (!(root instanceof Api.Message) || utils.getPeerId(root.peerId) !== groupId) return unavailable();
     const protectedThread = protectedChat || channel.noforwards || post.protectedSource ||
       discussion.messages.some(excludesCapture) || discussion.chats?.some(isProtectedChat);
-    const origin = { channelId: key.channelId, postId: String(post.id), discussionChatId: groupId, rootId: String(root.id) };
+    const origin = { channelId: key.channelId, postId: String(post.id), postDate: post.date,
+      discussionChatId: groupId, rootId: String(root.id) };
     if (protectedThread) rememberRestrictedThread?.({ ...origin, protectedSource: true });
     const page = await processThreadPage(options, { post, peer, since, root, origin, protectedThread, cursor });
-    if (!page || !isActive()) return false;
+    if (!page || !isActive() || !CommentWindow.open(post.date)) return false;
     if (page.deferred) return 'held';
     const group = discussion.chats?.find(chat => chat instanceof Api.Channel && utils.getPeerId(chat) === groupId);
     if (!options.localProgress && page.readMaxId && group instanceof Api.Channel && !group.min && group.accessHash != null) {
@@ -105,12 +109,14 @@ export async function scanDiscussionPosts(options, opened) {
   const peer = utils.getInputPeer(channel);
   const limit = discussionSchedule.postsPerPage;
   const recent = await request(() => client.getMessages(peer, { limit }), 'messages.GetHistory');
-  const older = offsetId ? await request(() => client.getMessages(peer, { offsetId, limit }), 'messages.GetHistory') : recent;
+  const older = offsetId && !CommentWindow.expired(recent.at(-1)?.date)
+    ? await request(() => client.getMessages(peer, { offsetId, limit }), 'messages.GetHistory') : recent;
   if (!isActive()) return false;
   const hints = getHintedPosts?.(channel) ?? [];
   const posts = discussionPosts([...hints, ...recent, ...older], key);
   const retries = await recoverThreads(options,posts);
   if (!isActive()) return false;
+  for (const [id, post] of posts) if (!CommentWindow.open(post.date)) posts.delete(id);
   const cursors = await store.threadCursors({ ...key, postIds: [...posts.keys()] });
   const revisited = new Set([...hints, ...recent].map(post => post?.id));
   for (const id of retries) {
@@ -137,6 +143,7 @@ export async function scanDiscussionPosts(options, opened) {
   const ordered = [...candidates.slice(split), ...candidates.slice(0, split)];
   ordered.sort((a,b) => Number(retries.has(b.id)) - Number(retries.has(a.id)));
   for (const post of ordered) {
+    if (!CommentWindow.open(post.date)) continue;
     if (options.budget && (checked >= 8 || !options.budget.thread())) {
       if (lastChecked) await store.saveThreadPosition?.({ ...key, postId: lastChecked });
       options.budget.postpone(key.channelId);
@@ -162,7 +169,8 @@ export async function scanDiscussionPosts(options, opened) {
     }
   }
   if (isActive() && !holdRotation) {
-    const next = older.length === limit ? older.at(-1)?.id ?? 0 : 0;
+    const lastPost = older.at(-1);
+    const next = older.length === limit && lastPost && !CommentWindow.expired(lastPost.date) ? lastPost.id : 0;
     if (next !== offsetId) await store.setRotation({ ...key, offsetId: next });
   }
   return isActive() && more;

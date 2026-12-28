@@ -1,5 +1,7 @@
 import { Api, utils } from 'teleproto';
-import type { Reply } from '../../ports/history.ts';
+import type { PendingReply } from '../../ports/history.ts';
+import { replyAttemptLimit } from '../../domain/reply-disposition.ts';
+import { ReplyHistoryProbe } from './reply-history-probe.ts';
 import type { LoadRoot, MessageReader, Unread } from './types.ts';
 import { discussionRootId } from './discussion-origin.js';
 import { excludesCapture } from './message-dto.js';
@@ -7,23 +9,31 @@ import { createRootLoader } from './discussion-page.js';
 
 type Entity = Api.Channel | Api.Chat;
 type Request = MessageReader['request'];
-type ReplyPage = { message(id: number): Api.Message | undefined; root: LoadRoot; parent: LoadRoot };
+type Lookup = (id: number) => Api.Message | undefined;
+type ReplyPage = { message: Lookup; root: LoadRoot; parent: LoadRoot };
+type Recovery = { final: ReadonlySet<number>; probe: ReplyHistoryProbe };
 
 // A batch exists for one sweep only. Preview grants and pages never enter
 // the member cache, even when a membership is published mid-sweep.
 export class ReplyBatches {
   readonly #ids = new Map<string, number[]>();
+  readonly #lastChance = new Map<string, Set<number>>();
   readonly #memberPages = new Map<string, Promise<ReplyPage>>();
   readonly #previews = new Map<string, Promise<Unread | undefined>>();
   readonly #visitorPages = new Map<string, Promise<ReplyPage>>();
   readonly #client: MessageReader['client'];
 
-  constructor(client: MessageReader['client'], due: Reply[]) {
+  constructor(client: MessageReader['client'], due: PendingReply[]) {
     this.#client = client;
-    for (const { chatId, messageId } of due) {
+    for (const { chatId, messageId, attempts } of due) {
       const ids = this.#ids.get(chatId) ?? [];
       ids.push(messageId);
       this.#ids.set(chatId, ids);
+      if (attempts !== undefined && attempts >= replyAttemptLimit - 1) {
+        const final = this.#lastChance.get(chatId) ?? new Set<number>();
+        final.add(messageId);
+        this.#lastChance.set(chatId, final);
+      }
     }
   }
 
@@ -34,37 +44,47 @@ export class ReplyBatches {
     return messages.filter(message => message instanceof Api.Message && message.peerId && utils.getPeerId(message.peerId) === chatId);
   }
 
-  async #loadPage(entity: Entity, ids: number[], request: Request, start: number): Promise<ReplyPage> {
-    const page = await this.#fetch(entity, ids, request);
-    const loadRoot = createRootLoader({ client: this.#client, request }, { page, peer: utils.getInputPeer(entity), start });
-    const byId = new Map(page.map(message => [message.id, message]));
+  async #loadPage(entity: Entity, ids: number[], request: Request, start: number, visitor: boolean): Promise<ReplyPage> {
+    const messages = await this.#fetch(entity, ids, request);
+    const byId = new Map(messages.map(message => [message.id, message]));
+    const peer = utils.getInputPeer(entity);
+    const reader = { client: this.#client, request };
+    const final = visitor ? undefined : this.#lastChance.get(utils.getPeerId(entity));
+    const recovery = final && { final, probe: new ReplyHistoryProbe(reader, peer) };
+    const message = recovery ? await recovery.probe.supplement(byId, recovery.final) : byId.get.bind(byId);
+    const page = [...byId.values()];
+    const loadRoot = createRootLoader(reader, { page, peer, start });
     const root: LoadRoot = id => loadRoot(id, 0);
-    let fallback: Promise<Map<number, Api.Message>> | undefined;
+    let fallback: Promise<Lookup> | undefined;
     const parent: LoadRoot = async id => {
-      fallback ??= this.#directParents(entity, page, root, request, start);
-      return (await fallback).get(id);
+      fallback ??= this.#parents(entity, request, { page, root, start, recovery });
+      return (await fallback)(id);
     };
-    return { message: id => byId.get(id), root, parent };
+    return { message, root, parent };
   }
 
   // Telegram can resolve the direct parent through the reply itself. A nested
   // reply's parent is not necessarily the top of its thread.
-  async #directParents(entity: Entity, page: Api.Message[], root: LoadRoot, request: Request, start: number) {
+  async #parents(entity: Entity, request: Request, { page, root, start, recovery }: {
+    page: Api.Message[]; root: LoadRoot; start: number; recovery: Recovery | undefined;
+  }): Promise<Lookup> {
     const chatId = utils.getPeerId(entity);
     const parents = new Map<number, Api.InputMessageReplyTo>();
+    const missing = new Set<number>();
     for (const message of page) {
       const id = discussionRootId(message, chatId);
-      if (!id || message.date < start || excludesCapture(message) || parents.has(id) ||
-          !(message.replyTo instanceof Api.MessageReplyHeader) || message.replyTo.replyToMsgId !== id) continue;
-      if (!await root(id)) parents.set(id, new Api.InputMessageReplyTo({ id: message.id }));
+      if (!id || message.date < start || excludesCapture(message) || await root(id)) continue;
+      if (recovery?.final.has(message.id)) missing.add(id);
+      if (message.replyTo instanceof Api.MessageReplyHeader && message.replyTo.replyToMsgId === id && !parents.has(id)) {
+        parents.set(id, new Api.InputMessageReplyTo({ id: message.id }));
+      }
     }
     const result = new Map<number, Api.Message>();
-    if (!parents.size) return result;
-    const fetched = await this.#fetch(entity, [...parents.values()], request);
+    const fetched = parents.size ? await this.#fetch(entity, [...parents.values()], request) : [];
     for (const message of fetched) {
       if (parents.has(message.id)) result.set(message.id, message);
     }
-    return result;
+    return recovery ? recovery.probe.supplement(result, missing) : result.get.bind(result);
   }
 
   preview(chatId: string, resolve: () => Promise<Unread[]>) {
@@ -81,7 +101,7 @@ export class ReplyBatches {
     const pages = visitor ? this.#visitorPages : this.#memberPages;
     let pending = pages.get(id);
     if (!pending) {
-      pending = this.#loadPage(entity, this.#ids.get(id) ?? [], request, start);
+      pending = this.#loadPage(entity, this.#ids.get(id) ?? [], request, start, visitor);
       pages.set(id, pending);
     }
     return pending;

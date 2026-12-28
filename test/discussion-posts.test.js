@@ -3,6 +3,8 @@ import test from 'node:test';
 import { Api, utils } from 'teleproto';
 import { scanDiscussionPosts } from '../src/modules/matches/infrastructure/telegram/discussion-posts.js';
 
+test.beforeEach(t => { t.mock.method(Date, 'now', () => 200_000); });
+
 const channel = new Api.Channel({ id: 112n, accessHash: 15n, broadcast: true, date: 50 });
 const group = new Api.Channel({ id: 116n, megagroup: true, accessHash: 48n, left: true });
 const groupId = utils.getPeerId(group);

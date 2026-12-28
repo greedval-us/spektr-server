@@ -9,7 +9,7 @@ const other = new Api.PeerChannel({ channelId: 2000000030n });
 const user = new Api.PeerUser({ userId: 1234n });
 const groupId = '-1002000000010';
 const channelId = '-1002000000020';
-const origin = { channelId, postId: '12', discussionChatId: groupId, rootId: '54' };
+const origin = { channelId, postId: '12', discussionChatId: groupId, rootId: '54', postDate: 1700000000 };
 
 function message(fields) {
   return new Api.Message({ id: 81, peerId: group, fromId: user, date: 1700000000, message: '', ...fields });

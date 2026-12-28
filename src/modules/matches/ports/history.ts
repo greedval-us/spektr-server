@@ -7,7 +7,7 @@ export type Edit = { edited?: boolean; editPts?: number | undefined };
 export type ReplyIds = { parentId?: number; rootId?: number };
 export type ReplyCheck = ReplyIds & { stage: string; result: string; rpc?: string };
 export type Reply = Edit & ReplyIds & { chatId: string; messageId: number };
-export type PendingReply = Reply & { revision: string };
+export type PendingReply = Reply & { revision: string; attempts?: number };
 export interface EditReceipt {
   finish(retry: boolean): Promise<void>;
 }
