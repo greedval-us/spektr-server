@@ -510,3 +510,22 @@ test('a valid anchor at the end of exactly one pre-window page resumes immediate
   assert.equal(f.state.cursor,200);
   assert.deepEqual(f.saved.map(r=>r.id),[200]);
 });
+
+test('legacy root verification ignores unrelated restrictions and keeps the cursor on lost group access', async () => {
+  for (const denied of [false,true]) {
+    const legacy = root(5,15);
+    legacy.fwdFrom.savedFromPeer = undefined;
+    legacy.fwdFrom.savedFromMsgId = undefined;
+    const f = fixture([legacy,reply(100,101,5)], rpc => {
+      if (rpc instanceof Api.messages.GetDiscussionMessage) {
+        const peer = denied ? new Api.ChannelForbidden({id:group.id, accessHash:1n, title:'Blocked'})
+          : new Api.Channel({id:998877n, noforwards:true});
+        return new Api.messages.DiscussionMessage({messages:[legacy],chats:[peer,channel],users:[]});
+      }
+    });
+    if (denied) await assert.rejects(f.scan(),{code:'PERMISSION_DENIED'});
+    else await f.scan();
+    assert.equal(f.saved.length,denied ? 0 : 1);
+    assert.equal(f.state.cursor,denied ? 0 : 100);
+  }
+});

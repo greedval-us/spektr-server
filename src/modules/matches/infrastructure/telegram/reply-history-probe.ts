@@ -1,15 +1,18 @@
-import { Api, utils } from 'teleproto';
+import { type Api, utils } from 'teleproto';
 import { isTelegramMessageId, maxTelegramMessageId } from '../../domain/message.ts';
 import { safeError } from '../../../../telegram/group-errors.js';
 import { paused } from './history-access.ts';
+import { matchesReplyChat } from './reply-check.ts';
 import type { MessageReader } from './types.ts';
 
-// A by-ID miss can still be visible in the member timeline. One bounded
-// history read per batch, never a search by text or a substitute parent.
+export const historyDeferred = Symbol('historyDeferred');
+const windowSize = 100;
+
+// Each member batch has one window for messages and one for missing roots.
+// Anchor on the queue head, so new arrivals cannot displace older work.
 export class ReplyHistoryProbe {
   readonly #reader: MessageReader;
   readonly #peer: Api.TypeInputPeer;
-  #used = false;
 
   constructor(reader: MessageReader, peer: Api.TypeInputPeer) {
     this.#reader = reader;
@@ -17,13 +20,17 @@ export class ReplyHistoryProbe {
   }
 
   async supplement(found: Map<number, Api.Message>, ids: ReadonlySet<number>) {
-    const lookup = (id: number) => found.get(id);
-    if (this.#used) return lookup;
-    const wanted = new Set([...ids].filter(id => isTelegramMessageId(id) && !found.has(id)));
-    if (!wanted.size) return lookup;
-    this.#used = true;
+    const missing = [...ids].filter(id => isTelegramMessageId(id) && !found.has(id));
+    const first = missing[0];
+    if (first === undefined) return found.get.bind(found);
+    const top = Math.max(...missing.filter(id => id < first + windowSize));
+    const wanted = new Set(missing.filter(id => id <= top && id > top - windowSize));
+    const lookup = (id: number) => {
+      if (ids.has(id) && !found.has(id) && !wanted.has(id)) throw historyDeferred;
+      return found.get(id);
+    };
     try {
-      await this.#read(wanted, found);
+      await this.#read(top, wanted, found);
     } catch (error) {
       const failure = safeError(error);
       if (error === paused || !failure.retryable || failure.code === 'RESOURCE_EXHAUSTED') throw error;
@@ -37,19 +44,15 @@ export class ReplyHistoryProbe {
     return lookup;
   }
 
-  async #read(wanted: ReadonlySet<number>, found: Map<number, Api.Message>) {
-    const top = Math.max(...wanted);
-    const limit = Math.min(100, top - Math.min(...wanted) + 1);
+  async #read(top: number, wanted: ReadonlySet<number>, found: Map<number, Api.Message>) {
+    const limit = top - Math.min(...wanted) + 1;
     const { client, request } = this.#reader;
     const rows = await request(() => client.getMessages(this.#peer, {
       limit, ...(top < maxTelegramMessageId && { offsetId: top + 1 }),
     }), 'messages.GetHistory');
     const chatId = utils.getPeerId(this.#peer);
     for (const row of rows) {
-      if (row instanceof Api.Message && wanted.has(row.id) && Number.isSafeInteger(row.date) && row.date > 0 &&
-          row.peerId && utils.getPeerId(row.peerId) === chatId) {
-        found.set(row.id, row);
-      }
+      if (matchesReplyChat(row, chatId) && wanted.has(row.id)) found.set(row.id, row);
     }
   }
 }

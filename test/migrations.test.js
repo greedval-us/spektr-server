@@ -92,7 +92,14 @@ test('PostgreSQL creates the monitoring schema in an empty database', {
     const report = await monitoring.list('Source', 0);
     assert.equal(report.incomplete, 1);
     assert.equal(report.sources[0].historyCursor, '');
-    assert.equal(report.exhausted, 1);
+    assert.equal(report.exhausted, 0);
+    assert.equal(report.sources[0].reviewWaitReplies, 1);
+    const members = new Set(['-123']);
+    assert.deepEqual(await history.deferred.due('101', undefined, members, members), []);
+    await pool.query("UPDATE telegram_deferred_replies SET checked_at=now()-interval '25 hours' WHERE revision=$1", [edited.revision]);
+    const [review] = await history.deferred.due('101', undefined, members, members);
+    await history.deferred.settle('101',review,false);
+    assert.equal((await monitoring.list('Source',0)).exhausted, 1);
     assert.equal(report.delayed, 1);
     assert.equal(report.sources[0].mode, 'comments');
     await monitoring.control({ ...command, revision: report.sources[0].revision, action: 'retry' });

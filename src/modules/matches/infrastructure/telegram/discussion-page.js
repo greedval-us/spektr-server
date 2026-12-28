@@ -4,7 +4,9 @@
 import { Api, utils } from 'teleproto';
 import { CommentWindow } from '../../domain/comment-window.ts';
 import { createDiscussionResolver, discussionRootId } from './discussion-origin.js';
-import { excludesCapture, isProtectedChat } from './message-dto.js';
+import { GroupOperationError } from '../../../../telegram/group-errors.js';
+import { discussionAccess } from './discussion-lookup.js';
+import { excludesCapture } from './message-dto.js';
 import { isMissingPost } from './discussion-receipts.js';
 
 /** @param {MessageReader} reader @param {GroupPage} group */
@@ -21,13 +23,16 @@ export function createRootLoader({ client, request }, { page, peer, start }) {
       /** @type {Set<number>} */
       const ids = new Set();
       for (const message of page) {
+        if (excludesCapture(message)) continue;
         const root = discussionRootId(message, groupId);
         if (message.id > cursor && message.date >= start && root && !pageById.has(root)) ids.add(root);
       }
       // Share the failure too. Repeating a failed lookup per reply can stall
       // the whole sweep. The next page gets a fresh loader.
-      olderRoots = Promise.resolve().then(() => request(() => client.getMessages(peer, { ids: [...ids] })))
-        .then(roots => new Map(roots.filter(Boolean).map(root => [root.id, root])));
+      olderRoots = ids.size
+        ? Promise.resolve().then(() => request(() => client.getMessages(peer, { ids: [...ids] })))
+          .then(roots => new Map(roots.filter(Boolean).map(root => [root.id, root])))
+        : Promise.resolve(new Map());
     }
     return (await olderRoots).get(id);
   };
@@ -52,9 +57,12 @@ export async function processGroupPage(options, context) {
   async function verifyPost(postId, rootId) {
     try {
       const result = await invoke(new Api.messages.GetDiscussionMessage({ peer: utils.getInputPeer(channel), msgId: postId }));
-      if (result.messages.some(excludesCapture) || result.chats?.some(isProtectedChat)) protectedPosts.add(postId);
       const root = result.messages.at(-1);
-      return root instanceof Api.Message && root.id === rootId && utils.getPeerId(root.peerId) === groupId;
+      if (!(root instanceof Api.Message) || root.id !== rootId || !root.peerId || utils.getPeerId(root.peerId) !== groupId) return false;
+      const access = discussionAccess(result, channelId, groupId);
+      if (access === 'not_readable') throw new GroupOperationError('PERMISSION_DENIED');
+      if (access === 'protected') protectedPosts.add(postId);
+      return true;
     } catch (error) {
       // A deleted post or a closed comment section cannot confirm this group copy.
       if (isMissingPost(error)) return false;

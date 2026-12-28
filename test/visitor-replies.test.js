@@ -198,3 +198,16 @@ test('nested replies cannot use a direct parent in place of a missing thread roo
   assert.deepEqual(state.saved, []);
   assert.deepEqual(state.results, ['root_missing']);
 });
+
+test('new preview restrictions preserve the retry even if the original grant is still valid', async () => {
+  const { options, state, chat } = fixture();
+  options.due = options.due.slice(0,1);
+  const updated = new Api.Channel({ id:chat.id, left:true, megagroup:true,
+    bannedRights:new Api.ChatBannedRights({viewMessages:true,untilDate:0}) });
+  const row = new Api.Message({ id:100, peerId:utils.getPeer(chat), date:42 });
+  Object.defineProperty(row,'chat',{value:updated});
+  options.client.getMessages = async () => [row];
+  await retryReplies(options);
+  assert.deepEqual(state.results,['access']);
+  assert.deepEqual(state.saved,[]);
+});

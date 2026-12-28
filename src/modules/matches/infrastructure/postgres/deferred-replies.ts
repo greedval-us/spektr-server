@@ -1,3 +1,4 @@
+import { mergePendingEdit } from '../../domain/reply-revisions.ts';
 import { replyBatchLimit, replyPageSize } from '../../../../config/telegram.js';
 import type { Pool } from 'pg';
 import { fields, due, scope, oldest, admitted, replySelection, type ReplyRow } from './reply-selection.ts';
@@ -7,6 +8,17 @@ import { deferredBatch } from '../../../../config/database.js';
 import type { PendingReply, Reply, ReplyOutcome, ReplyCheck, ReplyQueue } from '../../ports/history.ts';
 import { WriteBatch } from './write-batch.ts';
 import type { WriteLoad } from '../../application/write-load.ts';
+
+// Only conclusive failures spend an attempt. Give a different history window
+// a turn before the current window retries a timeout.
+function retryUpdate(reason: string, result?: string) {
+  if (reason === 'root_restricted') return 'retry_at=NULL';
+  if (reason === 'paused') return "retry_at=now()+interval '15 minutes'";
+  if (reason === 'transient') return result === 'history_deferred'
+    ? "retry_at=now()+interval '45 seconds'" : "retry_at=now()+interval '1 minute'";
+  return `attempts=least(attempts+1,${replyAttemptLimit}),
+    retry_at=CASE WHEN attempts < ${replyAttemptLimit - 1} THEN now() + interval '5 minutes' * power(2, attempts) END`;
+}
 
 type QueuedReply = Reply & { userId: string; key: string };
 export class DeferredReplies implements ReplyQueue {
@@ -22,8 +34,7 @@ export class DeferredReplies implements ReplyQueue {
     const key = userId + ':' + item.chatId + ':' + item.messageId;
     const pending = this.#pending.get(key);
     if (pending) {
-      if (item.edited) pending.row.edited = true;
-      if (item.editPts != null) pending.row.editPts = Math.max(pending.row.editPts ?? 0, item.editPts);
+      mergePendingEdit(pending.row, item);
       return pending.saved;
     }
     const row = { ...item, userId, key };
@@ -55,7 +66,7 @@ export class DeferredReplies implements ReplyQueue {
   async nextDelay(userId: string, readable: ReadonlySet<string>) {
     if (!readable.size) return;
     const result = await this.#pool.query<{ ms: number }>(`SELECT
-      greatest(0,extract(epoch FROM retry_at-now())*1000)::float8 AS ms ${scope}
+      greatest(0,extract(epoch FROM scheduled_at-now())*1000)::float8 AS ms ${scope}
       AND retry_at IS NOT NULL AND chat_id=ANY($2::bigint[]) ${oldest} LIMIT 1`, [userId,[...readable]]);
     return result.rows[0]?.ms;
   }
@@ -116,11 +127,6 @@ export class DeferredReplies implements ReplyQueue {
       return;
     }
     const reason = resolved === null ? 'paused' : resolved === false ? 'root_unverified' : resolved;
-    // A manual recovery gets one more check, not a fresh series of eight retries.
-    const update = reason === 'paused' || reason === 'transient'
-      ? "retry_at=now()+CASE WHEN $10='paused' THEN interval '15 minutes' ELSE interval '1 minute' END"
-      : `attempts=least(attempts+1,${replyAttemptLimit}),
-         retry_at=CASE WHEN attempts < ${replyAttemptLimit - 1} THEN now() + interval '5 minutes' * power(2, attempts) END`;
-    await this.#record(key, check, { reason, update });
+    await this.#record(key, check, { reason, update: retryUpdate(reason, check?.result) });
   }
 }

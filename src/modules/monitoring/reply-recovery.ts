@@ -12,13 +12,14 @@ type Candidate = {
 // Only current members with collection enabled. A previous pass must finish
 // before another can start, even when two operators use different chat lists.
 const candidates = `WITH ${replyAccess('accounts')}, busy AS (
-    SELECT DISTINCT r.telegram_user_id FROM telegram_deferred_replies r
+    SELECT DISTINCT r.telegram_user_id FROM telegram_reply_schedule r
     JOIN reply_access access USING(telegram_user_id, chat_id)
-    WHERE r.attempts>=8 AND r.retry_at IS NOT NULL AND access.access='active'
+    WHERE r.archive_state IS NULL AND r.attempts>=8 AND (r.retry_at IS NOT NULL OR r.review_pending) AND access.access='active'
   )
   SELECT a.account,q.telegram_user_id,q.chat_id,q.message_id,q.revision,q.last_reason,
-    (NOT access.member OR access.access<>'active' OR busy.telegram_user_id IS NOT NULL) AS blocked
-  FROM telegram_deferred_replies q
+    (NOT access.member OR access.access<>'active' OR busy.telegram_user_id IS NOT NULL
+      OR q.archive_state IS NOT NULL OR q.review_after IS NOT NULL) AS blocked
+  FROM telegram_reply_schedule q
   JOIN telegram_accounts a USING(telegram_user_id)
   JOIN reply_access access USING(telegram_user_id, chat_id)
   LEFT JOIN busy USING(telegram_user_id)
@@ -51,7 +52,7 @@ export function recoverReplies(pool: Pool, accounts: string[], expected?: string
       SELECT *, (row_number() OVER (PARTITION BY uid ORDER BY mid,chat)-1)/$2::bigint AS slot
       FROM jsonb_to_recordset($1::jsonb) AS t(uid bigint,chat bigint,mid int,rev bigint)
     )
-    UPDATE telegram_deferred_replies q SET revision=DEFAULT,retry_at=now()+batch.slot*interval '1 minute'
+    UPDATE telegram_deferred_replies q SET revision=DEFAULT,safety_reviewed=true,retry_at=now()+batch.slot*interval '1 minute'
     FROM batch WHERE q.telegram_user_id=batch.uid AND q.chat_id=batch.chat AND q.message_id=batch.mid
       AND q.revision=batch.rev AND q.retry_at IS NULL AND q.attempts>=8`,
     [JSON.stringify(ready.map(r => ({ uid: r.telegram_user_id, chat: r.chat_id, mid: r.message_id, rev: r.revision }))), replyPageSize]);

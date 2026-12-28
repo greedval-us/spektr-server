@@ -19,6 +19,7 @@ async function installPreviousSchema(pool, before='056_') {
   const previous = {
     '056_': '055_match_sender.sql', '057_': '056_recent_discussions.sql',
     '058_': '057_collection_safety.sql', '059_': '058_collection_recovery.sql',
+    '060_': '059_reply_archives.sql',
   };
   assert.equal(names.at(-1), previous[before]);
   await transaction(pool, async client => {
@@ -258,8 +259,9 @@ test('058 to 059 separates archived, awaiting and inaccessible replies without r
     const metrics = await sources.metrics();
     assert.equal(metrics.archivedReplies, 65);
     assert.equal(metrics.awaitingApprovalReplies, 35);
-    assert.equal(metrics.unavailableReplies, 7); // six and the unrelated seeded reply
-    assert.equal(metrics.exhaustedReplies, 1);
+    // Six missing, the unrelated seed, and an exhausted marker outside membership.
+    assert.equal(metrics.unavailableReplies, 8);
+    assert.equal(metrics.exhaustedReplies, 0);
     assert.equal(metrics.activeReplies, 1);
     assert.equal(metrics.overdueReplies, 1);
     assert.ok(metrics.oldestSeconds >= 30 && metrics.oldestSeconds < 120);
@@ -300,3 +302,105 @@ test('058 to 059 separates archived, awaiting and inaccessible replies without r
     await memberships.replace('reader',userId,chats);
     assert.deepEqual(await dump(),resumed);
   });
+
+// Synthetic 033 distribution. No Telegram text, credentials or real peer identifiers.
+test('059 to 060 preserves 1060 markers and separates reviews, manual recovery and access', {
+  skip: !process.env.TEST_DATABASE_URL,
+}, async t => {
+  const schema = 'schedule_' + randomUUID().replaceAll('-', '');
+  const url = new URL(process.env.TEST_DATABASE_URL);
+  const admin = createPool(url.href);
+  await admin.query('CREATE SCHEMA ' + schema);
+  url.searchParams.set('options','-c search_path=' + schema);
+  const pool = createPool(url.href);
+  t.after(async () => {
+    await pool.end();
+    try { await admin.query('DROP SCHEMA ' + schema + ' CASCADE'); } finally { await admin.end(); }
+  });
+  await installPreviousSchema(pool,'060_');
+  await seedPositions(pool);
+  await pool.query(`
+    INSERT INTO telegram_accounts(account,telegram_user_id) VALUES ('reader',${userId});
+    UPDATE telegram_membership_snapshots SET scan_started_at=now();
+    INSERT INTO telegram_join_targets(account,chat_id,target_kind,target_value,status,created_at)
+      VALUES ('reader',-43,'username','not_in_scan','joined',now()-interval '1 day'),
+        ('reader',-44,'username','requires_approval','awaiting_approval',now());
+    UPDATE telegram_discussion_cursors SET recent_gaps='[{"floor":560,"before":630}]';
+    INSERT INTO telegram_collection_holds VALUES (${userId},'history:-42:0',1,901,1000,'empty_page',2,now()+interval '1 hour');
+    INSERT INTO telegram_deferred_replies(telegram_user_id,chat_id,message_id,attempts,retry_at,
+      last_reason,root_message_id,safety_reviewed,edited,edit_pts,checked_at)
+      SELECT ${userId}, CASE WHEN n BETWEEN 854 AND 1000 THEN -43 WHEN n BETWEEN 1001 AND 1003 THEN -44 ELSE -42 END,
+        1000+n,8,NULL,
+        CASE WHEN n<=641 THEN 'root_missing' WHEN n<=764 THEN 'root_unverified'
+          WHEN n<=1003 THEN 'missing' WHEN n<=1046 THEN 'root_restricted' ELSE 'before_join' END,
+        CASE WHEN n<=764 THEN 1+(n-1)%201 END, n>177, n<=437, CASE WHEN n<=437 THEN n END,now()-interval '1 hour'
+      FROM generate_series(1,1060) n;
+  `);
+  const dump = () => Promise.all(['telegram_history_starts','telegram_history_cursors','telegram_discussion_cursors',
+    'telegram_discussion_threads','telegram_collection_holds','telegram_deferred_replies','telegram_memberships',
+    'telegram_membership_snapshots','telegram_join_targets','telegram_reply_archives'].map(async name =>
+    (await pool.query('SELECT to_jsonb(t)::text FROM '+name+' t ORDER BY 1')).rows));
+  const before = await dump();
+  await migrate(pool);
+  await migrate(pool);
+  assert.deepEqual(await dump(),before);
+  const { PostgresSources } = await import('../src/modules/monitoring/postgres.ts');
+  const { recoverReplies } = await import('../src/modules/monitoring/reply-recovery.ts');
+  const sources = new PostgresSources(pool);
+  const metrics = await sources.metrics();
+  assert.equal(metrics.exhaustedReplies,676);
+  assert.equal(metrics.reviewWaitReplies,177);
+  // A 033 client treats archivedReplies as a confirmed departure, even in a live chat.
+  assert.equal(metrics.archivedReplies,0);
+  assert.equal(metrics.archivedReplies+metrics.protectedReplies+metrics.beforeJoinReplies,57);
+  assert.equal(metrics.protectedReplies,43);
+  assert.equal(metrics.beforeJoinReplies,14);
+  assert.equal(metrics.membershipMissingReplies,147);
+  assert.equal(metrics.unavailableReplies,148); // includes one unrelated marker from seedPositions
+  assert.equal(metrics.awaitingApprovalReplies,3);
+  assert.equal(metrics.missingRoots,201);
+  assert.equal(metrics.dependentReplies,764);
+  const list = await sources.list('',0);
+  const source = list.find(row=>row.chatId==='-42');
+  assert.equal(source.archivedReplies,0);
+  assert.equal(source.protectedReplies,43);
+  assert.equal(source.beforeJoinReplies,14);
+  assert.equal(source.pending,177);
+  assert.equal(source.missingRoots,201);
+  assert.equal(source.dependentReplies,764);
+  assert.equal(list.find(row=>row.chatId==='-43').accessStatus,'membership_missing');
+  const [item] = (await sources.deferred(source,1201)).items;
+  assert.equal(item.relatedReplies,4);
+  assert.equal(item.queueState,'exhausted');
+  assert.equal(item.reviewAfter,'');
+  const [wait] = (await sources.deferred(source,0)).items;
+  assert.equal(wait.queueState,'review_wait');
+  assert.ok(Date.parse(wait.reviewAfter)>Date.now());
+  const [protectedItem] = (await sources.deferred(source,2003)).items;
+  assert.equal(protectedItem.queueState,'archived_protected');
+  assert.equal(protectedItem.retryAt,'');
+  const plan = await recoverReplies(pool,['reader']);
+  assert.deepEqual(plan.summary.reader,{eligible:676,blocked:384});
+  assert.deepEqual(await dump(),before);
+  await sources.change({...source,action:'retry'});
+  const counts = await pool.query(`SELECT count(*)::int AS scheduled,
+    count(*) FILTER(WHERE message_id<=1177 OR message_id>1853)::int AS wrong
+    FROM telegram_deferred_replies WHERE attempts=8 AND retry_at IS NOT NULL`);
+  assert.deepEqual(counts.rows,[{scheduled:676,wrong:0}]);
+  const queue = createHistoryStore(pool).deferred;
+  const chats = new Set(['-42','-43','-44']);
+  const batch = await queue.due(userId,undefined,chats,chats);
+  assert.equal(batch.length,12);
+  assert.ok(batch.every(row=>row.chatId==='-42' && row.edited && row.editPts===row.messageId-1000));
+  await pool.query(`UPDATE telegram_deferred_replies SET retry_at=now()
+    WHERE chat_id IN (-43,-44) OR last_reason IN ('before_join','root_restricted')`);
+  assert.deepEqual(await queue.due(userId,undefined,chats,chats),batch);
+  const { createMembershipStore } = await import('../src/db/memberships.js');
+  const members = createMembershipStore(pool);
+  const groups = ['-42','-43'].map(chatId=>({chatId,title:'Group',username:'',kind:'group'}));
+  await members.replace('reader',userId,groups);
+  assert.equal((await new PostgresSources(pool).metrics()).membershipMissingReplies,0);
+  const restored = await dump();
+  await members.replace('reader',userId,groups);
+  assert.deepEqual((await dump())[5],restored[5]);
+});

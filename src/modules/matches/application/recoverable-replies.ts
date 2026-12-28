@@ -1,3 +1,4 @@
+import { mergePendingEdit } from '../domain/reply-revisions.ts';
 import { logEvent } from '../../../shared/logger.ts';
 import type { EditJournal, RecordedEdit } from '../ports/edit-journal.ts';
 import type { EditReceipt, PendingReply, Reply, ReplyOutcome, ReplyCheck, ReplyQueue } from '../ports/history.ts';
@@ -52,7 +53,7 @@ export class RecoverableReplies implements ReplyQueue {
     const key = userId + ':' + item.chatId + ':' + item.messageId;
     const pending = this.#pending.get(key);
     if (pending) {
-      if (item.editPts != null) pending.item.editPts = Math.max(item.editPts, pending.item.editPts ?? 0);
+      mergePendingEdit(pending.item, item);
       return pending.saved;
     }
     // Coalesce only until dispatch. An edit arriving during a disk write must
@@ -90,6 +91,10 @@ export class RecoverableReplies implements ReplyQueue {
       if (failure) throw failure.reason;
     }
     return this.#target.due(userId, priority, members, readable);
+  }
+
+  async nextDelay(userId: string, readable: ReadonlySet<string>) {
+    return this.#target.nextDelay?.(userId, readable);
   }
 
   async recordLimit(userId: string, item: PendingReply, check: ReplyCheck) {

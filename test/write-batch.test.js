@@ -102,3 +102,15 @@ test('deferred writes coalesce edits while queued but keep an edit received duri
   assert.deepEqual(calls[0], [['5'], ['-10'], [9], [true], [500], [undefined], [undefined]]);
   assert.deepEqual(calls[1], [['5'], ['-10'], [9], [true], [501], [undefined], [undefined]]);
 });
+
+test('the buffered marker keeps reply coordinates and sequence from the same update', async () => {
+  const calls = [];
+  const queue = new DeferredReplies({async query(sql, params) { calls.push(params); }});
+  const item = { chatId: '-10', messageId: 9, parentId: 6, rootId: 3 };
+  await Promise.all([
+    queue.enqueue('5',item),
+    queue.enqueue('5',{...item, edited:true, editPts:55, parentId:7, rootId:4}),
+    queue.enqueue('5',{...item, edited:true, editPts:54}),
+  ]);
+  assert.deepEqual(calls,[[['5'],['-10'],[9],[true],[55],[7],[4]]]);
+});

@@ -48,6 +48,10 @@ export function createDiscussionUpdates() {
       return Boolean(origin && (origin.protectedSource || posts.get(origin.channelId + ':' + origin.postId)?.restricted));
     },
     rememberThread: replies.rememberThread,
+    observeMessage: replies.observe,
+    watchDelivery: replies.watchDelivery,
+    restrictedMessage: replies.restrict,
+    accessChanged: replies.reset,
     liveOrigin: replies.liveOrigin,
     resolveOrigin: replies.resolve,
   };

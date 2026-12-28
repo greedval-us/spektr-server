@@ -2,17 +2,17 @@ import { Api, utils } from 'teleproto';
 import type { ReplyInspection } from './reply-check.ts';
 import type { Invoke } from '../../../../telegram/types.ts';
 import { forwardedPost } from './discussion-origin.js';
-import { verifyReplyRoot, pendingDiscussionCheck } from './discussion-lookup.js';
+import { discussionAccess, verifyReplyRoot, pendingDiscussionCheck } from './discussion-lookup.js';
 import { isMissingPost } from './discussion-receipts.js';
-import { excludesCapture, isProtectedChat } from './message-dto.js';
+import { excludesCapture } from './message-dto.js';
 import { paused } from './history-access.ts';
 
 type Entity = Api.Channel | Api.Chat;
 
 // Only for member retries. Proofs and failures are shared within one sweep.
 export class MemberReplyContext {
-  readonly #unlinked = new Map<string, Promise<string>>();
-  readonly #posts = new Map<string, Promise<string>>();
+  readonly #unlinked = new WeakMap<Api.Channel, Promise<string>>();
+  readonly #posts = new Map<string, { channel: Api.Channel; group: Api.Channel; result: Promise<string> }>();
 
   readonly #readable: ReadonlyMap<string, Entity>;
   readonly #canRead: (id: string) => boolean;
@@ -34,10 +34,10 @@ export class MemberReplyContext {
           !(reply.replyTo instanceof Api.MessageReplyHeader) || reply.replyTo.replyToTopId ||
           reply.replyTo.replyToMsgId !== rootId || reply.replyTo.replyToPeerId) return;
       check.start('group');
-      let proof = this.#unlinked.get(groupId);
+      let proof = this.#unlinked.get(group);
       if (!proof) {
         proof = this.#confirmUnlinked(group, invokeFor(groupId));
-        this.#unlinked.set(groupId, proof);
+        this.#unlinked.set(group, proof);
       }
       check.result = await proof;
       if (check.result === 'unlinked') return null;
@@ -45,29 +45,45 @@ export class MemberReplyContext {
     }
     if (!(root.fromId instanceof Api.PeerChannel) || excludesCapture(root)) return;
     const channelId = utils.getPeerId(root.fromId);
-    const candidate = forwardedPost(root, channelId);
-    const channel = this.#readable.get(channelId);
-    if (!candidate || candidate.verified || check.result === 'wrong_peer') return;
-    if (!this.#canRead(channelId)) { check.result = 'channel_paused'; return; }
-    if (!(channel instanceof Api.Channel) ||
-        !channel.broadcast || channel.min || channel.left || channel.noforwards || channel.accessHash == null ||
-        channel.bannedRights?.viewMessages || utils.getPeerId(channel) !== channelId) {
-      check.result = channel?.noforwards ? 'protected' : 'channel_unavailable';
-      return;
-    }
+    const channel = this.#verificationSource(root, channelId, check);
+    if (!channel) return;
     const origin = await verifyReplyRoot(root, rootId, groupId, false, async postId => {
       check.start('discussion');
       const key = [groupId, rootId, channelId, postId].join(':');
       let proof = this.#posts.get(key);
-      if (!proof) {
-        proof = this.#confirmPost(channel, postId, groupId, rootId, invokeFor(channelId));
+      if (proof?.channel !== channel || proof.group !== group) {
+        proof = { channel, group, result: this.#confirmPost(channel, postId, groupId, rootId, invokeFor(channelId)) };
         this.#posts.set(key, proof);
       }
-      check.result = await proof;
-      if (!this.#canRead(channelId)) throw paused;
+      check.result = await proof.result;
+      if (!this.#canRead(channelId) || this.#readable.get(channelId) !== channel ||
+          channel.left || channel.noforwards || channel.bannedRights?.viewMessages) throw paused;
       return check.result === 'verified';
     });
     if (origin && origin !== pendingDiscussionCheck) return origin;
+  }
+
+  // A stale dialog must not override a newer sender restriction on this copy.
+  #verificationSource(root: Api.Message, channelId: string, check: ReplyInspection) {
+    const candidate = forwardedPost(root, channelId);
+    if (!candidate || check.result === 'wrong_peer') return;
+    const sender = root.sender;
+    if (sender && utils.getPeerId(sender) !== channelId) { check.result = 'wrong_peer'; return; }
+    if (sender && (!(sender instanceof Api.Channel) || sender.bannedRights?.viewMessages)) {
+      check.result = 'not_readable';
+      return;
+    }
+    if (sender?.noforwards) { check.result = 'protected'; return; }
+    if (candidate.verified) return;
+    if (!this.#canRead(channelId)) { check.result = 'channel_paused'; return; }
+    const channel = this.#readable.get(channelId);
+    if (!(channel instanceof Api.Channel) || utils.getPeerId(channel) !== channelId ||
+        !channel.broadcast || channel.min || channel.left || channel.accessHash == null || channel.bannedRights?.viewMessages) {
+      check.result = 'channel_unavailable';
+      return;
+    }
+    if (channel.noforwards) { check.result = 'protected'; return; }
+    return channel;
   }
 
   async #confirmUnlinked(group: Api.Channel, invoke: Invoke) {
@@ -85,9 +101,7 @@ export class MemberReplyContext {
       if (!(root instanceof Api.Message)) return 'post_missing';
       if (!root.peerId || utils.getPeerId(root.peerId) !== groupId) return 'wrong_peer';
       if (root.id !== rootId) return 'wrong_id';
-      if (result.messages.some(excludesCapture) || result.chats.some(chat => isProtectedChat(chat) ||
-          chat instanceof Api.ChannelForbidden || ('bannedRights' in chat && chat.bannedRights?.viewMessages))) return 'protected';
-      return 'verified';
+      return discussionAccess(result, utils.getPeerId(channel), groupId, true);
     } catch (error) {
       if (isMissingPost(error)) return 'post_invalid';
       throw error;

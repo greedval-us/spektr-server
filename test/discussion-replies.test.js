@@ -111,6 +111,130 @@ test('ordinary group replies, plain messages and forum topics remain ordinary me
   assert.deepEqual(saved.map(m => [m.messageId, m.details.discussion]), ['60', '61', '62', '63'].map(id => [id, undefined]));
 });
 
+test('a visible user message proves an ordinary thread only in its own account and group', async () => {
+  const { calls, saved, send, entry } = fixture(async () => []);
+  await send(message(40));
+  await send(reply());
+  await send(reply(62, { replyToMsgId: 61 }));
+  assert.deepEqual(calls, []);
+  assert.deepEqual(saved.map(m => [m.messageId, m.details.discussion]), ['40', '61', '62'].map(id => [id, undefined]));
+  const other = fixture(async () => []);
+  await other.send(reply());
+  assert.deepEqual(other.calls, [[40]]);
+  assert.deepEqual(other.saved, []);
+  const anotherChat = new Api.PeerChannel({ channelId: 99n });
+  const foreign = new Api.Message({ id: 61, peerId: anotherChat, replyTo: reply().replyTo });
+  let loaded;
+  await entry.discussions.resolveOrigin(foreign, utils.getPeerId(anotherChat), async id => { loaded = id; });
+  assert.equal(loaded, 40);
+});
+
+test('channel posts, forum General, stories, scheduled and cross-chat replies need no discussion lookup', async () => {
+  const { calls, saved, send } = fixture();
+  const post = reply();
+  post.post = true;
+  const general = new Api.Message({ id: 62, date: 60, peerId: group, fromId: user, replyTo: reply().replyTo });
+  Object.defineProperty(general, 'chat', { value: new Api.Channel({ id: chat.id, megagroup: true, forum: true }) });
+  await send(post);
+  await send(general);
+  await send(message(63, { replyTo: new Api.MessageReplyStoryHeader({ peer: user, storyId: 40 }) }));
+  await send(reply(64, { replyToScheduled: true }));
+  await send(reply(65, { replyToPeerId: channel }));
+  assert.deepEqual(calls, []);
+  assert.deepEqual(saved.map(m => [m.messageId, m.details.discussion]),
+    ['61', '62', '63', '64', '65'].map(id => [id, undefined]));
+});
+
+test('a known reply keeps its verified post on edits and nested replies without extending the original lifetime', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const { calls, saved, send, handler, entry, blocked } = fixture(async () => calls.length === 1 ? [root()] : []);
+  await send(reply());
+  now = discussionSchedule.linkLifetimeMs - 1;
+  await handler.receive(entry, { message: reply(), edited: true, editPts: 3 });
+  await send(reply(62, { replyToMsgId: 61 }));
+  blocked.add(channelId);
+  await send(reply(63, { replyToMsgId: 61 }));
+  blocked.clear();
+  assert.deepEqual(calls, [[40]]);
+  now++;
+  await send(reply(64, { replyToMsgId: 61 }));
+  await send(reply(65));
+  assert.deepEqual(calls, [[40], [61], [40]]);
+  assert.deepEqual(saved.map(m => [m.messageId, m.details.discussion.rootId]), [['61', '40'], ['61', '40'], ['62', '40']]);
+  assert.ok(saved[1].liveEdit);
+});
+
+test('a restricted edit invalidates the root and all references through intermediate replies', async () => {
+  const { calls, saved, send, handler, entry } = fixture(async () => calls.length === 1 ? [root()] : [reply()]);
+  await send(reply());
+  await handler.receive(entry, { message: root({ ttlPeriod: 30 }), edited: true });
+  await send(reply(62, { replyToMsgId: 61 }));
+  assert.deepEqual(calls, [[40], [61]]);
+  assert.deepEqual(saved.map(item => item.messageId), ['61']);
+});
+
+test('an explicit thread ID cannot be replaced with a cached intermediate reply', async () => {
+  const { calls, saved, send } = fixture(async () => calls.length === 1 ? [root()] : []);
+  await send(reply());
+  await send(reply(65, { replyToTopId: 61, replyToMsgId: 62 }));
+  await send(reply(66, { replyToTopId: 40, replyToMsgId: undefined }));
+  assert.deepEqual(calls, [[40], [61]]);
+  assert.deepEqual(saved.map(item => item.messageId), ['61', '66']);
+});
+
+test('a protected edit cancels an outstanding recovery without cancelling independent threads', async () => {
+  const { entry, handler, saved } = fixture();
+  const started = Promise.withResolvers();
+  const blocked = Promise.withResolvers();
+  const load = async () => undefined;
+  load.recover = () => { started.resolve(); return blocked.promise; };
+  let deferred = 0;
+  const pending = handler.processMessage(entry, reply(), undefined, load, undefined, async () => { deferred++; });
+  await started.promise;
+  const other = handler.processMessage(entry, reply(62, { replyToMsgId: 41 }), undefined, async () => root({ id: 41 }));
+  await handler.receive(entry, { message: root({ noforwards: true }), edited: true });
+  blocked.resolve(null);
+  await Promise.all([pending, other]);
+  assert.equal(deferred, 1);
+  assert.deepEqual(saved.map(item => item.messageId), ['62']);
+});
+
+test('changing membership discards both previously verified and in-flight thread origins', async () => {
+  const { entry, saved, handler, calls } = fixture(async () => []);
+  const handlers = [];
+  entry.client.addEventHandler = handler => handlers.push(handler);
+  const updates = createAccountUpdates({ discussionStore: {} }, { isStopping: () => false });
+  updates.listen(entry);
+  updates.start(entry);
+  await handler.processMessage(entry, reply(), undefined, async () => root());
+  const gate = Promise.withResolvers();
+  const pending = handler.processMessage(entry, reply(62, { replyToMsgId: 41 }), undefined, () => gate.promise);
+  handlers.at(-1)(new Api.UpdateChannel({ channelId: channel.channelId }));
+  gate.resolve(root({ id: 41 }));
+  await pending;
+  await handler.processMessage(entry, reply(63));
+  await handler.processMessage(entry, reply(64, { replyToMsgId: 41 }));
+  assert.deepEqual(calls, [[40], [41]]);
+  assert.deepEqual(saved.map(item => item.messageId), ['61']);
+});
+
+test('missing provenance, protected anonymous admins and nested parents cannot prove ordinary group messages', async () => {
+  for (const parent of [
+    root({ fwdFrom: new Api.MessageFwdHeader({ date: 59, savedFromPeer: channel }) }),
+    message(40, { fromId: group, noforwards: true }),
+    message(40, { fromId: channel, ttlPeriod: 10 }),
+    reply(40, { replyToMsgId: 35 }),
+    root({ post: true }),
+  ]) {
+    const { saved, send, calls } = fixture(async () => [parent]);
+    await send(reply());
+    await send(reply(62));
+    assert.deepEqual(calls, [[40], [40]]);
+    assert.deepEqual(saved, []);
+  }
+});
+
 test('a restricted root is never collected, even on later replies', async () => {
   const { calls, saved, send } = fixture(async () => [root({ noforwards: true })]);
   await send(reply());
@@ -373,4 +497,69 @@ test('a paused chat cannot trigger full dialog scans under write pressure', asyn
   const handler = createMessageHandler({ pressure: { paused: true }, shouldRead: () => true,
     isStopping: () => false, canReadChat: () => false, onMessage: assert.fail });
   await handler.receive(entry, { message: reply() });
+});
+
+test('temporary denial or mismatched channel metadata defers a verified-looking root without caching it', async () => {
+  for (const sender of [
+    new Api.ChannelForbidden({ id: 333n, accessHash: 1n }),
+    new Api.Channel({ id: 333n, broadcast: true, bannedRights: new Api.ChatBannedRights({ viewMessages: true }) }),
+    new Api.Channel({ id: 999n, broadcast: true }),
+  ]) {
+    const item = root();
+    Object.defineProperty(item, 'sender', { value: sender });
+    const { handler, entry, saved } = fixture();
+    let deferred = 0;
+    await handler.processMessage(entry, reply(), undefined, async () => item, undefined, async () => { deferred++; });
+    assert.equal(deferred, 1);
+    await handler.processMessage(entry, reply(62), undefined, async () => root());
+    assert.deepEqual(saved.map(m => m.messageId), ['62']);
+  }
+});
+
+test('confirming a sibling through the channel preserves earlier nested reply references', async () => {
+  const { entry, handler, saved, calls, send } = fixture(async () => calls.length === 1 ? [root()] : []);
+  await send(reply());
+  const source = entry.discussions.liveOrigin(reply());
+  await handler.processMessage(entry, reply(62), { ...source });
+  await send(reply(63, { replyToMsgId: 61 }));
+  assert.deepEqual(calls, [[40]]);
+  assert.deepEqual(saved.map(m => m.messageId), ['61','62','63']);
+});
+
+test('a protected edit of the reply itself cancels delivery while its parent is in flight', async () => {
+  const { entry, handler, saved } = fixture();
+  const gate = Promise.withResolvers();
+  const pending = handler.processMessage(entry, reply(), undefined, () => gate.promise);
+  await handler.receive(entry, { message: Object.assign(reply(), { ttlPeriod: 10 }), edited: true });
+  gate.resolve(root());
+  await pending;
+  await handler.processMessage(entry, reply(62), undefined, async () => root());
+  assert.deepEqual(saved.map(m => m.messageId), ['62']);
+});
+
+test('cached reply delivery rechecks membership and root restrictions after awaiting classification', async () => {
+  for (const change of ['membership','root']) {
+    const { entry, handler, saved, send } = fixture();
+    await send(reply());
+    let deferred = 0;
+    const pending = handler.processMessage(entry, reply(62), undefined, undefined, undefined, async () => { deferred++; });
+    if (change === 'membership') entry.discussions.accessChanged();
+    else await handler.receive(entry, { message: root({ noforwards: true }), edited: true });
+    await pending;
+    assert.equal(deferred,1);
+    assert.deepEqual(saved.map(m => m.messageId), ['61']);
+  }
+});
+
+test('a protected edit arriving before identity confirmation revokes the pending body only', async () => {
+  const { entry, handler, saved } = fixture();
+  entry.verified = Promise.withResolvers();
+  const original = handler.receive(entry, { message: message(41) });
+  const other = handler.receive(entry, { message: message(42) });
+  await handler.receive(entry, { message: message(41, { noforwards: true }), edited: true });
+  entry.verified.resolve(true);
+  await Promise.all([original, other]);
+  assert.deepEqual(saved.map(m => m.messageId), ['42']);
+  await handler.receive(entry, { message: message(41), edited: true });
+  assert.deepEqual(saved.map(m => m.messageId), ['42','41']);
 });

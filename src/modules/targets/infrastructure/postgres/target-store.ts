@@ -1,7 +1,7 @@
 import type { Pool } from 'pg';
 import type { JoinWork, ParsedReference, TargetRow } from '../../domain/target.ts';
 import type { LockedTarget, Page, Scope } from '../../ports/repository.ts';
-import { missingMembership } from './target-coverage.ts';
+import { missingMembership } from '../../../../db/reply-access.ts';
 import { targetStatus, canRetryJoin, isCovered } from '../../../../contracts/targets.js';
 import { lockKeys } from '../../../../db/lock-keys.js';
 import { telegramPages } from '../../../../config/telegram.js';

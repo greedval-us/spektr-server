@@ -287,6 +287,8 @@ message DeferredReplyInfo {
   string retry_at = 11;
   optional string disposition = 12;
   optional string queue_state = 13;
+  optional string review_after = 14;
+  optional uint32 related_replies = 15;
 }
 
 message DeferredReplyPage {
@@ -330,7 +332,13 @@ message SourceMonitor {
   // Normal dialog timeline, independent of linked comments. Omitted if either date is unknown.
   optional uint32 history_lag_seconds = 23;
   HistoryBoundary history_boundary = 25;
+  // Departed chats only (033 compatibility). Protection and pre-join counts are disjoint.
   optional uint32 archived_replies = 26;
+  optional uint32 review_wait_replies = 27;
+  optional uint32 missing_roots = 28;
+  optional uint32 dependent_replies = 29;
+  optional uint32 protected_replies = 30;
+  optional uint32 before_join_replies = 31;
 }
 
 message HistoryBoundary {
@@ -378,9 +386,16 @@ message CollectionPerformance {
   optional uint32 active_replies = 10;
   optional uint32 awaiting_approval_replies = 11;
   optional uint32 unavailable_replies = 12;
+  // Departed chats only (033 compatibility). Protection and pre-join counts are disjoint.
   optional uint32 archived_replies = 13;
   optional uint32 exhausted_replies = 14;
   optional uint32 paused_replies = 15;
+  optional uint32 review_wait_replies = 16;
+  optional uint32 missing_roots = 17;
+  optional uint32 dependent_replies = 18;
+  optional uint32 protected_replies = 19;
+  optional uint32 before_join_replies = 20;
+  optional uint32 membership_missing_replies = 21;
 }
 
 message MonitorPage {

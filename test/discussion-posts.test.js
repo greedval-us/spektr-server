@@ -203,3 +203,20 @@ test('an overdue thread outside both post pages retries by ID and survives a fai
   assert.equal(cursor,110);
   assert.equal(boundaries.due().length,0);
 });
+
+test('thread recovery respects its own peers only and retains the cursor on denied access', async () => {
+  const saved = [], advanced = [];
+  const unrelated = new Api.Channel({id:998877n,noforwards:true});
+  const denied = new Api.ChannelForbidden({id:group.id, accessHash:1n,title:'Blocked'});
+  await scanDiscussionPosts({
+    channel,groupId,userId:'77',monitoringStartedAt:0,isActive:()=>true,request:run=>run(),
+    client:{getMessages:async (_,query)=>query.replyTo ? [comment(110,55)] : [post(1),post(2)]},
+    invoke:async rpc=>rpc instanceof Api.messages.GetDiscussionMessage ?
+      {messages:[comment(10,35)],chats:rpc.msgId===1 ? [unrelated,group] : [denied]} : true,
+    store:{open:async()=>({cursor:0,startedAt:0,offsetId:0}),threadCursors:async()=>new Map(),
+      advanceThread:async row=>advanced.push(row.postId)},
+    processMessage:async (_,origin)=>saved.push(origin.postId),
+  });
+  assert.deepEqual(saved,['1']);
+  assert.deepEqual(advanced,[1]);
+});

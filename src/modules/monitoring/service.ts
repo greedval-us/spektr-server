@@ -108,7 +108,14 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
       requireChatId(chatId);
       if (!actions.has(action) || !/^(0|[1-9]\d{0,18})$/.test(revision)) throw failure('INVALID_ARGUMENT');
       const manual = action === 'check' || action === 'retry';
-      if (manual && (!hasRules() || !monitor.healthFor(accountName, userId))) throw failure('FAILED_PRECONDITION');
+      if (manual) {
+        const health = monitor.healthFor(accountName, userId);
+        if (!hasRules() || !health) throw failure('FAILED_PRECONDITION');
+        // A live access change can precede the next membership snapshot.
+        if (action === 'retry' && ['protected', 'unavailable', 'visitor'].includes(health.reading(chatId))) {
+          throw failure('FAILED_PRECONDITION');
+        }
+      }
       await store.change(input);
       if (!manual) await modes.refresh();
       if (!monitor.requestCheck(accountName, userId, chatId) && manual) throw failure('FAILED_PRECONDITION');
