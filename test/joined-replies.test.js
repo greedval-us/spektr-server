@@ -6,6 +6,7 @@ import { createMembershipStore } from '../src/db/memberships.js';
 import { PostgresSources } from '../src/modules/monitoring/postgres.ts';
 import { createHistoryStore } from '../src/modules/matches/infrastructure/postgres/history-store.ts';
 import { DeferredReplies } from '../src/modules/matches/infrastructure/postgres/deferred-replies.ts';
+import { recoverReplies } from '../src/modules/monitoring/reply-recovery.ts';
 
 const url = process.env.TEST_DATABASE_URL;
 test('membership confirms only its own waiting queues and schedules one paced recovery', { skip: !url }, async t => {
@@ -39,6 +40,8 @@ test('membership confirms only its own waiting queues and schedules one paced re
   const pending = await sources.list('',0);
   assert.equal(pending.length, 3);
   assert.ok(pending.every(r => r.accessStatus === 'awaiting_approval' && r.title === r.chatId));
+  await members.replace('work-2','2',[{chatId:'-2',title:'Old',username:'',kind:'group'}],'2001-01-01T00:00:00Z');
+  assert.deepEqual((await recoverReplies(pool,['work-2'])).summary['work-2'],{eligible:0,blocked:3});
   assert.equal(JSON.stringify(pending).includes('hidden_'), false);
   assert.equal((await sources.list('work-3',0))[0].replyReasons.unresolved,137);
   await members.replace('work-3','3',[]);
@@ -93,6 +96,10 @@ test('approval freezes preview and in-flight retries, then resumes the same 394 
       SELECT 7,-42,n,CASE WHEN n<=328 THEN 8 ELSE 7 END,
         CASE WHEN n=394 THEN now() WHEN n>328 THEN now()+interval '4 hours' END,
         CASE WHEN n<=332 THEN 'unknown' ELSE 'unresolved' END,n<=328 FROM generate_series(1,394) n`);
+  const previewStats = await new PostgresSources(pool).metrics();
+  assert.equal(previewStats.overdueReplies,1);
+  assert.equal(previewStats.overdueWithoutMembership,1);
+  assert.equal(previewStats.unavailableReplies,0);
   const [preview] = (await history.snapshot('waiting','7',1)).visitors;
   const [stale] = await queue.due('7');
   assert.equal(stale.messageId,394);
@@ -100,7 +107,12 @@ test('approval freezes preview and in-flight retries, then resumes the same 394 
   assert.deepEqual((await history.snapshot('waiting','7',1)).visitors, []);
   assert.equal(await history.eligible('waiting','7',preview),false);
   const snapshot = async () => (await pool.query('SELECT * FROM telegram_deferred_replies ORDER BY message_id')).rows;
-  const [waiting] = await new PostgresSources(pool).list('',0);
+  const blocked = new PostgresSources(pool);
+  const stats = await blocked.metrics();
+  assert.equal(stats.overdueReplies,0);
+  assert.equal(stats.oldestSeconds,0);
+  assert.equal(stats.awaitingApprovalReplies,394);
+  const [waiting] = await blocked.list('',0);
   assert.equal(waiting.pending,394);
   assert.equal(waiting.recovering,0);
   assert.equal(waiting.dueReplies,0);
@@ -109,11 +121,22 @@ test('approval freezes preview and in-flight retries, then resumes the same 394 
   await queue.settle('7',stale,'access');
   assert.deepEqual(await queue.due('7',chats,chats,chats),[]);
   assert.deepEqual(await queue.due('7'),[]);
-  await members.replace('waiting','7',[]);
+  await members.replace('waiting','7',[],'2000-01-01T00:00:00Z');
   assert.deepEqual(await snapshot(),frozen);
   const joined = [{ chatId: '-42', title: 'Group', username: '', kind: 'group' }];
+  // The dialog can still be in a scan that began before the approval request.
+  // Publishing it must not reschedule checks or allow a stale manual command.
+  assert.equal(await members.replace('waiting','7',joined,'2001-01-01T00:00:00Z'),true);
+  assert.deepEqual(await snapshot(),frozen);
+  await assert.rejects(blocked.change({accountName:'waiting', userId:'7', chatId:'-42',
+    revision:'0',action:'retry'}), {code:'ABORTED'});
   await members.replace('waiting','7',joined);
   const resumed = await snapshot();
+  const after = new PostgresSources(pool);
+  assert.equal((await after.metrics()).activeReplies,394);
+  assert.equal((await after.deferred({accountName:'waiting',userId:'7',chatId:'-42'},0)).items[0].queueState,'active');
+  assert.equal(await members.replace('waiting','7',[],'2001-01-01T00:00:00Z'),false);
+  assert.equal((await new PostgresSources(pool).metrics()).activeReplies,394);
   assert.equal(resumed.length,394);
   assert.ok(resumed.every(item => !item.review_pending && item.retry_at && item.retry_at < new Date(Date.now()+3600000)));
   const due = await queue.due('7',undefined,undefined,chats);

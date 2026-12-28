@@ -286,6 +286,7 @@ message DeferredReplyInfo {
   string checked_at = 10;
   string retry_at = 11;
   optional string disposition = 12;
+  optional string queue_state = 13;
 }
 
 message DeferredReplyPage {
@@ -329,6 +330,7 @@ message SourceMonitor {
   // Normal dialog timeline, independent of linked comments. Omitted if either date is unknown.
   optional uint32 history_lag_seconds = 23;
   HistoryBoundary history_boundary = 25;
+  optional uint32 archived_replies = 26;
 }
 
 message HistoryBoundary {
@@ -372,6 +374,13 @@ message CollectionPerformance {
   uint32 reviews = 7;
   optional uint32 comment_window_days = 8;
   optional uint32 overdue_without_membership = 9;
+  // Disjoint reply states. Only active replies contribute to overdue_replies.
+  optional uint32 active_replies = 10;
+  optional uint32 awaiting_approval_replies = 11;
+  optional uint32 unavailable_replies = 12;
+  optional uint32 archived_replies = 13;
+  optional uint32 exhausted_replies = 14;
+  optional uint32 paused_replies = 15;
 }
 
 message MonitorPage {

@@ -2,7 +2,7 @@ type Health = { state: string; phase: string; behind?: boolean|undefined; blocke
   stalled?: boolean|undefined; exhausted: number; pending: number };
 
 export function collectionState({ state, phase, behind, blocked, stalled, exhausted, pending }: Health) {
-  if (['paused','unavailable','protected','offline','no_rules','error'].includes(state)) return state;
+  if (['archived','paused','unavailable','protected','offline','no_rules','error'].includes(state)) return state;
   if (state === 'waiting') return 'throttled';
   if (blocked) return 'boundary_unresolved';
   if (stalled || state === 'stale') return 'stalled';

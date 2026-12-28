@@ -1,3 +1,4 @@
+import { unconfirmedApproval } from '../../../../db/reply-access.ts';
 import { replyPageSize } from '../../../../config/telegram.js';
 import { replyAttemptLimit } from '../../domain/reply-disposition.ts';
 import type { PendingReply } from '../../ports/history.ts';
@@ -9,13 +10,10 @@ export const fields = `SELECT chat_id::text AS "chatId", message_id AS "messageI
 // Recheck the database even for a stale dialog list or an in-flight Telegram RPC.
 // A fresh membership snapshot can confirm admission ahead of the approval worker.
 export const admitted = `chat_id NOT IN (
+  SELECT chat_id FROM telegram_reply_archives WHERE telegram_user_id=$1
+  UNION ALL
   SELECT t.chat_id FROM telegram_join_targets t JOIN telegram_accounts a USING(account)
-  WHERE a.telegram_user_id=$1 AND t.chat_id IS NOT NULL AND t.status='awaiting_approval'
-    AND NOT EXISTS (
-      SELECT 1 FROM telegram_membership_snapshots s JOIN telegram_memberships m USING(account)
-      WHERE s.account=t.account AND s.telegram_user_id=$1 AND m.chat_id=t.chat_id
-        AND s.scan_started_at>=coalesce(t.approval_requested_at,t.created_at)
-    )
+  WHERE a.telegram_user_id=$1 AND t.chat_id IS NOT NULL AND ${unconfirmedApproval}
 )`;
 export const scope = 'FROM telegram_deferred_replies WHERE telegram_user_id=$1 AND ' + admitted;
 export const due = scope + ' AND retry_at <= now()';

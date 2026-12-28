@@ -65,7 +65,7 @@ export class ConversationHistory {
         if (parent?.id === thread && visible(parent, chatId)) post = present(parent);
       } catch { /* The scheduler records RPC errors. Keep the replies if the original is unavailable. */ }
     }
-    return { anchor, discussion: !!root, items, oldest: messages.at(0)?.id ?? 0, newest: messages.at(-1)?.id ?? 0,
+    return { anchor, discussion: !!root, chatTitle: chat.title, items, oldest: messages.at(0)?.id ?? 0, newest: messages.at(-1)?.id ?? 0,
       ...(post && { post }) };
   }
 

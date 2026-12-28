@@ -1,4 +1,5 @@
 import type { SqlConnection } from '../../../../db/session-locks.ts';
+import { lockMembershipPublication } from '../../../../db/membership-lock.ts';
 import type { CleanupDialog } from '../../ports/cleanup.ts';
 import { cleanupReasons } from '../../../../contracts/transport.js';
 import { failure } from '../../../../errors.js';
@@ -36,6 +37,8 @@ export async function startRun(query: SqlConnection['query'], { accountName, use
 
 export async function finishRun(query: SqlConnection['query'], accountName: string, id: string,
   { live, reason, retryAfterSeconds = 0, incomplete }: CleanupResult) {
+  // Serialize archive creation with snapshot publication and restoration.
+  await lockMembershipPublication({ query }, accountName);
   if (live) {
     const groups = live.filter(d => d.kind !== 'private').map(d => d.peerId);
     await query(`UPDATE telegram_join_targets t SET status = 'left', recheck_membership = false
@@ -54,6 +57,15 @@ export async function finishRun(query: SqlConnection['query'], accountName: stri
     retry_at = CASE WHEN $7::int > 0 THEN now() + $7 * interval '1 second' END WHERE id = $1`,
   [id, succeeded ? 'succeeded' : 'partial', Boolean(live), live?.length ?? 0, unresolved,
     reason || (unresolved ? cleanupReasons.unresolved : ''), retryAfterSeconds || 0]);
+  if (succeeded) {
+    await query(`INSERT INTO telegram_reply_archives (telegram_user_id, chat_id, archived_at)
+      SELECT a.telegram_user_id, d.peer_id, clock_timestamp()
+      FROM telegram_cleanup_dialogs d JOIN telegram_accounts a ON a.account=$2
+      WHERE d.cleanup_id=$1 AND d.status='left' AND d.kind<>'private'
+        AND EXISTS (SELECT FROM telegram_deferred_replies q
+          WHERE q.telegram_user_id=a.telegram_user_id AND q.chat_id=d.peer_id)
+      ON CONFLICT (telegram_user_id, chat_id) DO UPDATE SET archived_at=excluded.archived_at`, [id, accountName]);
+  }
   if (retryAfterSeconds > 0) {
     await query(`UPDATE telegram_accounts a SET join_blocked_until = greatest(a.join_blocked_until, c.retry_at)
       FROM telegram_cleanup_runs c WHERE c.id = $1 AND a.account = c.account`, [id]);

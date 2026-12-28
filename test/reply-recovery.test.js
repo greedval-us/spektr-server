@@ -47,6 +47,11 @@ test('local recovery of 314 exhausted replies isolates 634 active rows and rejec
     assert.equal(plan.scheduled, 0);
     assert.equal(plan.summary['work-3'].eligible, 137);
     assert.equal(plan.summary['work-4'].eligible, 162);
+    // A scheduled manual retry in a departed chat cannot monopolize the whole account.
+    await pool.query(`INSERT INTO telegram_deferred_replies(telegram_user_id,chat_id,message_id,attempts,retry_at)
+      VALUES (3,-42,10,8,now()-interval '1 hour')`);
+    assert.equal((await recoverReplies(pool, accounts)).summary['work-3'].eligible,137);
+    await pool.query('DELETE FROM telegram_deferred_replies WHERE chat_id=-42');
     await pool.query(`INSERT INTO chat_capture_settings(account,telegram_user_id,chat_id,paused)
       VALUES ('work-1',1,${chat},true)`);
     await assert.rejects(recoverReplies(pool, accounts, plan.digest));
