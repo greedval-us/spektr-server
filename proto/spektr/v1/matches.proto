@@ -49,6 +49,8 @@ message ConversationPage {
   bool discussion = 4;
   int32 oldest = 5;
   int32 newest = 6;
+  // The discussion group can have a different title from its source channel.
+  optional string chat_title = 7;
 }
 
 message AttachmentQuery {
@@ -186,6 +188,9 @@ message MatchObservation {
   string avatar_sender = 16;
   string avatar_session = 17;
   MatchAuthor author = 18;
+  // For kind=message, the captured peer type when known. A Telegram
+  // permalink alone does not distinguish a channel from a supergroup.
+  optional string chat_kind = 19;
 }
 
 message MatchAuthor {

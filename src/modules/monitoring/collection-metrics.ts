@@ -1,3 +1,4 @@
+import { replyQueue } from './reply-queue.ts';
 import type { Pool } from 'pg';
 import { CommentWindow } from '../matches/domain/comment-window.ts';
 import { LatencyWindow } from '../../shared/latency-window.ts';
@@ -16,20 +17,24 @@ export async function measureCollection(pool: Pool) {
     metric.add(row.ms,row.detected.getTime());
   }
   const {rows:[counts]} = await pool.query<{
+    activeReplies: number; awaitingApprovalReplies: number; unavailableReplies: number;
+    pausedReplies: number; archivedReplies: number; exhaustedReplies: number;
     overdueHolds: number; overdueReplies: number; overdueWithoutMembership: number; oldestSeconds: number; reviews: number;
   }>(`
+    WITH ${replyQueue}
     SELECT (SELECT count(*)::int FROM telegram_collection_holds WHERE retry_at<=now()) AS "overdueHolds",
-      count(*) FILTER (WHERE retry_at<=now())::int AS "overdueReplies",
-      count(*) FILTER (WHERE retry_at<=now() AND NOT EXISTS (
-        SELECT 1 FROM telegram_membership_snapshots s
-        JOIN telegram_accounts a USING(account,telegram_user_id)
-        JOIN telegram_memberships m USING(account)
-        WHERE s.telegram_user_id=q.telegram_user_id AND m.chat_id=q.chat_id
-      ))::int AS "overdueWithoutMembership",
-      count(*) FILTER (WHERE review_pending)::int AS reviews,
-      greatest(0,extract(epoch FROM now()-least(min(retry_at),
+      count(*) FILTER (WHERE queue_state='active')::int AS "activeReplies",
+      count(*) FILTER (WHERE queue_state='active' AND retry_at<=now())::int AS "overdueReplies",
+      count(*) FILTER (WHERE queue_state='active' AND retry_at<=now() AND NOT member)::int AS "overdueWithoutMembership",
+      count(*) FILTER (WHERE queue_state='awaiting_approval')::int AS "awaitingApprovalReplies",
+      count(*) FILTER (WHERE queue_state='unavailable')::int AS "unavailableReplies",
+      count(*) FILTER (WHERE queue_state='paused')::int AS "pausedReplies",
+      count(*) FILTER (WHERE queue_state='archived')::int AS "archivedReplies",
+      count(*) FILTER (WHERE queue_state='exhausted')::int AS "exhaustedReplies",
+      count(*) FILTER (WHERE queue_state='active' AND review_pending)::int AS reviews,
+      greatest(0,extract(epoch FROM now()-least(min(retry_at) FILTER (WHERE queue_state='active'),
         (SELECT min(retry_at) FROM telegram_collection_holds)))::int) AS "oldestSeconds"
-    FROM telegram_deferred_replies q`);
+    FROM reply_queue`);
   return { ...counts, commentWindowDays: CommentWindow.days,
     messages: messages.snapshot() ?? null, comments: comments.snapshot() ?? null,
     history: history.snapshot() ?? null };

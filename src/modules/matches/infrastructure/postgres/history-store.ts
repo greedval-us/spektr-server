@@ -4,26 +4,14 @@ import { DeferredReplies } from './deferred-replies.ts';
 import { historyKey } from '../../domain/history-position.ts';
 import type { Pool } from 'pg';
 import type { HistoryStore, ReplyQueue, Visitor } from '../../ports/history.ts';
-import { targetStatus } from '../../../../contracts/targets.js';
-import { clearance } from '../../../../db/join-clearance.js';
-
-// A submitted application is not permission to scan history, even for public peers.
-function visitorParams(account: string, userId: string) {
-  return [account, userId, targetStatus.failed, targetStatus.joining];
-}
+import { previewAllowed } from '../../../../db/reply-access.ts';
 
 // Never discover targets by handle alone. The join worker pins the peer before submitting a join.
 const visitors = `
   SELECT t.id::text, t.chat_id::text AS "chatId", t.target_kind AS kind, t.target_value AS value,
     floor(extract(epoch FROM t.created_at))::int AS since
   FROM telegram_join_targets t JOIN telegram_accounts a ON a.account = t.account
-  WHERE t.account = $1 AND a.telegram_user_id = $2 AND t.target_kind IN ('username', 'invite_hash')
-    AND t.chat_id IS NOT NULL AND (t.status = $3
-      OR (t.status = $4 AND t.join_failures > 0))
-    AND NOT t.approval_check_failed AND t.approval_requested_at IS NULL
-    AND NOT EXISTS (SELECT 1 FROM telegram_join_targets pending
-      WHERE pending.account=t.account AND pending.chat_id=t.chat_id AND pending.status='awaiting_approval')
-    AND ${clearance}`;
+  WHERE t.account = $1 AND a.telegram_user_id = $2 AND ${previewAllowed}`;
 
 type Position = { chat_id: string; topic_id: number | null; value: number };
 
@@ -61,7 +49,7 @@ export function createHistoryStore(pool: Pool, deferred: ReplyQueue = new Deferr
         'SELECT started_at, last_history_chat::text, last_discussion_id::text FROM telegram_history_starts WHERE telegram_user_id = $1', [userId]);
       if (!identity) throw Error('Missing history identity');
       const positions = await readPositions(pool, account, userId);
-      const targets = await pool.query<Visitor>(visitors, visitorParams(account, userId));
+      const targets = await pool.query<Visitor>(visitors, [account, userId]);
       return { startedAt: Math.floor(identity.started_at.getTime() / 1000), lastDiscussionId: identity.last_discussion_id,
         lastHistoryChat: identity.last_history_chat,
         boundaries: await collectionHolds(pool, account, userId), visitors: targets.rows, ...positions };
@@ -74,8 +62,8 @@ export function createHistoryStore(pool: Pool, deferred: ReplyQueue = new Deferr
         WHERE telegram_user_id = $1 AND last_discussion_id IS DISTINCT FROM $2`, [userId, channelId]);
     },
     async eligible(account, userId, target) {
-      const result = await pool.query(visitors + ' AND t.id = $5 AND t.chat_id = $6 AND t.target_value = $7 AND t.target_kind = $8',
-        [...visitorParams(account, userId), target.id, target.chatId, target.value, target.kind]);
+      const result = await pool.query(visitors + ' AND t.id = $3 AND t.chat_id = $4 AND t.target_value = $5 AND t.target_kind = $6',
+        [account, userId, target.id, target.chatId, target.value, target.kind]);
       return result.rowCount === 1;
     },
     advance(userId, chatId, topic, cursor, expected) {

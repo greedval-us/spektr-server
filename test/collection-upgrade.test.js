@@ -16,7 +16,11 @@ const start = 1700000000;
 async function installPreviousSchema(pool, before='056_') {
   const directory = new URL('../migrations/', import.meta.url);
   const names = (await readdir(directory)).filter(name => /^\d+_.*\.sql$/.test(name) && name < before).sort();
-  assert.equal(names.at(-1), before==='056_'?'055_match_sender.sql':before==='057_'?'056_recent_discussions.sql':'057_collection_safety.sql');
+  const previous = {
+    '056_': '055_match_sender.sql', '057_': '056_recent_discussions.sql',
+    '058_': '057_collection_safety.sql', '059_': '058_collection_recovery.sql',
+  };
+  assert.equal(names.at(-1), previous[before]);
   await transaction(pool, async client => {
     await client.query('CREATE TABLE schema_migrations (filename text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())');
     for (const name of names) {
@@ -200,4 +204,99 @@ test('057 to 058 keeps active holds, positions and reverse gaps and measures del
     await (await history.snapshot('reader',userId,start)).boundaries.scope('history:-42:0',1,901).defer('empty_page');
     await stale.resolve();
     assert.equal((await history.snapshot('reader',userId,start)).boundaries.scope('history:-42:0',1,901).paused.attempt,3);
+  });
+
+test('058 to 059 separates archived, awaiting and inaccessible replies without rewriting any queue or cursor',
+  { skip: !process.env.TEST_DATABASE_URL }, async t => {
+    const schema = 'archives_' + randomUUID().replaceAll('-', '');
+    const url = new URL(process.env.TEST_DATABASE_URL);
+    const admin = createPool(url.href);
+    await admin.query('CREATE SCHEMA ' + schema);
+    url.searchParams.set('options', '-c search_path=' + schema);
+    const pool = createPool(url.href);
+    t.after(async () => {
+      await pool.end();
+      try { await admin.query('DROP SCHEMA ' + schema + ' CASCADE'); } finally { await admin.end(); }
+    });
+    await installPreviousSchema(pool, '059_');
+    await seedPositions(pool);
+    await pool.query(`
+      UPDATE telegram_discussion_cursors SET recent_gaps='[{"floor":560,"before":630}]';
+      INSERT INTO telegram_accounts(account,telegram_user_id) VALUES ('reader',${userId}), ('other',12);
+      INSERT INTO telegram_membership_snapshots(account,telegram_user_id,synced_at) VALUES ('other',12,now());
+      UPDATE telegram_membership_snapshots SET scan_started_at=now()-interval '11 days' WHERE account='reader';
+      INSERT INTO telegram_memberships(account,chat_id,title,username,kind)
+        VALUES ('reader',-51,'Scan from before cleanup','','group');
+      INSERT INTO telegram_cleanup_runs(account,status,verified,finished_at)
+        VALUES ('reader','succeeded',true,now()-interval '10 days'), ('other','partial',false,now());
+      INSERT INTO telegram_cleanup_dialogs(cleanup_id,peer_id,kind,status)
+        SELECT id,peer,'supergroup','left' FROM telegram_cleanup_runs CROSS JOIN unnest(ARRAY[-51,-52]) peer;
+      WITH previous AS (
+        INSERT INTO telegram_cleanup_runs(account,status,verified,finished_at)
+          VALUES ('reader','succeeded',true,now()-interval '15 days') RETURNING id
+      )
+      INSERT INTO telegram_cleanup_dialogs(cleanup_id,peer_id,kind,status) SELECT id,-42,'supergroup','left' FROM previous;
+      INSERT INTO telegram_join_targets(account,chat_id,target_kind,target_value,status,approval_requested_at)
+        VALUES ('reader',-52,'username','awaiting_test','awaiting_approval',now());
+      INSERT INTO telegram_deferred_replies(telegram_user_id,chat_id,message_id,attempts,last_reason,retry_at,edited,edit_pts)
+        SELECT ${userId},chat,n,7,'access',now()-interval '9 days',true,100+n
+        FROM (VALUES (-51,65),(-52,35),(-53,6)) groups(chat,amount), LATERAL generate_series(1,amount) n;
+      INSERT INTO telegram_deferred_replies(telegram_user_id,chat_id,message_id,attempts,last_reason,retry_at)
+        VALUES (12,-51,1,8,'missing',NULL),(${userId},-42,1,1,'missing',now()-interval '30 seconds');
+      INSERT INTO telegram_collection_holds VALUES (${userId},'history:-42:0',1,901,1000,'empty_page',2,now()+interval '1 hour');
+    `);
+    const dump = async () => Promise.all(['telegram_history_starts','telegram_history_cursors',
+      'telegram_discussion_cursors','telegram_discussion_threads','telegram_collection_holds',
+      'telegram_deferred_replies','telegram_memberships','telegram_join_targets'].map(async table =>
+      (await pool.query('SELECT to_jsonb(t)::text FROM ' + table + ' t ORDER BY 1')).rows));
+    const before = await dump();
+    await migrate(pool);
+    await migrate(pool);
+    assert.deepEqual(await dump(), before);
+    const { PostgresSources } = await import('../src/modules/monitoring/postgres.ts');
+    const sources = new PostgresSources(pool);
+    const metrics = await sources.metrics();
+    assert.equal(metrics.archivedReplies, 65);
+    assert.equal(metrics.awaitingApprovalReplies, 35);
+    assert.equal(metrics.unavailableReplies, 7); // six and the unrelated seeded reply
+    assert.equal(metrics.exhaustedReplies, 1);
+    assert.equal(metrics.activeReplies, 1);
+    assert.equal(metrics.overdueReplies, 1);
+    assert.ok(metrics.oldestSeconds >= 30 && metrics.oldestSeconds < 120);
+    await pool.query("INSERT INTO telegram_source_modes(account,telegram_user_id,chat_id,mode) VALUES ('reader',$1,-42,'off')",[userId]);
+    const paused = await new PostgresSources(pool).metrics();
+    assert.equal(paused.pausedReplies,1);
+    assert.equal(paused.overdueReplies,0);
+    assert.equal(paused.oldestSeconds,0);
+    const archive = (await sources.list('reader',0)).find(row => row.chatId==='-51');
+    assert.equal(archive.accessStatus,'archived');
+    assert.equal(archive.archivedReplies,65);
+    assert.equal(archive.pending + archive.dueReplies + archive.exhausted,0);
+    const [entry] = (await sources.deferred(archive,0)).items;
+    assert.equal(entry.queueState,'archived');
+    assert.equal(entry.retryAt,'');
+    const queue = createHistoryStore(pool).deferred;
+    const readable = new Set(['-51','-52']);
+    assert.deepEqual(await queue.due(userId,undefined,readable,readable),[]);
+    assert.equal(await queue.nextDelay(userId,readable),undefined);
+    const { createMembershipStore } = await import('../src/db/memberships.js');
+    const memberships = createMembershipStore(pool);
+    const chats = [{chatId:'-51',title:'Returning',kind:'group',username:''}];
+    // A second name holding a stale snapshot of the same Telegram user is not the owner.
+    await memberships.replace('other',userId,chats);
+    assert.equal((await pool.query('SELECT count(*) FROM telegram_reply_archives')).rows[0].count,'1');
+    assert.ok(!(await sources.list('other',0)).some(row => row.userId===userId));
+    await assert.rejects(sources.change({accountName:'other', userId, chatId:'-51', revision:'0', action:'retry'}),
+      { code: 'ABORTED' });
+    await memberships.replace('other','12',chats);
+    await memberships.replace('reader',userId,chats,'2020-01-01T00:00:00Z');
+    assert.equal((await pool.query('SELECT count(*) FROM telegram_reply_archives')).rows[0].count,'1');
+    await memberships.replace('reader',userId,chats);
+    assert.equal((await pool.query('SELECT count(*) FROM telegram_reply_archives')).rows[0].count,'0');
+    const due = await queue.due(userId,undefined,readable,readable);
+    assert.equal(due.length,12);
+    assert.ok(due.every(item => item.chatId==='-51' && item.attempts===7 && item.edited && item.editPts===100+item.messageId));
+    const resumed = await dump();
+    await memberships.replace('reader',userId,chats);
+    assert.deepEqual(await dump(),resumed);
   });

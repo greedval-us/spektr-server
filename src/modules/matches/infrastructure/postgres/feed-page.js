@@ -16,7 +16,18 @@ function labelsVersion(labels) {
 }
 
 /** @param {StoredItem} row */
-function feedItem({ author, avatarSession, avatarSender, chatId, messageId, chatKind, sourceUsername, sourceKind, discussion, sentAt, detectedAt, viewed, ...item }) {
+function messageChatKind({ kind, chatKind, sourceKind }) {
+  // For comments the membership join describes the parent channel, not the chat.
+  if (kind !== matchKinds.message) return;
+  if (chatKind === 'channel' || chatKind === 'group' || chatKind === 'supergroup' || chatKind === 'user') return chatKind;
+  if (sourceKind === 'channel' || sourceKind === 'group') return sourceKind;
+}
+
+/** @param {StoredItem} row */
+function feedItem(row) {
+  const { author, avatarSession, avatarSender, chatId, messageId, chatKind, sourceUsername, sourceKind, discussion,
+    sentAt, detectedAt, viewed, ...item } = row;
+  const peerKind = messageChatKind(row);
   let postUrl = '';
   let commentUrl = '';
   if (item.kind === matchKinds.comment) {
@@ -25,7 +36,8 @@ function feedItem({ author, avatarSession, avatarSender, chatId, messageId, chat
     postUrl = telegramPost(chatId, messageId, sourceUsername);
   }
   return {
-    ...item, ...(avatarSession && { avatarSession }), ...(avatarSession && avatarSender && { avatarSender }),
+    ...item, ...(peerKind && { chatKind: peerKind }),
+    ...(avatarSession && { avatarSession }), ...(avatarSession && avatarSender && { avatarSender }),
     ...(author && { author: { ...author, senderId: avatarSender || '', messageId } }),
     detectedAt: detectedAt ? new Date(detectedAt).toISOString() : '', ...(viewed != null && { viewed }),
     sentAt: new Date(sentAt).toISOString(), postUrl, commentUrl,

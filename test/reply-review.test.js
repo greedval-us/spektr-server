@@ -45,8 +45,11 @@ test('legacy 337 + 70 markers get a single bounded review without duplicate or p
       VALUES (7,-90,411,now()), (7,-45,412,now())`);
     const metrics = await sources.metrics();
     assert.equal(metrics.commentWindowDays, 7);
-    assert.equal(metrics.overdueWithoutMembership, 1);
-    assert.equal(metrics.overdueReplies, 2);
+    // The reassigned snapshot grants no access. Only the current member is due.
+    assert.equal(metrics.unavailableReplies, 1);
+    assert.equal(metrics.overdueWithoutMembership, 0);
+    assert.equal(metrics.overdueReplies, 1);
+    assert.equal(metrics.activeReplies, 408);
     await pool.query('DELETE FROM telegram_deferred_replies WHERE message_id IN (411,412)');
     await pool.query("DELETE FROM telegram_membership_snapshots WHERE account='reassigned'");
     const [source] = await sources.list('', 0);

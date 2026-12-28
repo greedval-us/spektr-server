@@ -54,6 +54,26 @@ test('PostgreSQL locks the account, pauses and reconciles assignments, persists 
     assert.ok(repeated.retryAfterSeconds > 0);
     assert.deepEqual({ ...repeated, retryAfterSeconds: persisted.retryAfterSeconds }, persisted);
     assert.equal((await afterRestart.status({ accountName: 'another', jobId: id })).status, 'idle');
+    // Only a verified successful cleanup can archive an outstanding check.
+    await pool.query(`INSERT INTO telegram_deferred_replies(telegram_user_id,chat_id,message_id)
+      VALUES (17,-22,123)`);
+    const { DeferredReplies } = await import('../src/modules/matches/infrastructure/postgres/deferred-replies.ts');
+    const replies = new DeferredReplies(pool);
+    const [inFlight] = await replies.due('17');
+    const leave = async live => {
+      lease = await store.begin(name, '17', randomUUID(), [{peerId:'-22',kind:'group'}]);
+      await lease.record('-22','left');
+      await lease.finish({live});
+      await lease.release();
+      lease = null;
+    };
+    await pool.query("UPDATE telegram_join_targets SET status='left', chat_id=-23 WHERE status='awaiting_approval'");
+    await leave(null);
+    assert.deepEqual(await replies.due('17'),[inFlight]);
+    await leave([]);
+    await replies.settle('17',inFlight,true);
+    assert.deepEqual(await replies.due('17'),[]);
+    assert.equal((await pool.query('SELECT revision FROM telegram_deferred_replies')).rows[0].revision,inFlight.revision);
     const interrupted = randomUUID();
     lease = await store.begin(name, '17', interrupted, []);
     await lease.release();

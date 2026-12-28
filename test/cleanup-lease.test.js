@@ -25,7 +25,7 @@ function fixture(intercept = () => {}) {
   return { begin, client, queries, assertReleased };
 }
 
-test('one cleanup lock spans both transactions and concurrent releases unlock just once', async () => {
+test('cleanup holds the account across both transactions and serializes publication only during finalization', async () => {
   const { begin, queries, assertReleased } = fixture();
   const lease = await begin();
   await lease.record('1', 'removed');
@@ -33,7 +33,12 @@ test('one cleanup lock spans both transactions and concurrent releases unlock ju
   await Promise.all([lease.release(), lease.release()]);
   assertReleased(false);
   const sequence = queries.flatMap(sql => sql.match(/pg_advisory_\w+|^BEGIN$|^COMMIT$/) ?? []);
-  assert.deepEqual(sequence, ['BEGIN', 'pg_advisory_lock', 'COMMIT', 'BEGIN', 'COMMIT', 'pg_advisory_unlock']);
+  assert.deepEqual(sequence, ['BEGIN', 'pg_advisory_lock', 'COMMIT',
+    'BEGIN', 'pg_advisory_xact_lock', 'COMMIT', 'pg_advisory_unlock']);
+  const publication = queries.findIndex(sql => sql.includes(':spektr-snapshot:'));
+  assert.ok(publication > queries.indexOf('COMMIT'));
+  assert.ok(publication < queries.findIndex(sql => sql.includes('UPDATE telegram_join_targets t')));
+  assert.ok(publication < queries.findIndex(sql => sql.includes('INSERT INTO telegram_reply_archives')));
   const count = queries.length;
   await assert.rejects(lease.record('1', 'removed'), { code: 'UNAVAILABLE' });
   await assert.rejects(lease.finish({ live: [] }), { code: 'UNAVAILABLE' });

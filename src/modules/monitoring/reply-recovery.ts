@@ -1,3 +1,4 @@
+import { replyAccess } from '../../db/reply-access.ts';
 import { createHash } from 'node:crypto';
 import type { Pool } from 'pg';
 import { transaction } from '../../db/pool.js';
@@ -10,16 +11,17 @@ type Candidate = {
 
 // Only current members with collection enabled. A previous pass must finish
 // before another can start, even when two operators use different chat lists.
-const candidates = `SELECT a.account,q.telegram_user_id,q.chat_id,q.message_id,q.revision,q.last_reason,
-    (m.chat_id IS NULL OR coalesce(c.paused,false) OR coalesce(o.mode='off',false)
-      OR EXISTS (SELECT 1 FROM telegram_deferred_replies r WHERE r.telegram_user_id=q.telegram_user_id
-        AND r.attempts>=8 AND r.retry_at IS NOT NULL)) AS blocked
+const candidates = `WITH ${replyAccess('accounts')}, busy AS (
+    SELECT DISTINCT r.telegram_user_id FROM telegram_deferred_replies r
+    JOIN reply_access access USING(telegram_user_id, chat_id)
+    WHERE r.attempts>=8 AND r.retry_at IS NOT NULL AND access.access='active'
+  )
+  SELECT a.account,q.telegram_user_id,q.chat_id,q.message_id,q.revision,q.last_reason,
+    (NOT access.member OR access.access<>'active' OR busy.telegram_user_id IS NOT NULL) AS blocked
   FROM telegram_deferred_replies q
   JOIN telegram_accounts a USING(telegram_user_id)
-  LEFT JOIN telegram_membership_snapshots s ON s.account=a.account AND s.telegram_user_id=q.telegram_user_id
-  LEFT JOIN telegram_memberships m ON m.account=s.account AND m.chat_id=q.chat_id
-  LEFT JOIN telegram_source_modes o ON o.account=a.account AND o.telegram_user_id=q.telegram_user_id AND o.chat_id=q.chat_id
-  LEFT JOIN chat_capture_settings c ON c.account=a.account AND c.telegram_user_id=q.telegram_user_id AND c.chat_id=q.chat_id
+  JOIN reply_access access USING(telegram_user_id, chat_id)
+  LEFT JOIN busy USING(telegram_user_id)
   WHERE a.account=ANY($1::text[]) AND q.attempts>=8 AND q.retry_at IS NULL AND NOT q.review_pending
   ORDER BY a.account,q.message_id,q.chat_id LIMIT 10001`;
 

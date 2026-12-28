@@ -16,6 +16,7 @@ export async function reviewOne(pool: Pool, userId: string, members: string[]) {
         AND coalesce(o.mode,'all')<>'off' AND q.last_reason=ANY($3::text[])
         AND NOT q.safety_reviewed AND q.attempts>=${replyAttemptLimit} AND q.retry_at IS NULL AND NOT q.review_pending
         AND q.checked_at <= now()-interval '24 hours'
+        AND NOT EXISTS (SELECT FROM telegram_reply_archives x WHERE x.telegram_user_id=$1 AND x.chat_id=q.chat_id)
         AND NOT EXISTS (SELECT FROM telegram_join_targets t WHERE t.account=a.account AND t.chat_id=q.chat_id
           AND t.status='awaiting_approval')
       ORDER BY q.checked_at,q.message_id LIMIT 1 FOR UPDATE OF q SKIP LOCKED

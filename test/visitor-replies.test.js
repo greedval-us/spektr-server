@@ -51,6 +51,31 @@ test('one preview grant and two batch reads verify twelve replies without seedin
   assert.deepEqual(state.results.slice(12), Array(12).fill('access'));
 });
 
+test('a guest retry crossing the deadline retires only proven expired comments in a mixed batch', async t => {
+  const deadline = 40 + 604800;
+  let now = deadline - 1;
+  t.mock.method(Date, 'now', () => now * 1000);
+  const { options, state, message } = fixture();
+  options.due = options.due.slice(0, 4);
+  const channel = new Api.PeerChannel({ channelId: 777n });
+  options.client.getMessages = async (_, { ids }) => ids.map(id => {
+    const row = message(id);
+    if (id >= 100 || id === 11) return row;
+    now = deadline;
+    row.fromId = channel;
+    row.fwdFrom = new Api.MessageFwdHeader({
+      fromId: channel, channelPost: id, date: id === 13 ? 41 : 40,
+      ...(id !== 12 && { savedFromPeer: channel, savedFromMsgId: id }),
+    });
+    return row;
+  });
+  await retryReplies(options);
+  // The ordinary reply and the newer post remain eligible. A send-as forward
+  // without a verified source cannot prove that the third reply expired.
+  assert.deepEqual(state.saved, ['101', '103']);
+  assert.deepEqual(state.results, [true, true, 'root_unverified', true]);
+});
+
 test('an exhausted guest retry never falls back to member history', async () => {
   const { options, state } = fixture();
   for (const item of options.due) item.attempts = 8;

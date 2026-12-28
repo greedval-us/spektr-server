@@ -56,10 +56,12 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
       const sources = [];
       const enabled = hasRules();
       for (const [index, row] of rows.entries()) {
-        const health = monitor.healthFor(row.accountName, row.userId);
+        const archived = row.accessStatus === 'archived';
+        const health = archived ? undefined : monitor.healthFor(row.accountName, row.userId);
         const reading = row.paused || row.mode === 'off' ? 'paused' : !health ? 'offline' : !enabled ? 'no_rules' :
           health.waiting ? 'waiting' : health.stalled ? 'stale' : health.reading(row.chatId);
-        const state = ['membership_missing', 'detached'].includes(row.accessStatus) ? 'unavailable' :
+        const unavailable = ['membership_missing', 'detached', 'awaiting_approval'].includes(row.accessStatus);
+        const state = archived ? 'archived' : unavailable ? 'unavailable' :
           reading === 'current' && row.pending ? 'retrying' : reading;
         const sample = health?.discussions?.report(row.chatId);
         const phase = health?.commentsState(row.chatId) ?? '';
@@ -68,12 +70,15 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
           sample?.behind ? sample.stalled ? 'stalled' : sample.recentCheckedAt ? 'recovering' : 'lagging' : phase;
         const historyLagSeconds = ['current', 'checking', 'lagging', 'retrying'].includes(state)
           ? health?.historyLag?.(row.chatId) : undefined;
-        if (state !== 'paused' && (!['current', 'visitor'].includes(state) || row.historyBoundary || row.conflict || row.exhausted || row.pending ||
-          (commentsState && commentsState !== 'paused' && commentsState !== 'current'))) incomplete++;
-        pending += row.pending;
-        exhausted += row.exhausted;
-        if (row.historyBoundary || historyLagSeconds || ['lagging','stale'].includes(state) || ['lagging','stalled','recovering'].includes(commentsState)) delayed++;
-        if (state === 'error' || commentsState === 'error') errors++;
+        if (!archived) {
+          if (state !== 'paused' && (!['current', 'visitor'].includes(state) || row.historyBoundary || row.conflict ||
+            row.exhausted || row.pending || (commentsState && commentsState !== 'paused' && commentsState !== 'current'))) incomplete++;
+          pending += row.pending;
+          exhausted += row.exhausted;
+          if (row.historyBoundary || historyLagSeconds || ['lagging','stale'].includes(state) ||
+            ['lagging','stalled','recovering'].includes(commentsState)) delayed++;
+          if (state === 'error' || commentsState === 'error') errors++;
+        }
         if (index >= offset && index < offset + sourcePageSize) {
           const discussion = commentsState === 'current' || (['recovering','lagging','stalled'].includes(commentsState) && sample?.behind)
             ? sample : undefined;

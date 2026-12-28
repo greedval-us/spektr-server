@@ -5,7 +5,7 @@ import { Conversation } from '../src/modules/matches/application/conversation.ts
 import { conversationAuthor } from '../src/modules/matches/infrastructure/telegram/conversation-author.ts';
 import { ConversationHistory } from '../src/modules/matches/infrastructure/telegram/conversation-history.ts';
 
-const chat = new Api.Channel({ id: 333n, accessHash: 1n, megagroup: true, date: 1 });
+const chat = new Api.Channel({ title: 'Linked group', id: 333n, accessHash: 1n, megagroup: true, date: 1 });
 const peerId = utils.getPeer(chat);
 const origin = { account: 'source', userId: '50', chatId: utils.getPeerId(chat), anchor: 12, root: 5 };
 const message = (id, extra = {}) => new Api.Message({ id, date: 40, message: 'text', peerId, ...extra });
@@ -113,6 +113,28 @@ test('formats the actual author, keeping signatures separate from sender identit
   assert.equal(conversationAuthor(message(17)).senderId, '');
 });
 
+test('a reply to another group member opens the chat, without a channel post or thread request', async () => {
+  for (const group of [new Api.Chat({ id: 123n, title: 'Chat' }), chat]) {
+    const peerId = utils.getPeer(group);
+    const calls = [];
+    const history = new ConversationHistory(() => ({
+      getEntity: () => group,
+      getMessages: (_, options) => {
+        calls.push(options);
+        return [message(13, { peerId }), message(12, { peerId,
+          replyTo: new Api.MessageReplyHeader({ replyToMsgId: 10 }) }), message(10, { peerId })];
+      },
+    }));
+    const page = await history.page({ ...origin, chatId: utils.getPeerId(group), root: 0 }, 0, false, false);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].replyTo, undefined);
+    assert.equal(page.discussion, false);
+    assert.equal(page.post, undefined);
+    assert.deepEqual(page.items.map(item => item.id), [10, 12, 13]);
+    assert.equal(page.items[1].reply, 10);
+  }
+});
+
 test('uses stored session, loads discussion root and keeps chat paging separate', async () => {
   const calls = [];
   const history = new ConversationHistory((account, user) => {
@@ -134,12 +156,14 @@ test('uses stored session, loads discussion root and keeps chat paging separate'
   assert.equal(calls[0].replyTo, 5);
   assert.equal(calls[0].offsetId, 12);
   assert.equal(page.post.id, 5);
+  assert.equal(page.chatTitle, 'Linked group');
   assert.deepEqual(page.items.map(item => item.id), [10, 12, 13]);
   const next = await service.page({ id: '1', cursor: 12, newer: true, wholeChat: true });
   assert.equal(calls.at(-1).reverse, true);
   assert.equal(calls.at(-1).replyTo, undefined);
   assert.deepEqual(next.items.map(item => item.id), [13]);
   assert.equal(next.newest, 14);
+  assert.equal(next.chatTitle, page.chatTitle);
   await assert.rejects(service.page({ id: '1', cursor: -1 }), { code: 'INVALID_ARGUMENT' });
 });
 

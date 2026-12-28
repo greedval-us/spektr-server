@@ -31,6 +31,24 @@ test('rejects malformed filters, oversized limits and out-of-range decimal ident
   ]) await assert.rejects(feed.list(options), { code: 'INVALID_ARGUMENT' });
 });
 
+test('distinguishes channel posts from group messages without inferring the type from a permalink', async () => {
+  const base = { kind: 'message', sentAt: '2026-06-01T01:02:03Z', chatId: '-100123', messageId: '9' };
+  const items = [
+    { ...base, chatKind: 'channel', sourceKind: 'group' },
+    { ...base, chatKind: 'supergroup', sourceKind: 'channel' },
+    { ...base, chatKind: 'group' },
+    { ...base, chatKind: 'channel_or_supergroup', sourceKind: 'group' },
+    { ...base, chatKind: null, sourceKind: 'channel' },
+    { ...base, chatKind: 'channel_or_supergroup', sourceUsername: 'news' },
+    { ...base, kind: 'comment', chatKind: 'supergroup', sourceKind: 'channel' },
+  ];
+  const feed = createMatchFeed({ query: async () => ({ rows: [{ items, collections: [] }] }) });
+  const page = await feed.list();
+  assert.deepEqual(page.items.map(item => item.chatKind),
+    ['channel', 'supergroup', 'group', 'group', 'channel', undefined, undefined]);
+  assert.deepEqual(page.items.map(item => item.kind), items.map(item => item.kind));
+});
+
 test('constructs Telegram links from the captured peer and verified discussion IDs', async () => {
   const base = { id: '9', sentAt: '2026-06-01T01:02:03Z', kind: 'message', chatId: '-100123', messageId: '9' };
   const discussion = { channelId: '-100456', postId: '7', discussionChatId: '-100123',
