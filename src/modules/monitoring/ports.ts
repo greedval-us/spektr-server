@@ -4,13 +4,15 @@ export type Setting = Identity & { ignoreEdits: boolean; mode: string; revision:
 export const sourcePageSize = 50;
 export type Source = Setting & {
   accessStatus: string; archivedReplies?: number;
+  reviewWaitReplies?: number; missingRoots?: number; dependentReplies?: number;
+  protectedReplies?: number; beforeJoinReplies?: number;
   dueReplies: number; recovering: number; nextReplyAt: string; replyReasons: Record<string, number>;
   historyBoundary?: {boundaryReason:string; retryAt:number} | null;
   historyCursor: string; conflict: boolean; title: string; paused: boolean; scenario: string; pending: number; exhausted: number;
 };
 export type Command = Identity & { revision: string; action: string };
 export type DeferredInfo = {
-  queueState?: string; messageId: number; parentId: number; rootId: number; edited: boolean; attempts: number;
+  queueState?: string; reviewAfter?: string; relatedReplies?: number; messageId: number; parentId: number; rootId: number; edited: boolean; attempts: number;
   reason: string; stage: string; result: string; rpc: string; checkedAt: string; retryAt: string;
 };
 export interface SourceStore {

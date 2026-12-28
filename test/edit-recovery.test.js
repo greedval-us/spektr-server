@@ -116,3 +116,21 @@ test('an unavailable local disk falls back to PostgreSQL and leaves its existing
   assert.equal(log.mock.callCount(), 1);
   assert.doesNotMatch(log.mock.calls[0].arguments[0], /private file name/);
 });
+
+test('the edit journal preserves the next retry deadline and only merges coordinates from the newest edit', async t => {
+  const readable = new Set([edit.chatId]);
+  const queue = new RecoverableReplies({
+    async nextDelay(id, chats) {
+      assert.equal(id, user);
+      assert.equal(chats, readable);
+      return 45000;
+    },
+  }, {}, 10);
+  assert.equal(await queue.nextDelay(user,readable),45000);
+  const saved = [];
+  const local = await open(t,await fixture(t),async (_,row)=>saved.push(row));
+  const fresh = { chatId: edit.chatId, messageId: edit.messageId, edited: true, editPts: 54 };
+  await Promise.all([edit, fresh, {...edit, editPts:53}].map(row=>local.queue.enqueue(user,row)));
+  await local.queue.due(user);
+  assert.deepEqual(saved,[fresh]);
+});

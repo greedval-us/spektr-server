@@ -6,7 +6,8 @@ import { CursorGuard } from '../../domain/cursor-guard.ts';
 import { CommentWindow } from '../../domain/comment-window.ts';
 import { Api, utils } from 'teleproto';
 import { discussionSchedule } from '../../../../config/telegram.js';
-import { excludesCapture, isProtectedChat } from './message-dto.js';
+import { discussionAccess } from './discussion-lookup.js';
+import { excludesCapture } from './message-dto.js';
 import { readDiscussionRange } from './discussion-range.ts';
 import { recoverThreads } from './thread-recovery.ts';
 import { discussionPost } from './discussion-post.ts';
@@ -70,9 +71,10 @@ async function scanPost(options, post, { key, state, peer, since, previous }) {
     const discussion = await invoke(new Api.messages.GetDiscussionMessage({ peer, msgId: post.id }));
     if (!isActive() || !CommentWindow.open(post.date)) return false;
     const root = discussion.messages.at(-1);
-    if (!(root instanceof Api.Message) || utils.getPeerId(root.peerId) !== groupId) return unavailable();
-    const protectedThread = protectedChat || channel.noforwards || post.protectedSource ||
-      discussion.messages.some(excludesCapture) || discussion.chats?.some(isProtectedChat);
+    if (!(root instanceof Api.Message) || !root.peerId || utils.getPeerId(root.peerId) !== groupId) return unavailable();
+    const access = discussionAccess(discussion, key.channelId, groupId);
+    if (access === 'not_readable') return unavailable();
+    const protectedThread = protectedChat || channel.noforwards || post.protectedSource || access === 'protected';
     const origin = { channelId: key.channelId, postId: String(post.id), postDate: post.date,
       discussionChatId: groupId, rootId: String(root.id) };
     if (protectedThread) rememberRestrictedThread?.({ ...origin, protectedSource: true });

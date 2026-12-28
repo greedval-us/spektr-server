@@ -15,8 +15,12 @@ function channelMatches(peer, markedId) {
 
 /** @param {Api.Message} message @param {string} groupId */
 export function discussionRootId(message, groupId) {
+  if (message.post || !channelMatches(message.peerId, groupId)) return null;
+  const chat = message.chat;
+  if (chat instanceof Api.Channel && (chat.broadcast || chat.forum || chat.monoforum)) return null;
   const reply = message.replyTo;
   if (!(reply instanceof Api.MessageReplyHeader) || reply.forumTopic || reply.replyToScheduled ||
+      ('replyToEphemeral' in reply && reply.replyToEphemeral) ||
       (reply.replyToPeerId && !channelMatches(reply.replyToPeerId, groupId))) return null;
   const rootId = reply.replyToTopId ?? reply.replyToMsgId;
   return isTelegramMessageId(rootId) && rootId < message.id ? rootId : null;
@@ -49,7 +53,7 @@ async function autoForwardedPost(message, channelId, verifyPost) {
 
 /** @param {unknown} root @param {{rootId:number, groupId:string, channelId:string, verifyPost?:VerifyPost | undefined}} options */
 export async function resolveDiscussionRoot(root, { rootId, groupId, channelId, verifyPost }) {
-  if (!(root instanceof Api.Message) || root.id !== rootId || !channelMatches(root.peerId, groupId)) return null;
+  if (!(root instanceof Api.Message) || root.post || root.id !== rootId || !channelMatches(root.peerId, groupId)) return null;
   const postId = await autoForwardedPost(root, channelId, verifyPost);
   if (!postId) return null;
   // For a repost the original forward date belongs to a different publication.

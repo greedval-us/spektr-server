@@ -8,20 +8,20 @@ import { clearance } from './join-clearance.js';
 export async function recoverJoinedReplies(db: PoolClient, account: string, userId: string, joined: string[]) {
   await db.query(`WITH ${replyAccess('user')}, clock AS (
     SELECT greatest(now(),max(retry_at)+interval '1 minute') AS first_slot
-    FROM telegram_deferred_replies q JOIN reply_access access USING(telegram_user_id,chat_id)
-    WHERE q.attempts>=8 AND q.retry_at>now() AND access.access='active'
+    FROM telegram_reply_schedule q JOIN reply_access access USING(telegram_user_id,chat_id)
+    WHERE q.archive_state IS NULL AND q.attempts>=8 AND q.retry_at>now() AND access.access='active'
   ), batch AS (
     SELECT q.chat_id,q.message_id,q.revision,
       (row_number() OVER (ORDER BY q.message_id,q.chat_id)-1)/$4::bigint AS slot
-    FROM telegram_deferred_replies q
+    FROM telegram_reply_schedule q
     JOIN telegram_accounts a ON a.telegram_user_id=q.telegram_user_id AND a.account=$1
     JOIN reply_access access ON access.telegram_user_id=q.telegram_user_id AND access.chat_id=q.chat_id
     WHERE q.telegram_user_id=$2 AND q.chat_id=ANY($3::bigint[]) AND access.member AND access.access='active'
-      AND q.last_reason<>'before_join'
+      AND q.archive_state IS NULL
       AND ((q.retry_at IS NULL AND q.attempts>=8)
         OR q.retry_at<=now()
         OR (q.attempts<8 AND q.last_reason IN ('unknown','unresolved','access','missing',
-          'root_missing','root_restricted','root_unverified','queued')
+          'root_missing','root_unverified','queued')
           AND EXISTS (SELECT 1 FROM telegram_join_targets t
             WHERE t.account=a.account AND t.chat_id=q.chat_id
               AND t.status IN ('awaiting_approval','joined','already_member'))))

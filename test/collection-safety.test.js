@@ -219,3 +219,20 @@ test('sparse ID probes converge across sweeps when the date lookup never succeed
   assert.ok(delivered.includes(203));
   assert.ok(delivered.every(id=>id>=203));
 });
+
+test('a manual retry cannot schedule markers after the live reader loses access', async () => {
+  const { createMonitoring } = await import('../src/modules/monitoring/service.ts');
+  const command = { accountName:'reader', userId:'1', chatId:'-1', revision:'0', action:'retry' };
+  const changes = [];
+  let reading = 'protected';
+  const monitor = createMonitoring({ change: async row => changes.push(row) }, {}, {
+    healthFor:()=>({ reading:()=>reading }), requestCheck:()=>true,
+  },()=>true);
+  for (reading of ['protected','unavailable','visitor']) {
+    await assert.rejects(monitor.control(command), { code:'FAILED_PRECONDITION' });
+  }
+  assert.deepEqual(changes,[]);
+  reading = 'current';
+  await monitor.control(command);
+  assert.deepEqual(changes,[command]);
+});

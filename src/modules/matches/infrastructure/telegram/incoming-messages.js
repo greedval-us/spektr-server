@@ -62,9 +62,10 @@ function liveRoots(client, chat, chatId, enabled) {
 // A fresh discussion scan has already verified access through the channel.
 // Cached links can only enrich messages readable in the group itself.
 /** @param {Api.Message} message */
-function readableInGroup({ chat, date }) {
+function readableInGroup({ chat, date, peerId }) {
   if (!chat) return true;
-  if (!dialogMembership(chat) || ('bannedRights' in chat && chat.bannedRights?.viewMessages)) return false;
+  if (dialogMembership(chat)?.chatId !== utils.getPeerId(peerId) ||
+      ('bannedRights' in chat && chat.bannedRights?.viewMessages)) return false;
   return !(chat instanceof Api.Channel && !chat.min && chat.date > date);
 }
 
@@ -90,6 +91,13 @@ export function createMessageHandler({ historyEnabled = false, deferred, pressur
   /** @type {WeakSet<Promise<void>>} */
   const observedWrites = new WeakSet();
 
+  /** @param {MessageEntry} entry @param {Api.Message} message */
+  function restricted(entry, message) {
+    if (!excludesCapture(message)) return false;
+    entry.discussions?.restrictedMessage(message);
+    return true;
+  }
+
   /** @param {MessageEntry} entry @param {Api.Message} message @param {DiscussionOrigin} [source] @param {LoadRoot} [loadRoot] @param {string} [visitorId] @param {() => Promise<void>} [defer] @param {Edit} [edit] */
   async function processMessage(entry, message, source, loadRoot, visitorId, defer, edit) {
     if (!isGroupMessage(message)) return;
@@ -99,13 +107,19 @@ export function createMessageHandler({ historyEnabled = false, deferred, pressur
     /** @param {string} id */
     const allowed = id => canReadChat(entry.name, entry.userId ?? '', id);
     const enabled = () => !isStopping() && !entry.closing && shouldRead() && allowed(chatId);
-    if (!enabled() || excludesCapture(message) || message.date < monitoringStart(entry.monitoring, chatId)) return;
+    if (!enabled() || restricted(entry, message) || message.date < monitoringStart(entry.monitoring, chatId)) return;
     if (visitorId) {
       if (visitorId !== chatId || (message.chat && 'bannedRights' in message.chat && message.chat.bannedRights?.viewMessages)) return;
     } else if (!discussion && !readableInGroup(message)) return;
     if (!discussion && entry.discussions && message.replyTo) {
       const fetch = loadRoot ? undefined : liveRoots(entry.client, message.chat, chatId, enabled);
-      discussion = await entry.discussions.resolveOrigin(message, chatId, loadRoot, fetch, Boolean(visitorId));
+      const delivery = entry.discussions.watchDelivery(message, chatId);
+      try {
+        discussion = await entry.discussions.resolveOrigin(message, chatId, loadRoot, fetch, Boolean(visitorId));
+        if (!delivery.valid()) discussion = pendingDiscussionCheck;
+      } finally {
+        delivery.release();
+      }
       if (!enabled()) return;
     }
     if (discussion === pendingDiscussionCheck) {
@@ -116,8 +130,10 @@ export function createMessageHandler({ historyEnabled = false, deferred, pressur
     if (entry.discussions?.isProtectedSource(discussion)) return;
     if (discussion && (chatId !== discussion.discussionChatId || !allowed(discussion.channelId))) return;
     if (discussion && message.date < monitoringStart(entry.monitoring, discussion.channelId)) return;
-    if (discussion && !visitorId) entry.discussions?.rememberThread(discussion);
+    // Only a fresh channel scan can renew a proof. Cache hits and edits cannot.
+    if (source && !visitorId) entry.discussions?.rememberThread(source);
     if (discussion && !CommentWindow.accepts(discussion.postDate, message.date)) return;
+    if (!visitorId && !source) entry.discussions?.observeMessage(message, chatId);
     const incoming = withOrigin(entry, message, chatId, discussion);
     if (edit?.edited) {
       incoming.liveEdit = true;
@@ -181,7 +197,7 @@ export function createMessageHandler({ historyEnabled = false, deferred, pressur
 
   /** @param {MessageEntry} entry @param {{message: Api.TypeMessage} & Edit} event */
   async function receive(entry, { message, ...edit }) {
-    if (isStopping() || entry.closing || !isGroupMessage(message) || excludesCapture(message)) return;
+    if (isStopping() || entry.closing || !isGroupMessage(message) || restricted(entry, message)) return;
     try {
       const chatId = utils.getPeerId(message.peerId);
       if (message.date < monitoringStart(entry.monitoring, chatId)) return;
@@ -200,8 +216,19 @@ export function createMessageHandler({ historyEnabled = false, deferred, pressur
         }
       }
       const item = { chatId, messageId: message.id, ...replyIds(message), ...edit };
-      await deliveries.run(entry, chatId + ':' + message.id, prepare(entry, message, item),
-        prepared => deliver(entry, message, item, prepared));
+      // A protected edit is excluded before it joins the per-message queue.
+      // It must still revoke an older body waiting for verification or a write.
+      const queued = entry.discussions?.watchDelivery(message, chatId);
+      try {
+        await deliveries.run(entry, chatId + ':' + message.id, prepare(entry, message, item),
+          async prepared => {
+            if (!queued || queued.valid()) return deliver(entry, message, item, prepared);
+            await prepared?.receipt?.finish(true);
+            entry.reader?.wake();
+          });
+      } finally {
+        queued?.release();
+      }
     } catch (error) {
       failed(entry, error);
     }

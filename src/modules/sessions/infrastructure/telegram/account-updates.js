@@ -67,9 +67,10 @@ export function createAccountUpdates({ onMessage, pressure, unreadWaits, discuss
   function start(entry) {
     const { client, name, userId, discussions } = entry;
     if (!userId) throw invalidSession();
-    if (onMembershipChange) {
+    if (onMembershipChange || discussions) {
       listenForMembershipChanges(client, userId, () => {
-        if (active(entry)) onMembershipChange({ accountName: name, userId });
+        discussions?.accessChanged();
+        if (onMembershipChange && active(entry)) onMembershipChange({ accountName: name, userId });
       });
     }
     if (!unreadWaits) return;

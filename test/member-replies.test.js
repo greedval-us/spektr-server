@@ -4,6 +4,7 @@ import { Api, utils } from 'teleproto';
 import { createDiscussionUpdates } from '../src/modules/matches/infrastructure/telegram/discussion-updates.js';
 import { createMessageHandler } from '../src/modules/matches/infrastructure/telegram/incoming-messages.js';
 import { retryReplies } from '../src/modules/matches/infrastructure/telegram/retry-replies.ts';
+import { replyIds } from '../src/modules/matches/infrastructure/telegram/reply-check.ts';
 
 test.beforeEach(t => { t.mock.method(Date, 'now', () => 200_000); });
 
@@ -248,4 +249,218 @@ test('a timed out root supplement preserves parents already recovered by Telegra
   await retryReplies(options);
   assert.deepEqual(results, ['transient', true, true, true, true]);
   assert.deepEqual(saved.map(m => m.messageId), ['62','63','64','65']);
+});
+
+test('history can recover both the original message and its shared root in one member sweep', async () => {
+  const { options, saved, results, root, calls } = fixture(true);
+  for (const row of options.due) row.attempts = 7;
+  const fetch = options.client.getMessages;
+  const probes = [];
+  options.client.getMessages = async (peer, query) => {
+    if (query.ids) return [];
+    probes.push(query);
+    return query.offsetId === 41 ? [root] : fetch(peer, { ids: [65,64,63,62,61] });
+  };
+  await retryReplies(options);
+  assert.deepEqual(probes, [{ offsetId: 66, limit: 5 }, { offsetId: 41, limit: 1 }]);
+  assert.deepEqual(results, Array(5).fill(true));
+  assert.equal(calls.length, 1);
+  assert.equal(saved.length, 5);
+});
+
+test('a sparse batch probes the first due window and postpones uncovered IDs without a failure', async () => {
+  const { options, group } = fixture(true);
+  const checks = [], probes = [];
+  options.due = [101, 200, 201, 2147483647].map(messageId => ({ ...options.due[0], messageId, attempts: 7 }));
+  options.failed = () => assert.fail('history budget is not a Telegram failure');
+  options.store.deferred.settle = async (_, row, reason, check) => checks.push([row.messageId, reason, check.result]);
+  options.client.getMessages = async (_, query) => {
+    if (query.ids) return [];
+    probes.push(query);
+    return [new Api.Message({ id: 201, date: 60, peerId: utils.getPeer(group) })];
+  };
+  await retryReplies(options);
+  assert.deepEqual(checks, [[101, 'missing', 'message_missing'], [200, 'missing', 'message_missing'],
+    [201, 'transient', 'history_deferred'], [2147483647, 'transient', 'history_deferred']]);
+  options.due = options.due.slice(2);
+  await retryReplies(options);
+  options.due = options.due.slice(1);
+  await retryReplies(options);
+  assert.deepEqual(probes, [{ offsetId: 201, limit: 100 }, { offsetId: 202, limit: 1 }, { limit: 1 }]);
+  assert.equal(checks[4][1], true);
+  assert.equal(checks[6][1], 'missing');
+});
+
+test('root probes follow the queue even when Telegram returns replies newest first', async () => {
+  const { options, group, results, saved } = fixture(true);
+  options.due = [101, 801, 802].map(messageId => ({ ...options.due[0], messageId, attempts: 8 }));
+  const probes = [];
+  options.client.getMessages = async (_, query) => {
+    if (!query.ids) { probes.push(query); return []; }
+    if (query.ids[0] !== 101) return [];
+    return [802, 801, 101].map(id => new Api.Message({ id, date: 60, peerId: utils.getPeer(group),
+      replyTo: new Api.MessageReplyHeader({ replyToMsgId: id === 101 ? 40 : 700 }) }));
+  };
+  await retryReplies(options);
+  assert.deepEqual(results, ['root_missing', 'transient', 'transient']);
+  assert.deepEqual(probes, [{ offsetId: 41, limit: 1 }]);
+  assert.deepEqual(saved, []);
+});
+
+test('ordinary messages, forum topics and cross-chat quotes never share a discussion retry key', () => {
+  const peerId = new Api.PeerChannel({ channelId: 777n });
+  const ids = header => replyIds(new Api.Message({ id: 61, peerId, date: 60,
+    ...(header && { replyTo: new Api.MessageReplyHeader({ replyToMsgId: 40, ...header }) }) }));
+  assert.deepEqual(ids(), {});
+  assert.deepEqual(ids({ forumTopic: true }), {});
+  assert.deepEqual(ids({ replyToScheduled: true }), {});
+  assert.deepEqual(ids({ replyToPeerId: new Api.PeerChannel({ channelId: 888n }) }), {});
+  assert.deepEqual(ids({ replyToMsgId: 61 }), {});
+  assert.deepEqual(ids({ replyToTopId: 25 }), { parentId: 40, rootId: 25 });
+});
+
+test('a stale, mismatched or protected member cannot trigger a history request', async () => {
+  for (const blocked of [{ id: 999n }, { left: true }, { min: true }, { noforwards: true },
+    { bannedRights: { viewMessages: true } }]) {
+    const { options, group, saved, results } = fixture(true);
+    Object.assign(group, blocked);
+    options.due = [{ ...options.due[0], attempts: 8 }];
+    let reads = 0;
+    options.client.getMessages = async () => { reads++; return []; };
+    await retryReplies(options);
+    assert.equal(reads, 0);
+    assert.deepEqual(results, ['access']);
+    assert.deepEqual(saved, []);
+  }
+});
+
+test('a pause during a supplemental history read keeps the marker and stops further lookups', async () => {
+  const { options, group, saved, results, calls } = fixture(true);
+  options.due = [{ ...options.due[0], attempts: 8 }];
+  let active = true;
+  options.canRead = () => active;
+  options.client.getMessages = async (_, query) => {
+    if (query.ids) return [];
+    active = false;
+    return [new Api.Message({ id: 61, date: 60, peerId: utils.getPeer(group) })];
+  };
+  await retryReplies(options);
+  assert.deepEqual(results, [null]);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(saved, []);
+});
+
+test('history does not expand a mixed batch into TTL, protected or foreign message threads', async () => {
+  const { options, group, saved, results, root } = fixture(true);
+  for (const row of options.due) row.attempts = 7;
+  const make = (id, extra) => new Api.Message({ id, date: 60, peerId: utils.getPeer(group),
+    replyTo: new Api.MessageReplyHeader({ replyToMsgId: id - 21 }), ...extra });
+  const foreign = make(64);
+  Object.defineProperty(foreign, 'chat', { value: new Api.Channel({ id: 999n }) });
+  const requests = [];
+  options.client.getMessages = async (_, query) => {
+    requests.push(query);
+    if (!query.ids) return [make(65, { media: new Api.MessageMediaPhoto({ ttlSeconds: 5 }) }),
+      foreign, make(63, { noforwards: true }), make(62, { ttlPeriod: 5 }), make(61)];
+    return query.ids.includes(40) ? [root] : [];
+  };
+  await retryReplies(options);
+  assert.deepEqual(requests, [{ ids: [61,62,63,64,65] }, { limit: 5, offsetId: 66 }, { ids: [40] }]);
+  assert.deepEqual(saved.map(m => m.messageId), ['61']);
+  assert.equal(results[3], 'missing');
+});
+
+test('an empty Telegram root does not suppress shared direct-parent recovery', async () => {
+  const { options, saved, results, root } = fixture(true);
+  const fetch = options.client.getMessages;
+  const lookups = [];
+  options.client.getMessages = async (peer, query) => {
+    if (query.ids.includes(40)) return [new Api.MessageEmpty({ id: 40 })];
+    if (query.ids[0] instanceof Api.InputMessageReplyTo) {
+      lookups.push(query.ids.map(input => input.id));
+      return [root];
+    }
+    return fetch(peer, query);
+  };
+  await retryReplies(options);
+  assert.deepEqual(lookups, [[61]]);
+  assert.deepEqual(results, Array(5).fill(true));
+  assert.equal(saved.length, 5);
+});
+
+test('temporary channel denial cannot permanently archive a reply, but protected content stays excluded', async () => {
+  for (const mode of ['forbidden','denied','protected','ttl']) {
+    const { options, root, results, saved } = fixture(true);
+    const chat = mode==='forbidden' ? new Api.ChannelForbidden({ id:333n,accessHash:3n,title:'Unavailable' })
+      : new Api.Channel({ id:333n,broadcast:true,noforwards:mode==='protected',
+        bannedRights:mode==='denied' ? new Api.ChatBannedRights({viewMessages:true,untilDate:0}) : undefined });
+    options.requestsFor = () => ({request:fn=>fn(),invoke:async()=>({
+      chats:[chat], messages:[new Api.Message({peerId:root.peerId,id:root.id,ttlPeriod:mode==='ttl'?60:undefined})],
+    })});
+    await retryReplies(options);
+    assert.deepEqual(saved,[]);
+    const outcome = ['protected','ttl'].includes(mode) ? 'root_restricted' : 'access';
+    assert.deepEqual(results,Array(5).fill(outcome),mode);
+  }
+});
+
+test('fresh Telegram restrictions stop a member batch before a marker is consumed or another RPC is made', async () => {
+  for (const mode of ['left', 'forbidden', 'banned', 'history']) {
+    const { options, group, saved, results } = fixture(true);
+    options.due = [{ ...options.due[0], attempts: 7 }];
+    const chat = mode === 'forbidden' ? new Api.ChannelForbidden({ id:group.id,accessHash:7n,title:'Unavailable' })
+      : new Api.Channel({ id:group.id, megagroup:true, left:mode!=='banned',
+        bannedRights:mode==='banned' ? new Api.ChatBannedRights({ viewMessages:true, untilDate:0 }) : undefined });
+    const message = new Api.Message({ id:61, date:60, peerId:utils.getPeer(group) });
+    Object.defineProperty(message, 'chat', { value:chat });
+    let calls = 0;
+    options.client.getMessages = async (_,query) => {
+      calls++;
+      return mode === 'history' && query.ids ? [] : [message];
+    };
+    await retryReplies(options);
+    assert.deepEqual(saved,[],mode);
+    assert.deepEqual(results,['access'],mode);
+    assert.equal(calls,mode === 'history' ? 2 : 1,mode);
+  }
+});
+
+test('replacement of the readable member during a lookup invalidates that page and its pending delivery', async () => {
+  const { options, group, saved, results } = fixture(true);
+  options.due = options.due.slice(0,2);
+  let calls = 0;
+  options.client.getMessages = async (_,query) => {
+    if (++calls === 1) options.readable.set(utils.getPeerId(group),
+      new Api.Channel({ id:group.id, date:10, accessHash:8n, megagroup:true }));
+    return query.ids.map(id => new Api.Message({ id, date:60, peerId:utils.getPeer(group) }));
+  };
+  await retryReplies(options);
+  assert.equal(calls,2);
+  assert.deepEqual(results,[null,true]);
+  assert.deepEqual(saved.map(m => m.messageId),['62']);
+});
+
+test('a discussion proof checks current source membership and ignores restrictions of unrelated chats', async () => {
+  for (const mode of ['unrelated','departed','revoked']) {
+    const { options, saved, results, root, group, channelId } = fixture(true);
+    options.due = options.due.slice(0,1);
+    options.requestsFor = () => ({ request:fn=>fn(),invoke:async()=>{
+      if (mode === 'revoked') options.readable.delete(channelId);
+      const source = new Api.Channel({ id:333n,broadcast:true,left:mode==='departed' });
+      const unrelated = new Api.Channel({ id:999n,noforwards:true });
+      return { messages:[root], chats:[group,source,...(mode==='unrelated' ? [unrelated] : [])] };
+    } });
+    await retryReplies(options);
+    assert.deepEqual(results,[mode==='unrelated' ? true : mode==='revoked' ? null : 'access'],mode);
+    assert.equal(saved.length,mode==='unrelated' ? 1 : 0,mode);
+  }
+});
+
+test('a forbidden channel sender cannot trigger a legacy verification using stale member metadata', async () => {
+  const { options, root, calls, results, saved } = fixture(true);
+  Object.defineProperty(root, 'sender', { value:new Api.ChannelForbidden({ id:333n, accessHash:3n, title:'Unavailable' }) });
+  await retryReplies(options);
+  assert.deepEqual(calls,[]);
+  assert.deepEqual(results,Array(5).fill('access'));
+  assert.deepEqual(saved,[]);
 });

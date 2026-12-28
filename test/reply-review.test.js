@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import test from 'node:test';
-import { createPool } from '../src/db/index.js';
+import { createPool, migrate } from '../src/db/index.js';
 import { PostgresSources } from '../src/modules/monitoring/postgres.ts';
 import { DeferredReplies } from '../src/modules/matches/infrastructure/postgres/deferred-replies.ts';
 
@@ -81,9 +81,11 @@ test('legacy 337 + 70 markers get a single bounded review without duplicate or p
     }
     assert.equal(seen.size, 328);
     const [after] = await sources.list('', 0);
-    assert.equal(after.pending, 79);
+    assert.equal(after.pending, 407);
+    assert.equal(after.reviewWaitReplies, 328);
     assert.equal(after.recovering, 0);
-    assert.equal(after.exhausted, 328);
+    assert.equal(after.exhausted, 0);
+    assert.equal(after.pending-after.reviewWaitReplies,79);
     const { rows } = await pool.query(`SELECT count(*)::int AS total,
       count(*) FILTER (WHERE attempts=7 AND retry_at>now())::int AS scheduled
       FROM telegram_deferred_replies`);
@@ -147,4 +149,74 @@ test('legacy 337 + 70 markers get a single bounded review without duplicate or p
     await queue.settle('7', unverified, 'root_unverified');
     await pool.query("UPDATE telegram_deferred_replies SET checked_at=now()-interval '2 days' WHERE message_id=2");
     assert.notEqual((await queue.due('7',undefined,allowed,allowed))[0]?.messageId, 2);
+  });
+
+test('root cooldown survives restart, is scoped, and never spends a sibling attempt or hides a fresh edit',
+  { skip: !process.env.TEST_DATABASE_URL }, async t => {
+    const schema = 'siblings_' + randomUUID().replaceAll('-', '');
+    const connection = new URL(process.env.TEST_DATABASE_URL);
+    const admin = createPool(connection.href);
+    await admin.query('CREATE SCHEMA ' + schema);
+    connection.searchParams.set('options', '-c search_path=' + schema);
+    const pool = createPool(connection.href);
+    t.after(async () => {
+      await pool.end();
+      try { await admin.query('DROP SCHEMA ' + schema + ' CASCADE'); } finally { await admin.end(); }
+    });
+    await migrate(pool);
+    await pool.query(`
+      INSERT INTO telegram_accounts(account,telegram_user_id) VALUES ('reader',1),('other',2);
+      INSERT INTO telegram_membership_snapshots(account,telegram_user_id,synced_at)
+        SELECT account,telegram_user_id,now() FROM telegram_accounts;
+      INSERT INTO telegram_memberships(account,chat_id,title,username,kind)
+        VALUES ('reader',-10,'A','','group'),('reader',-11,'B','','group'),('other',-10,'A','','group');
+      INSERT INTO telegram_deferred_replies(telegram_user_id,chat_id,message_id,root_message_id,last_reason,
+        attempts,retry_at,checked_at)
+        SELECT uid,chat,mid,5,'root_missing',CASE WHEN mid=13 THEN 8 ELSE 2 END,
+          CASE WHEN mid<>13 THEN now() END,now()-interval '26 hours'
+        FROM (VALUES (1,-10,11),(1,-10,12),(1,-10,13),(1,-11,12),(2,-10,12)) q(uid,chat,mid)`);
+    const allowed = new Set(['-10']);
+    const queue = new DeferredReplies(pool);
+    const [first,second] = await queue.due('1',undefined,undefined,allowed);
+    // A stale in-memory permission or RPC must not bypass a committed pause.
+    await pool.query("INSERT INTO telegram_source_modes(account,telegram_user_id,chat_id,mode) VALUES ('reader',1,-10,'off')");
+    await queue.settle('1',first,true);
+    assert.deepEqual(await queue.due('1',undefined,allowed,allowed),[]);
+    assert.equal(await queue.nextDelay('1',allowed),undefined);
+    await pool.query("DELETE FROM telegram_source_modes WHERE account='reader'");
+    await pool.query("INSERT INTO chat_capture_settings(account,telegram_user_id,chat_id,paused) VALUES ('reader',1,-10,true)");
+    await queue.settle('1',second,'missing');
+    assert.deepEqual(await queue.due('1',undefined,allowed,allowed),[]);
+    await pool.query("DELETE FROM chat_capture_settings WHERE account='reader'");
+    assert.deepEqual(await queue.due('1',undefined,undefined,allowed),[first,second]);
+    await queue.settle('1',first,'root_missing',{stage:'parent',result:'parent_missing',rootId:5});
+    const restarted = new DeferredReplies(pool);
+    assert.deepEqual(await restarted.due('1',undefined,allowed,allowed),[]);
+    assert.ok(await restarted.nextDelay('1',allowed)>0);
+    assert.deepEqual((await restarted.due('1')).map(row=>row.chatId),['-11']);
+    assert.equal((await restarted.due('2'))[0].messageId,12);
+    const sources = new PostgresSources(pool);
+    const source = (await sources.list('reader',0)).find(item=>item.chatId==='-10');
+    assert.equal(source.dueReplies,0);
+    assert.equal(source.reviewWaitReplies,1);
+    assert.equal((await sources.metrics()).missingRoots,3);
+    const [sibling,review] = (await sources.deferred(source,11)).items;
+    assert.equal(sibling.attempts,2);
+    assert.equal(sibling.relatedReplies,3);
+    assert.ok(Date.parse(sibling.retryAt)>Date.now());
+    assert.equal(sibling.retryAt,review.reviewAfter);
+    await pool.query("UPDATE telegram_deferred_replies SET checked_at=now()-interval '6 minutes' WHERE message_id=11");
+    const ready = await restarted.due('1',undefined,allowed,allowed);
+    assert.deepEqual(ready.map(row=>row.messageId),[12,13]);
+    assert.deepEqual(ready[0],second);
+    await restarted.settle('1',ready[1],'root_unverified',{stage:'root',result:'origin_unverified',rootId:5});
+    assert.deepEqual(await restarted.due('1',undefined,allowed,allowed),[]);
+    await restarted.enqueue('1',{chatId:'-10',messageId:12,rootId:5,edited:true,editPts:101});
+    const [fresh] = await restarted.due('1',undefined,allowed,allowed);
+    assert.equal(fresh.editPts,101);
+    await restarted.settle('1',second,true);
+    await restarted.settle('1',fresh,'root_restricted',{stage:'root',result:'protected',rootId:5});
+    await restarted.settle('1',fresh,true);
+    assert.deepEqual(await restarted.due('1',undefined,allowed,allowed),[]);
+    assert.equal((await sources.deferred(source,11)).items[0].queueState,'archived_protected');
   });

@@ -1,8 +1,7 @@
-import { replyQueue, sourceReplyQueue } from './reply-queue.ts';
-import { unconfirmedApproval } from '../../db/reply-access.ts';
+import { replyQueue, sourceReplyQueue, replySubtotals } from './reply-queue.ts';
+import { missingMembership, unconfirmedApproval } from '../../db/reply-access.ts';
 import { CollectionMetrics } from './collection-metrics.ts';
 import type { Pool } from 'pg';
-import { missingMembership } from '../targets/infrastructure/postgres/target-coverage.ts';
 import { transaction } from '../../db/pool.js';
 import { failure } from '../../errors.js';
 import { replyPageSize } from '../../config/telegram.js';
@@ -28,15 +27,21 @@ export class PostgresSources implements SourceStore {
 
   async deferred({ accountName, userId, chatId }: Identity, afterId: number) {
     const limit = 20;
-    const { rows } = await this.#pool.query<DeferredInfo>(`WITH ${sourceReplyQueue}
+    const { rows } = await this.#pool.query<DeferredInfo>(`WITH ${sourceReplyQueue}, related AS (
+        SELECT dependency_id,count(*)::int AS total FROM reply_queue
+        WHERE dependency_id IS NOT NULL AND queue_state<>'archived' GROUP BY dependency_id
+      )
       SELECT q.message_id AS "messageId", q.queue_state AS "queueState",
         coalesce(q.parent_message_id,0) AS "parentId", coalesce(q.root_message_id,0) AS "rootId",
+        coalesce(related.total,0) AS "relatedReplies",
+        CASE WHEN q.queue_state='review_wait' THEN to_char(q.review_after AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+          ELSE '' END AS "reviewAfter",
         q.edited,q.attempts,q.last_reason AS reason, coalesce(q.check_stage,'') AS stage,
         coalesce(q.check_result,'') AS result,coalesce(q.telegram_error,'') AS rpc,
         coalesce(to_char(q.checked_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),'') AS "checkedAt",
-        CASE WHEN q.queue_state='active' THEN coalesce(to_char(q.retry_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),'')
+        CASE WHEN q.queue_state='active' THEN coalesce(to_char(q.scheduled_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),'')
           ELSE '' END AS "retryAt"
-      FROM reply_queue q JOIN telegram_accounts a USING(telegram_user_id)
+      FROM reply_queue q LEFT JOIN related USING(dependency_id) JOIN telegram_accounts a USING(telegram_user_id)
       WHERE a.account=$1 AND q.telegram_user_id=$2 AND q.chat_id=$3 AND q.message_id>$4
         AND (q.queue_state='archived' OR EXISTS (SELECT FROM telegram_membership_snapshots s
           WHERE s.account=a.account AND s.telegram_user_id=q.telegram_user_id)
@@ -88,24 +93,25 @@ export class PostgresSources implements SourceStore {
     ), page AS (
       SELECT * FROM filtered ORDER BY account, chat_id LIMIT $3 OFFSET $2
     ), reasons AS (
-      SELECT telegram_user_id, chat_id, last_reason, count(*) AS entries,
-        count(*) FILTER (WHERE queue_state='archived') AS archived,
-        count(*) FILTER (WHERE queue_state='exhausted') AS exhausted,
-        count(*) FILTER (WHERE queue_state='active' AND retry_at <= now()) AS due,
-        count(*) FILTER (WHERE queue_state='active' AND attempts >= 8) AS recovering,
-        min(retry_at) FILTER (WHERE queue_state='active' AND retry_at > now()) AS next_at
+      SELECT telegram_user_id, chat_id, last_reason, count(*) AS entries
       FROM reply_queue GROUP BY telegram_user_id, chat_id, last_reason
+    ), totals AS (
+      SELECT telegram_user_id, chat_id, ${replySubtotals}, count(*)::int AS entries,
+        count(*) FILTER (WHERE queue_state='active' AND attempts >= 8)::int AS recovering,
+        to_char(min(scheduled_at) FILTER (WHERE queue_state='active' AND scheduled_at > now())
+          AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS next_at
+      FROM reply_queue GROUP BY telegram_user_id, chat_id
     ), replies AS (
-      SELECT telegram_user_id, chat_id, sum(entries-archived-exhausted)::int AS pending,
-        sum(archived)::int AS archived, sum(exhausted)::int AS exhausted,
-        sum(due)::int AS due, sum(recovering)::int AS recovering,
-        to_char(min(next_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS next_at,
-        jsonb_object_agg(last_reason,entries) AS reasons
-      FROM reasons GROUP BY telegram_user_id, chat_id
+      SELECT totals.*, entries-"archivedReplies"-"protectedReplies"-"beforeJoinReplies"-"exhaustedReplies" AS pending, reasons
+      FROM totals JOIN (
+        SELECT telegram_user_id, chat_id, jsonb_object_agg(last_reason,entries) AS reasons
+        FROM reasons GROUP BY telegram_user_id, chat_id
+      ) grouped USING(telegram_user_id,chat_id)
     )
     SELECT m.account AS "accountName", m.telegram_user_id::text AS "userId", m.chat_id::text AS "chatId",
       CASE WHEN access.access='archived' THEN 'archived'
         WHEN access.access='awaiting_approval' THEN 'awaiting_approval'
+        WHEN access.membership_missing THEN 'membership_missing'
         WHEN access.access='unavailable' AND m.access_status IN ('joining','failed') THEN 'detached'
         ELSE m.access_status END AS "accessStatus", coalesce(o.mode, 'all') AS mode, coalesce(o.ignore_edits,false) AS "ignoreEdits",
       coalesce(o.revision,0)::text AS revision, coalesce(page.title,'') AS title, coalesce(c.paused,false) AS paused,
@@ -118,13 +124,16 @@ export class PostgresSources implements SourceStore {
             WHERE dc.telegram_user_id=m.telegram_user_id AND dc.channel_id=m.chat_id)
           AND other.collection_id<>p.collection_id) AS conflict,
       CASE WHEN page.account IS NULL THEN '' ELSE coalesce(p.name,'') END AS scenario,
-      coalesce(counts.due,0) AS "dueReplies", coalesce(counts.recovering,0) AS recovering,
-      coalesce(counts.next_at,'') AS "nextReplyAt", coalesce(counts.archived,0) AS "archivedReplies",
+      coalesce(counts."reviewWaitReplies",0) AS "reviewWaitReplies",
+      coalesce(counts."protectedReplies",0) AS "protectedReplies", coalesce(counts."beforeJoinReplies",0) AS "beforeJoinReplies",
+      coalesce(counts."missingRoots",0) AS "missingRoots", coalesce(counts."dependentReplies",0) AS "dependentReplies",
+      coalesce(counts."overdueReplies",0) AS "dueReplies", coalesce(counts.recovering,0) AS recovering,
+      coalesce(counts.next_at,'') AS "nextReplyAt", coalesce(counts."archivedReplies",0) AS "archivedReplies",
       (SELECT jsonb_build_object('boundaryReason',b.reason,'retryAt',floor(extract(epoch FROM b.retry_at)*1000))
           FROM telegram_collection_holds b WHERE b.telegram_user_id=m.telegram_user_id
           AND b.source='history:'||m.chat_id||':0') AS "historyBoundary",
         coalesce(counts.reasons,'{}') AS "replyReasons",
-      coalesce(counts.pending,0) AS pending, coalesce(counts.exhausted,0) AS exhausted, coalesce(h.cursor::text,'') AS "historyCursor"
+      coalesce(counts.pending,0) AS pending, coalesce(counts."exhaustedReplies",0) AS exhausted, coalesce(h.cursor::text,'') AS "historyCursor"
       FROM filtered m
       LEFT JOIN page USING (account, chat_id, telegram_user_id)
       LEFT JOIN telegram_source_modes o USING (account, chat_id, telegram_user_id)
@@ -163,12 +172,13 @@ export class PostgresSources implements SourceStore {
         // this source until the reader settles its last item, even across restarts.
         await db.query(`WITH batch AS (
           SELECT message_id, revision, (row_number() OVER (ORDER BY message_id)-1)/$3::bigint AS slot
-          FROM telegram_deferred_replies
+          FROM telegram_reply_schedule
           WHERE telegram_user_id=$1 AND chat_id=$2 AND retry_at IS NULL AND NOT review_pending
-            AND NOT EXISTS (SELECT 1 FROM telegram_deferred_replies
-              WHERE telegram_user_id=$1 AND chat_id=$2 AND attempts>=8 AND (retry_at IS NOT NULL OR review_pending))
+            AND attempts>=8 AND review_after IS NULL AND archive_state IS NULL
+            AND NOT EXISTS (SELECT 1 FROM telegram_reply_schedule
+              WHERE telegram_user_id=$1 AND chat_id=$2 AND archive_state IS NULL AND attempts>=8 AND (retry_at IS NOT NULL OR review_pending))
         )
-        UPDATE telegram_deferred_replies q SET revision=DEFAULT, retry_at=now()+batch.slot*interval '1 minute'
+        UPDATE telegram_deferred_replies q SET revision=DEFAULT, safety_reviewed=true, retry_at=now()+batch.slot*interval '1 minute'
         FROM batch WHERE q.telegram_user_id=$1 AND q.chat_id=$2 AND q.message_id=batch.message_id
           AND q.revision=batch.revision AND q.retry_at IS NULL`, [userId, chatId, replyPageSize]);
         return;

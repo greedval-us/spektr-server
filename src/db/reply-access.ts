@@ -1,5 +1,11 @@
 import { clearance } from './join-clearance.js';
 
+// Alias t is the assigned target. An older scan or a replacement identity proves nothing.
+export const missingMembership = `t.status IN ('joined','already_member') AND t.chat_id IS NOT NULL
+  AND EXISTS (SELECT FROM telegram_membership_snapshots s JOIN telegram_accounts a USING(account,telegram_user_id)
+    WHERE s.account=t.account AND s.scan_started_at>coalesce(t.membership_observed_at,t.created_at)
+      AND NOT EXISTS (SELECT FROM telegram_memberships m WHERE m.account=t.account AND m.chat_id=t.chat_id))`;
+
 // Both the Telegram reader and diagnostics must use the same preview policy.
 // Aliases t and a are the assigned target and the current Telegram identity.
 export const previewAllowed = `t.target_kind IN ('username','invite_hash') AND t.chat_id IS NOT NULL
@@ -7,6 +13,8 @@ export const previewAllowed = `t.target_kind IN ('username','invite_hash') AND t
   AND NOT t.approval_check_failed AND t.approval_requested_at IS NULL
   AND NOT EXISTS (SELECT FROM telegram_join_targets pending
     WHERE pending.account=t.account AND pending.chat_id=t.chat_id AND pending.status='awaiting_approval')
+  AND NOT EXISTS (SELECT FROM telegram_join_targets conflict
+    WHERE conflict.account=t.account AND conflict.chat_id=t.chat_id AND conflict.status IN ('joined','already_member'))
   AND NOT EXISTS (SELECT FROM telegram_reply_archives x
     WHERE x.telegram_user_id=a.telegram_user_id AND x.chat_id=t.chat_id)
   AND ${clearance}`;
@@ -30,6 +38,8 @@ const chatKeys = {
 export function replyAccess(scope: keyof typeof chatKeys) {
   return `reply_access AS MATERIALIZED (
   SELECT keys.telegram_user_id, keys.chat_id, m.chat_id IS NOT NULL AS member,
+    EXISTS (SELECT FROM telegram_join_targets t WHERE t.account=a.account
+      AND t.chat_id=keys.chat_id AND ${missingMembership}) AS membership_missing,
     CASE
       WHEN x.chat_id IS NOT NULL THEN 'archived'
       WHEN EXISTS (SELECT FROM telegram_join_targets t WHERE t.account=a.account
