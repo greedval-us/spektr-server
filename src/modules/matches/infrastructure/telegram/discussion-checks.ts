@@ -1,4 +1,3 @@
-import { discussionSchedule } from '../../../../config/telegram.js';
 import { FreshCommentPlanner } from '../../domain/fresh-comment-planner.ts';
 import { DiscussionCadence } from '../../domain/discussion-cadence.ts';
 import type { DiscussionProgress } from '../../domain/discussion-progress.ts';
@@ -49,37 +48,37 @@ export class DiscussionChecks {
     this.#cadence.complete(channel, count, this.#versions.has(group) ? undefined : this.#versions.get(channel));
   }
 
-  visited(id: string) { this.#available.add(id); }
+  visited(id: string, recovering = false) {
+    if (recovering) this.#cadence.invalidate(id);
+    this.#available.add(id);
+  }
 
   invalidate(id: string) {
     this.#cache.links.delete(id);
     this.#cadence.invalidate(id);
   }
 
-  refreshes({ progress, sampled }: DiscussionSweep, dialogs: Dialogs, budget: SweepBudget,
+  refreshed(id: string, count: number) {
+    // Sampling the head can reschedule another check. Only a completed
+    // chronological read gets a version that permits skipping history.
+    this.#cadence.complete(id, count);
+    this.visited(id);
+  }
+
+  refreshes({ progress, sampled }: DiscussionSweep, budget: SweepBudget,
     signals = new Set<string>(), immediate: readonly string[] = []) {
     // A later event can arrive for a quiet peer or one visited earlier in this sweep.
     this.#available = new Set([...this.#all.keys()].filter(id => !immediate.includes(id)));
-    const queue = this.#planner.queue(this.#available, signals);
-    let extra = discussionSchedule.recentChannels;
-    let remaining = discussionSchedule.recentChannels;
-    const interval = () => progress.nextCheckMs() ?? discussionSchedule.recentIntervalMs;
-    let next = performance.now() + interval();
+    const queue = this.#planner.queue(this.#available, signals,
+      () => progress.waiting().filter(id => progress.due(id)));
     return () => {
-      if (!budget.available(true)) return;
-      const urgent = extra && queue();
-      if (urgent) {
-        extra--;
-        sampled.delete(urgent);
-        return this.#all.get(urgent);
-      }
-      if (!remaining || !sampled.size || performance.now() < next) return;
-      next = performance.now() + interval();
-      const id = progress.waiting().find(id => sampled.has(id) && progress.due(id));
+      if (!budget.canRefresh) return;
+      const id = queue();
       if (!id) return;
-      remaining--;
+      // Re-admit only on success. A protected or inaccessible group cannot loop.
+      this.#available.delete(id);
       sampled.delete(id);
-      return dialogs.discussions.get(id);
+      return this.#all.get(id);
     };
   }
 }

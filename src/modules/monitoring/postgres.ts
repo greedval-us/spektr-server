@@ -109,7 +109,7 @@ export class PostgresSources implements SourceStore {
       ) grouped USING(telegram_user_id,chat_id)
     )
     SELECT m.account AS "accountName", m.telegram_user_id::text AS "userId", m.chat_id::text AS "chatId",
-      CASE WHEN access.access='archived' THEN 'archived'
+      CASE WHEN access.access='archived' OR x.chat_id IS NOT NULL THEN 'archived'
         WHEN access.access='awaiting_approval' THEN 'awaiting_approval'
         WHEN access.membership_missing THEN 'membership_missing'
         WHEN access.access='unavailable' AND m.access_status IN ('joining','failed') THEN 'detached'
@@ -138,6 +138,7 @@ export class PostgresSources implements SourceStore {
       LEFT JOIN page USING (account, chat_id, telegram_user_id)
       LEFT JOIN telegram_source_modes o USING (account, chat_id, telegram_user_id)
       LEFT JOIN reply_access access USING (telegram_user_id, chat_id)
+      LEFT JOIN telegram_reply_archives x USING (telegram_user_id, chat_id)
       LEFT JOIN replies counts USING (telegram_user_id, chat_id)
       LEFT JOIN telegram_history_cursors h ON h.telegram_user_id=page.telegram_user_id AND h.chat_id=page.chat_id AND h.topic_id=0
       LEFT JOIN chat_capture_settings c ON c.account=m.account AND c.chat_id=m.chat_id AND c.telegram_user_id=m.telegram_user_id

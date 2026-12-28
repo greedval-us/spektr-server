@@ -4,6 +4,7 @@ import { Api, Logger, TelegramClient, utils } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
 import { scanDiscussionFeed } from '../src/modules/matches/infrastructure/telegram/discussion-feed.js';
 import { DiscussionProgress } from '../src/modules/matches/domain/discussion-progress.ts';
+import { SweepBudget } from '../src/modules/matches/domain/sweep-budget.ts';
 
 test.beforeEach(t => { t.mock.method(Date, 'now', () => 200_000); });
 
@@ -414,6 +415,33 @@ test('resume a burst larger than the page budget while the head continues moving
   assert.equal(f.state.recent.before,0);
   assert.equal(f.state.recent.floor,1552);
   assert.equal(new Set(f.saved.map(m=>m.id)).size,752);
+});
+
+test('under pressure a checkpoint saves its gap and a restarted reader completes the reverse walk', async () => {
+  const f = fixture([root(5, 15), ...Array.from({ length: 250 }, (_, i) => reply(101 + i, 101 + i, 5))]);
+  f.state.cursor = 100;
+  const budget = new SweepBudget();
+  budget.limitRecovery();
+  await f.scan({ ...managed(), recentOnly: true, budget });
+  assert.equal(f.saved.length, 100);
+  assert.equal(f.state.cursor, 100);
+  assert.deepEqual(f.state.recent, { floor: 100, before: 251, top: 350 });
+  await f.scan({ ...managed(), recentOnly: true, budget: new SweepBudget() });
+  assert.equal(new Set(f.saved.map(row => row.id)).size, 250);
+  assert.deepEqual(f.state.recent, { floor: 350, before: 0, top: 350 });
+  assert.equal(f.state.cursor, 100);
+});
+
+test('a checkpoint reaching its request threshold finishes its page but defers the next one', async () => {
+  const budget = new SweepBudget();
+  for (let i = 0; i < 21; i++) budget.request(true, true);
+  const f = fixture([root(5, 15), ...Array.from({ length: 250 }, (_, i) => reply(101 + i, 101 + i, 5))],
+    () => { budget.request(true, true); });
+  f.state.cursor = 100;
+  await f.scan({ ...managed(), recentOnly: true, budget });
+  assert.equal(f.saved.length, 100);
+  assert.deepEqual(f.state.recent, { floor: 100, before: 251, top: 350 });
+  assert.equal(budget.requests, 24);
 });
 
 test('a failed reverse continuation never acknowledges its gap', async () => {

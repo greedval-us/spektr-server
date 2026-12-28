@@ -116,6 +116,7 @@ export type DiscussionOptions = Pick<ReadOptions, 'client' | 'request' | 'invoke
   onLinkedGroup?(id: string): void;
   onEmptyGroup?(id: string): void;
   onCompleteGroup?(id: string, count: number): void;
+  onRecentGroup?(count: number): void;
 };
 export type LinkedGroup = { channelId: string; groupId: string; protectedChat: boolean };
 export type DiscussionSweep = {

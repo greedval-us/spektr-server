@@ -45,7 +45,11 @@ export async function retryReplies(options: RetryOptions) {
     try {
       let expires: number | undefined;
       const member = readable.get(chatId);
-      if (member && !readableMember(member, chatId)) { await settle('access'); continue; }
+      if (member ? !readableMember(member, chatId) : item.diagnostic) {
+        if (item.diagnostic) throw paused;
+        await settle('access');
+        continue;
+      }
       const guard = () => {
         options.check?.();
         if (!canRead(chatId) || readable.get(chatId) !== member || (member && !readableMember(member, chatId)) ||
@@ -88,6 +92,7 @@ export async function retryReplies(options: RetryOptions) {
         return message;
       };
       const message = await get(messageId);
+      if (!message && page.rejected.has(messageId)) check.result = 'message_unverified';
       if (!message || message.date < since) { await settle(message ? 'before_join' : 'missing'); continue; }
       check.message(message);
       if (member) get.recover = async (id: number) => {

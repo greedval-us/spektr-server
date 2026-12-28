@@ -108,7 +108,7 @@ export const discussionSchedule = Object.freeze({
   linkLifetimeMs: 180_000,
   recentChannels: 4,
   recentPages: 3,
-  lightSweepMs: 90_000,
+  quietIntervalsMs: Object.freeze([5, 10, 20, 30].map(minutes => minutes * 60_000)),
   postsPerPage: 8,
   commentsPerPage: 100,
   maxPendingPostUpdates: 256,

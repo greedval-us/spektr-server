@@ -258,7 +258,7 @@ test('invite previews require an unexpired Telegram grant and stop after the tar
   assert.equal(f.reads.length, 0);
 });
 
-test('linked quiet check deadlines cap at fifteen minutes and never apply to an unseen linked group', () => {
+test('linked quiet check deadlines cap at thirty minutes and never apply to an unseen linked group', () => {
   let now = 0;
   const checks = new IdleChecks(unreadSchedule.idleIntervalsMs, () => now);
   const sweep = (linked = true) => {
@@ -268,7 +268,7 @@ test('linked quiet check deadlines cap at fifteen minutes and never apply to an 
     return checks.skip('feed');
   };
   assert.equal(sweep(), false);
-  for (const minutes of [5, 10, 15, 15]) {
+  for (const minutes of [5, 10, 20, 30, 30]) {
     checks.empty('feed', 'group');
     now += minutes * 60000 - 1;
     assert.equal(sweep(), true);
@@ -1205,6 +1205,50 @@ test('live hints cannot monopolize a busy discussion rotation or displace manual
   assert.ok(rotation.selected.includes('-21'));
   assert.ok(rotation.selected.includes('-8'));
   assert.equal(rotation.deferred,38);
+});
+
+test('late hints outside the 16 regular turns sample heads without advancing their history', async t => {
+  let now = 250_000_000;
+  t.mock.method(Date, 'now', () => now);
+  const channels = Array.from({ length: 59 }, (_, i) => new Api.Channel({
+    id: BigInt(i + 1), accessHash: 1n, broadcast: true, hasLink: true, date: 1,
+  }));
+  const groups = channels.map(({ id }) => new Api.Channel({
+    id: id + 100n, accessHash: 2n, megagroup: true, left: true, date: 1,
+  }));
+  const { scanOptions, cursors } = durable();
+  const hints = new Set(), recent = [], history = [];
+  const states = new Map(channels.map(chat => [utils.getPeerId(chat), { startedAt: 500, cursor: 10 }]));
+  for (const chat of channels) cursors.set(utils.getPeerId(chat) + ':0', 1);
+  const health = new SessionHealth(900000);
+  const f = fixture({
+    chats: channels, rows: channels.map(chat => row(chat, 1, 1)),
+    messages: groups.map(chat => msg(chat, 11, 249999)),
+    scanOptions: { ...scanOptions, health, changedDiscussions: hints, discussionStore: {
+      open: async key => states.get(key.channelId),
+      async advance({ channelId, cursor }) {
+        states.get(channelId).cursor = cursor;
+        history.push(channelId);
+      },
+      async saveRecent({ channelId }, range) {
+        states.get(channelId).recent = range;
+        recent.push([channelId, range.top]);
+      },
+    } },
+    intercept(request) {
+      now += 5000;
+      if (!(request instanceof Api.channels.GetFullChannel)) return;
+      const i = Number(request.channel.channelId) - 1;
+      if (i < 8) hints.add(utils.getPeerId(channels[16 + i]));
+      return { fullChat: { id: channels[i].id, linkedChatId: groups[i].id }, chats: [channels[i], groups[i]] };
+    },
+  });
+  await f.scan(f.options);
+  assert.deepEqual(recent, channels.slice(16, 24).map(chat => [utils.getPeerId(chat), 11]));
+  assert.deepEqual(history, channels.slice(0, 16).map(chat => utils.getPeerId(chat)));
+  assert.equal((await scanOptions.historyStore.snapshot('work', '923')).lastDiscussionId, utils.getPeerId(channels[15]));
+  assert.equal(hints.size, 0);
+  assert.ok(health.summary(true).sweepRequests <= 96);
 });
 
 test('a light sweep with a large backlog expands rotation and a Telegram wait resets it', async () => {

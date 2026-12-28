@@ -18,6 +18,8 @@ export async function recoverJoinedReplies(db: PoolClient, account: string, user
     JOIN reply_access access ON access.telegram_user_id=q.telegram_user_id AND access.chat_id=q.chat_id
     WHERE q.telegram_user_id=$2 AND q.chat_id=ANY($3::bigint[]) AND access.member AND access.access='active'
       AND q.archive_state IS NULL
+      AND NOT EXISTS (SELECT FROM telegram_suspended_replies r WHERE r.telegram_user_id=q.telegram_user_id
+        AND r.chat_id=q.chat_id AND r.message_id=q.message_id AND r.superseded_at IS NULL)
       AND ((q.retry_at IS NULL AND q.attempts>=8)
         OR q.retry_at<=now()
         OR (q.attempts<8 AND q.last_reason IN ('unknown','unresolved','access','missing',

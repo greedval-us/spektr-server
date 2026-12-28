@@ -1,3 +1,4 @@
+import { reconcileGroupAccess } from '../../../db/group-access.ts';
 import type { Pool, PoolClient } from 'pg';
 import { lockMembershipPublication } from '../../../db/membership-lock.ts';
 import { recoverJoinedReplies } from '../../../db/joined-replies.ts';
@@ -58,6 +59,8 @@ async function writeSnapshot(client: PoolClient, accountName: string, userId: st
       JOIN telegram_accounts a USING(account,telegram_user_id) JOIN telegram_memberships m USING(account)
     WHERE x.telegram_user_id=$2 AND s.account=$1 AND s.telegram_user_id=x.telegram_user_id
       AND s.scan_started_at>x.archived_at AND m.account=s.account AND m.chat_id=x.chat_id
+      AND NOT EXISTS (SELECT FROM telegram_unavailable_groups g WHERE g.telegram_user_id=x.telegram_user_id
+        AND g.chat_id=x.chat_id AND g.archived_at IS NOT NULL AND g.last_checked_at>=s.scan_started_at)
     RETURNING x.chat_id::text`, [accountName, userId]);
   return [...new Set([...joined.rows, ...approvals.rows, ...restored.rows].map(row => row.chat_id))];
 }
@@ -92,6 +95,8 @@ export function createMembershipPublisher(pool: Pool, applySnapshot: ApplySnapsh
       const joined = await writeSnapshot(client, accountName, userId, memberships, startedAt);
       await applySnapshot(client, accountName, userId);
       if (joined.length) await recoverJoinedReplies(client, accountName, userId, joined);
+      // Restore suspended markers last, keeping their original retry times and revisions.
+      await reconcileGroupAccess(client, accountName, userId);
       return true;
     });
     if (published) await onMembershipsChanged?.(accountName);

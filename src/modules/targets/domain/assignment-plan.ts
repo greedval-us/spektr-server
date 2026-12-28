@@ -6,6 +6,8 @@ export type Workload = {
   fresh?: number;
   warming?: boolean;
   queueMs?: number;
+  rpcMs?: number;
+  deferred?: number;
   discussions?: number;
   requests: number;
   messages: number;
@@ -30,11 +32,14 @@ function score(row: Capacity) {
   const work = row.workload;
   const groups = row.groups ?? 0;
   const waiting = row.waiting ?? 0;
-  return 25 * groups / 80 + 25 * (work?.discussions ?? row.channels ?? 0) / 50 +
+  const discussions = work?.discussions ?? row.channels ?? 0;
+  const deferredShare = (work?.deferred ?? 0) / Math.max(1, discussions);
+  return 25 * groups / 80 + 25 * discussions / 50 +
     20 * (work?.requests ?? 0) / 1200 + 15 * (work?.messages ?? 0) / 5000 +
     10 * Math.min(1, (work?.delay ?? 0) / 900) + 5 * waiting / 10 +
     10 * Math.min(1, (work?.fresh ?? 0) / 180) + 10 * Math.min(1, (work?.queueMs ?? 0) / 5000) +
-    10 * Math.min(1, work?.stalled ?? 0);
+    10 * Math.min(1, work?.stalled ?? 0) + 15 * Math.min(1, deferredShare) +
+    10 * Math.min(1, (work?.rpcMs ?? 0) / 2000);
 }
 
 // Raise the lightest accounts together. Compute shares in O(n log n) even

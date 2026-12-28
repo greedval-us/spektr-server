@@ -1,7 +1,7 @@
 import { collectionState } from './source-health.ts';
 import { replyDisposition } from '../matches/domain/reply-disposition.ts';
 import { sourcePageSize } from './ports.ts';
-import type { SourceStore, Identity, Command } from './ports.ts';
+import type { SourceStore, Identity, Command, GroupAccess } from './ports.ts';
 import type { IncomingMessage } from '../matches/domain/message.ts';
 import type { CollectionPressure } from '../matches/application/write-load.ts';
 import type { TelegramMonitor } from '../../telegram/types.ts';
@@ -47,11 +47,17 @@ export class SourceModes {
 export function createMonitoring(store: SourceStore, modes: SourceModes,
   monitor: Pick<TelegramMonitor, 'healthFor' | 'requestCheck'>, hasRules: () => boolean,
   revisions?: () => Promise<{ rulesRevision: string; activeRevision: string; rulesStale: boolean }>,
-  writes?: Pick<CollectionPressure, 'snapshot'>) {
+  writes?: Pick<CollectionPressure, 'snapshot'>, registry?: GroupAccess) {
   return {
-    async list(search: string, offset: number) {
+    async list(search: string, offset: number, unavailableFilter?: string) {
       if (search.length > 120 || search.includes('\0') || !Number.isSafeInteger(offset) || offset < 0) throw failure('INVALID_ARGUMENT');
+      if (unavailableFilter) {
+        if (!registry) throw failure('FAILED_PRECONDITION');
+        return registry.list(unavailableFilter,search.trim(),offset);
+      }
       const rows = await store.list(search.trim(), offset);
+      const metrics = await store.metrics?.().catch(() => undefined);
+      const { samples, ...summary } = metrics ?? {};
       let incomplete = 0, pending = 0, exhausted = 0, delayed = 0, errors = 0;
       const sources = [];
       const enabled = hasRules();
@@ -82,15 +88,18 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
         if (index >= offset && index < offset + sourcePageSize) {
           const discussion = commentsState === 'current' || (['recovering','lagging','stalled'].includes(commentsState) && sample?.behind)
             ? sample : undefined;
+          const commentLatency = samples?.read(row.userId,row.chatId);
+          const sessionCommentLatency = samples?.read(row.userId);
           sources.push({ ...row, state, commentsState,
+            ...(commentLatency && {commentLatency}), ...(sessionCommentLatency && {sessionCommentLatency}),
             collectionState: collectionState({state,phase,behind:sample?.behind,blocked:!!row.historyBoundary || !!sample?.boundaryReason,
               stalled:sample?.stalled,exhausted:row.exhausted,pending:row.pending}), checkedAt: health?.checkedAt(row.chatId) ?? '',
             ...(historyLagSeconds !== undefined && { historyLagSeconds }),
             ...(discussion && { discussion }) });
         }
       }
-      const performance = offset === 0 && !search ? await store.metrics?.().catch(() => undefined) : undefined;
-      return { ...(performance && { performance }), ...await revisions?.(), ...(writes && { writes: writes.snapshot() }),
+      const performance = offset === 0 && !search && metrics ? summary : undefined;
+      return { ...(registry && {accessRegistry:true}), ...(performance && { performance }), ...await revisions?.(), ...(writes && { writes: writes.snapshot() }),
         sources, incomplete, total: rows.length, pending, exhausted, delayed, errors };
     },
     async deferred(identity: Identity, afterId: number) {
@@ -106,6 +115,7 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
       requireAccountName(accountName);
       positiveId(userId);
       requireChatId(chatId);
+      if (registry && (action==='access_check' || action==='reassign')) return registry.control(input);
       if (!actions.has(action) || !/^(0|[1-9]\d{0,18})$/.test(revision)) throw failure('INVALID_ARGUMENT');
       const manual = action === 'check' || action === 'retry';
       if (manual) {

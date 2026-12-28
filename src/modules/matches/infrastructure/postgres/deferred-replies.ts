@@ -4,6 +4,7 @@ import type { Pool } from 'pg';
 import { fields, due, scope, oldest, admitted, replySelection, type ReplyRow } from './reply-selection.ts';
 import { replyAttemptLimit } from '../../domain/reply-disposition.ts';
 import { reviewOne } from './reply-review.ts';
+import { archiveMissing, currentDiagnosis, diagnoseReplies, releaseDiagnosis } from './reply-diagnostics.ts';
 import { deferredBatch } from '../../../../config/database.js';
 import type { PendingReply, Reply, ReplyOutcome, ReplyCheck, ReplyQueue } from '../../ports/history.ts';
 import { WriteBatch } from './write-batch.ts';
@@ -21,6 +22,12 @@ function retryUpdate(reason: string, result?: string) {
 }
 
 type QueuedReply = Reply & { userId: string; key: string };
+
+function currentMarker(item: PendingReply) {
+  return ' WHERE telegram_user_id=$1 AND chat_id=$2 AND message_id=$3 AND revision=$4 AND ' + admitted +
+    (item.diagnostic ? ' AND ' + currentDiagnosis : '');
+}
+
 export class DeferredReplies implements ReplyQueue {
   readonly #pool: Pool;
   readonly #pending = new Map<string, { row: QueuedReply; saved: Promise<void> }>();
@@ -96,6 +103,10 @@ export class DeferredReplies implements ReplyQueue {
         const safety = await reviewOne(this.#pool,userId,eligible);
         if (safety.length && rows.length >= replyBatchLimit) rows.pop();
         rows.push(...safety);
+        // Give fresh work, manual recovery and the normal safety check priority.
+        if (rows.length < replyBatchLimit && !rows.some(row => row.attempts >= replyAttemptLimit)) {
+          rows.push(...await diagnoseReplies(this.#pool, userId, eligible, replyBatchLimit - rows.length));
+        }
       }
     }
     return rows.map(({ edited, editPts, ...row }) => ({
@@ -105,28 +116,41 @@ export class DeferredReplies implements ReplyQueue {
 
   // An account-wide limit is diagnostic only. Preserve the item's current slot and attempt count.
   async recordLimit(userId: string, item: PendingReply, check: ReplyCheck) {
-    await this.#record([userId, item.chatId, item.messageId, item.revision], check);
+    await this.#record(userId, item, check);
   }
 
-  async #record(key: (number | string)[], check?: ReplyCheck, retry?: { reason: string; update: string }) {
-    await this.#pool.query(`UPDATE telegram_deferred_replies SET
+  async #record(userId: string, item: PendingReply, check?: ReplyCheck, outcome?: string) {
+    if (item.diagnostic && (!outcome || outcome === 'paused' || outcome === 'transient')) {
+      await this.#pool.query(releaseDiagnosis, [userId, item.chatId, item.messageId, item.revision]);
+      return;
+    }
+    const update = `UPDATE telegram_deferred_replies SET
       parent_message_id=coalesce($5,parent_message_id), root_message_id=coalesce($6,root_message_id),
       check_stage=$7, check_result=$8, telegram_error=$9, checked_at=clock_timestamp()
-      ${retry ? ', last_reason=$10, review_pending=false, ' + retry.update : ''}
-      WHERE telegram_user_id=$1 AND chat_id=$2 AND message_id=$3 AND revision=$4 AND ${admitted}`,
-    [...key, check?.parentId, check?.rootId, check?.stage, check?.result, check?.rpc, ...(retry ? [retry.reason] : [])]);
+      ${outcome ? ', last_reason=$10, review_pending=false' : ''}
+      ${outcome && !item.diagnostic ? ', ' + retryUpdate(outcome, check?.result) : ''}
+      ${currentMarker(item)}`;
+    const sql = outcome && item.diagnostic ? `WITH recorded AS (${update} RETURNING revision)
+      DELETE FROM telegram_reply_diagnostics WHERE telegram_user_id=$1 AND chat_id=$2
+        AND message_id=$3 AND revision IN (SELECT revision FROM recorded)` : update;
+    await this.#pool.query(sql, [userId, item.chatId, item.messageId, item.revision,
+      check?.parentId, check?.rootId, check?.stage, check?.result, check?.rpc, ...(outcome ? [outcome] : [])]);
   }
 
   async settle(userId: string, item: PendingReply, resolved: ReplyOutcome, check?: ReplyCheck) {
-    const where = ' WHERE telegram_user_id=$1 AND chat_id=$2 AND message_id=$3 AND revision=$4 AND ' + admitted;
-    const key = [userId, item.chatId, item.messageId, item.revision];
     // A verified send date cannot move into the window on retry. Complete
     // the marker like a delivered reply, preserving any newer edit revision.
     if (resolved === true || resolved === 'before_join') {
-      await this.#pool.query('DELETE FROM telegram_deferred_replies' + where, key);
+      await this.#pool.query('DELETE FROM telegram_deferred_replies' + currentMarker(item),
+        [userId, item.chatId, item.messageId, item.revision]);
       return;
     }
+    if (item.diagnostic && resolved === 'missing' && check?.stage === 'message' &&
+        check.result === 'message_missing' && !check.rpc) {
+      const saved = await this.#pool.query(archiveMissing, [userId, item.chatId, item.messageId, item.revision]);
+      if (saved.rowCount) return;
+    }
     const reason = resolved === null ? 'paused' : resolved === false ? 'root_unverified' : resolved;
-    await this.#record(key, check, { reason, update: retryUpdate(reason, check?.result) });
+    await this.#record(userId, item, check, reason);
   }
 }

@@ -26,8 +26,38 @@ function checkReplyAccess(message: unknown, chatId: string, preview: boolean): m
   return chat instanceof Api.Channel || chat instanceof Api.Chat;
 }
 
-export function matchesReplyChat(message: unknown, chatId: string, preview = false): message is Api.Message {
-  return checkReplyAccess(message, chatId, preview) && CommentWindow.validTimestamp(message.date);
+// History can legitimately contain neighbours. A lookup by ID cannot.
+// Reject ambiguous results without discarding valid siblings in the same batch.
+export function indexReplies(rows: readonly unknown[], chatId: string, wanted: ReadonlySet<number>,
+  { preview = false, history = false, rejected }: { preview?: boolean; history?: boolean; rejected?: Set<number> | undefined }) {
+  const messages = new Map<number, Api.Message>();
+  const seen = new Set<number>();
+  let ambiguous = false;
+  for (const row of rows) {
+    // Teleproto maps empty slots in an ID lookup to undefined.
+    if (row === undefined && !history) continue;
+    if (!(row instanceof Api.Message || row instanceof Api.MessageService || row instanceof Api.MessageEmpty) ||
+        !isTelegramMessageId(row.id)) {
+      ambiguous = true;
+      continue;
+    }
+    const valid = checkReplyAccess(row, chatId, preview);
+    if (!wanted.has(row.id)) {
+      if (!history || !row.peerId || utils.getPeerId(row.peerId) !== chatId) ambiguous = true;
+      continue;
+    }
+    if (seen.has(row.id)) {
+      messages.delete(row.id);
+      rejected?.add(row.id);
+      continue;
+    }
+    seen.add(row.id);
+    if (row instanceof Api.MessageEmpty && (!row.peerId || utils.getPeerId(row.peerId) === chatId)) continue;
+    if (valid && CommentWindow.validTimestamp(row.date)) messages.set(row.id, row);
+    else rejected?.add(row.id);
+  }
+  if (ambiguous && rejected) for (const id of wanted) if (!messages.has(id)) rejected.add(id);
+  return messages;
 }
 
 export function replyIds(message: Api.Message): ReplyIds {

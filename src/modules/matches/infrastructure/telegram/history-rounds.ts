@@ -42,7 +42,15 @@ export async function readInRounds(dialogs: Dialogs, options: RoundOptions) {
     else if (task.discussion && (rotation.urgent.has(idOf(task)) || rotation.recent.includes(idOf(task)))) recent.push(task);
     else background.push(task);
   }
-  let pending: (HistoryTask | RoundOptions['replay'])[] = [...manual, ...recent, options.replay, ...background];
+  const jumps = [...manual, ...recent];
+  let pending: (HistoryTask | RoundOptions['replay'])[] = [...jumps, options.replay, ...background];
+  // A handful of busy discussions can spend the entire thread budget.
+  // Keep the first priority jump, then serve the actual rotation head.
+  const first = jumps.findIndex(task => task.discussion);
+  if (first >= 0 && jumps.slice(first + 1).some(task => task.discussion)) {
+    const head = pending.findIndex(task => typeof task !== 'function' && task.discussion && idOf(task) === rotation.head);
+    if (head > first + 1) pending.splice(first + 1, 0, ...pending.splice(head, 1));
+  }
   let lastHistory = '';
   let firstRound = true;
   let failure;
@@ -64,7 +72,7 @@ export async function readInRounds(dialogs: Dialogs, options: RoundOptions) {
     for (const chat of pending) {
       // Give recent reads a checkpoint even when a sweep takes many minutes.
       // Never run a second writer in parallel or advance either rotation here.
-      await checkpoint();
+      if (typeof chat === 'function' || !priority.has(idOf(chat))) await checkpoint();
       if (typeof chat === 'function') {
         await chat(checkpoint);
         continue;
@@ -83,7 +91,9 @@ export async function readInRounds(dialogs: Dialogs, options: RoundOptions) {
         check();
         failure ??= classified;
       }
-      if (firstRound && chat.discussion) await savePosition(utils.getPeerId(chat.entity));
+      if (firstRound && chat.discussion && (rotation.head === idOf(chat) || rotation.rotating.has(idOf(chat)))) {
+        await savePosition(idOf(chat));
+      }
     }
     if (firstRound && lastHistory && !availableHistory()) await saveHistory(lastHistory);
     firstRound = false;

@@ -90,7 +90,8 @@ export class DiscussionProgress {
     let interval: number | undefined;
     for (const row of this.#samples.values()) {
       if (!row.full) continue;
-      interval = Math.min(interval ?? Infinity, this.#interval(row));
+      const left = row.recent + this.#interval(row) - this.#now();
+      interval = Math.min(interval ?? Infinity, Math.max(0, left));
     }
     return interval;
   }
