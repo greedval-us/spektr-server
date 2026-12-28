@@ -261,9 +261,39 @@ message RpcMethodCount {
   uint32 flood_waits = 3;
 }
 
+message AccessEvent {
+  string occurred_at = 1;
+  string reason = 2;
+  string status = 3;
+}
+
+message UnavailableGroup {
+  string account_name = 1;
+  string user_id = 2;
+  string chat_id = 3;
+  string title = 4;
+  string username = 5;
+  string status = 6;
+  string reason = 7;
+  string last_error = 8;
+  string first_failed_at = 9;
+  string last_checked_at = 10;
+  string next_check_at = 11;
+  string replacement_account = 12;
+  string history_cursor = 13;
+  string revision = 14;
+  uint32 failure_count = 15;
+  uint32 archived_replies = 16;
+  uint32 pending_replies = 17;
+  repeated AccessEvent events = 18;
+  bool can_reassign = 19;
+  bool can_check = 20;
+}
+
 message MonitorQuery {
   uint32 offset = 1;
   string search = 2;
+  optional string unavailable_filter = 3;
 }
 
 message DeferredReplyQuery {
@@ -339,6 +369,8 @@ message SourceMonitor {
   optional uint32 dependent_replies = 29;
   optional uint32 protected_replies = 30;
   optional uint32 before_join_replies = 31;
+  CollectionLatency comment_latency = 32;
+  CollectionLatency session_comment_latency = 33;
 }
 
 message HistoryBoundary {
@@ -396,6 +428,7 @@ message CollectionPerformance {
   optional uint32 protected_replies = 19;
   optional uint32 before_join_replies = 20;
   optional uint32 membership_missing_replies = 21;
+  optional uint32 unavailable_messages = 22;
 }
 
 message MonitorPage {
@@ -411,6 +444,8 @@ message MonitorPage {
   uint32 incomplete = 10;
   CollectionWrites writes = 11;
   CollectionPerformance performance = 12;
+  optional bool access_registry = 13;
+  repeated UnavailableGroup unavailable_groups = 14;
 }
 
 message CollectionWrites {
@@ -456,6 +491,8 @@ message SessionErrorEntry {
   string reason = 5;
   optional uint32 rpc_code = 6;
   string retry_at = 7;
+  optional string chat_id = 8;
+  optional string stage = 9;
 }
 
 message SessionErrorPage {

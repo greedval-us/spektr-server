@@ -2,7 +2,7 @@ import { type Api, utils } from 'teleproto';
 import { isTelegramMessageId, maxTelegramMessageId } from '../../domain/message.ts';
 import { safeError } from '../../../../telegram/group-errors.js';
 import { paused } from './history-access.ts';
-import { matchesReplyChat } from './reply-check.ts';
+import { indexReplies } from './reply-check.ts';
 import type { MessageReader } from './types.ts';
 
 export const historyDeferred = Symbol('historyDeferred');
@@ -19,7 +19,7 @@ export class ReplyHistoryProbe {
     this.#peer = peer;
   }
 
-  async supplement(found: Map<number, Api.Message>, ids: ReadonlySet<number>) {
+  async supplement(found: Map<number, Api.Message>, ids: ReadonlySet<number>, rejected?: Set<number>) {
     const missing = [...ids].filter(id => isTelegramMessageId(id) && !found.has(id));
     const first = missing[0];
     if (first === undefined) return found.get.bind(found);
@@ -30,7 +30,7 @@ export class ReplyHistoryProbe {
       return found.get(id);
     };
     try {
-      await this.#read(top, wanted, found);
+      await this.#read(top, wanted, found, rejected);
     } catch (error) {
       const failure = safeError(error);
       if (error === paused || !failure.retryable || failure.code === 'RESOURCE_EXHAUSTED') throw error;
@@ -44,15 +44,14 @@ export class ReplyHistoryProbe {
     return lookup;
   }
 
-  async #read(top: number, wanted: ReadonlySet<number>, found: Map<number, Api.Message>) {
+  async #read(top: number, wanted: ReadonlySet<number>, found: Map<number, Api.Message>, rejected?: Set<number>) {
     const limit = top - Math.min(...wanted) + 1;
     const { client, request } = this.#reader;
     const rows = await request(() => client.getMessages(this.#peer, {
       limit, ...(top < maxTelegramMessageId && { offsetId: top + 1 }),
     }), 'messages.GetHistory');
     const chatId = utils.getPeerId(this.#peer);
-    for (const row of rows) {
-      if (matchesReplyChat(row, chatId) && wanted.has(row.id)) found.set(row.id, row);
-    }
+    const messages = indexReplies(rows, chatId, wanted, { history: true, rejected });
+    for (const [id, message] of messages) found.set(id, message);
   }
 }

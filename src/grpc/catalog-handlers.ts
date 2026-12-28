@@ -52,7 +52,7 @@ export function catalogHandlers({ ruleCatalog, capture, monitoring }: Handlers, 
       return capture.save({ ...revision, name, collectionId, minPriority });
     }),
     deleteCaptureScenario: secured(({ id = '', version = '' }) => capture.remove({ id, version })),
-    listMonitoring: secured(({ search = '', offset = 0 }) => monitoring.list(search, offset)),
+    listMonitoring: secured(({ search = '', offset = 0, unavailableFilter }) => monitoring.list(search, offset, unavailableFilter)),
     listDeferredReplies: secured(({ accountName = '', userId = '', chatId = '', afterId = 0 }) =>
       monitoring.deferred({ accountName, userId, chatId }, afterId)),
     controlSource: secured(({ accountName = '', userId = '', chatId = '', action = '', revision = '' }) =>

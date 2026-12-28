@@ -58,13 +58,21 @@ export async function finishRun(query: SqlConnection['query'], accountName: stri
   [id, succeeded ? 'succeeded' : 'partial', Boolean(live), live?.length ?? 0, unresolved,
     reason || (unresolved ? cleanupReasons.unresolved : ''), retryAfterSeconds || 0]);
   if (succeeded) {
-    await query(`INSERT INTO telegram_reply_archives (telegram_user_id, chat_id, archived_at)
+    await query(`WITH departed AS (
+      INSERT INTO telegram_reply_archives (telegram_user_id, chat_id, archived_at)
       SELECT a.telegram_user_id, d.peer_id, clock_timestamp()
       FROM telegram_cleanup_dialogs d JOIN telegram_accounts a ON a.account=$2
       WHERE d.cleanup_id=$1 AND d.status='left' AND d.kind<>'private'
         AND EXISTS (SELECT FROM telegram_deferred_replies q
           WHERE q.telegram_user_id=a.telegram_user_id AND q.chat_id=d.peer_id)
-      ON CONFLICT (telegram_user_id, chat_id) DO UPDATE SET archived_at=excluded.archived_at`, [id, accountName]);
+      ON CONFLICT (telegram_user_id, chat_id) DO UPDATE SET archived_at=excluded.archived_at
+      RETURNING telegram_user_id,chat_id,archived_at
+    )
+    INSERT INTO telegram_unavailable_groups(telegram_user_id,chat_id,account,status,reason,archived_at)
+    SELECT telegram_user_id,chat_id,$2,'archived','departed',archived_at FROM departed
+    ON CONFLICT (telegram_user_id,chat_id) DO UPDATE SET account=excluded.account,
+      status='archived',reason='departed',archived_at=excluded.archived_at,revision=DEFAULT,
+      last_checked_at=excluded.archived_at,missing_since=NULL,recovered_at=NULL,replacement_account=NULL`, [id, accountName]);
   }
   if (retryAfterSeconds > 0) {
     await query(`UPDATE telegram_accounts a SET join_blocked_until = greatest(a.join_blocked_until, c.retry_at)

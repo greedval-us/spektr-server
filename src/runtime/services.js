@@ -1,3 +1,4 @@
+import { AccessRegistry } from '../modules/monitoring/access-registry.ts';
 import { Conversation } from '../modules/matches/application/conversation.ts';
 import { conversationOrigin } from '../modules/matches/infrastructure/postgres/conversation-origin.ts';
 import { ConversationHistory } from '../modules/matches/infrastructure/telegram/conversation-history.ts';
@@ -51,7 +52,7 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
   joinInterval = joinAttemptIntervalSeconds, refreshInterval, sessionScanConcurrency, sharedChatIds = [], sharedChatRetryMs,
   supervision = supervisionConfig() }, journal) {
   const supervisor = new SessionSupervisor(supervision);
-  const recordError = createTelegramErrorRecorder(pool);
+  const recordError = createTelegramErrorRecorder(pool, (accountName, userId) => memberships.changed({ accountName, userId }));
   const sources = new PostgresSources(pool);
   const modes = new SourceModes(sources);
   const capture = createCaptureService(pool);
@@ -111,7 +112,7 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
       const stored = await readRuleRevision(pool);
       const active = collector.activeRevision();
       return { rulesRevision: stored ?? '', activeRevision: active ?? '', rulesStale: stored !== active };
-    }, pressure),
+    }, pressure, new AccessRegistry(pool, monitor.connectedSessions, memberships.changed)),
     async listSessions() {
       const page = await listSessions();
       return { sessions: status.page(page.sessions) };

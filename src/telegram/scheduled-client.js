@@ -2,6 +2,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { TelegramClient, utils } from 'teleproto';
 import { telegramRpc } from '../config/telegram.js';
+import { tagPeerFailure } from './rpc-peer.ts';
 import { readKey } from './shared-read-policy.ts';
 import { PendingReads } from './pending-reads.ts';
 
@@ -39,7 +40,14 @@ export class ScheduledTelegramClient extends TelegramClient {
     const timeout = options?.timeout ?? telegramRpc.timeout;
     const key = readKey(request, dcId ?? options?.dcId, timeout);
     /** @param {AbortSignal} signal */
-    const send = signal => super.invoke(request, dcId, { ...options, ...telegramRpc, abortSignal: signal, timeout });
+    const send = async signal => {
+      try {
+        return await super.invoke(request, dcId, { ...options, ...telegramRpc, abortSignal: signal, timeout });
+      } catch (error) {
+        tagPeerFailure(this, request, error);
+        throw error;
+      }
+    };
     if (key) return this.#reads.read(key, this.scheduleRequest, request.className, send, cancelled, context);
     return this.scheduleRequest(send, cancelled, request.className, context?.check, context?.priority);
   }

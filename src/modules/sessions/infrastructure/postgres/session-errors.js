@@ -2,12 +2,12 @@ import { telegramPages } from '../../../../config/telegram.js';
 import { failure } from '../../../../errors.js';
 import { requireAccountName } from '../../../../request-validation.js';
 import { validFloodWaitSeconds } from '../../../../telegram/flood-wait.js';
-import { isPositiveId } from '../../../../validation.js';
+import { isPositiveId, isNegativeId } from '../../../../validation.js';
 import { knownMethod, safeJournalReason } from './telegram-errors.js';
 
 /** @typedef {{
  * id: string, created_at: Date, event: string, method: unknown, reason: unknown,
- * rpc_code: unknown, wait_seconds: unknown, retry_at: unknown
+ * chat_id: unknown, stage: unknown, rpc_code: unknown, wait_seconds: unknown, retry_at: unknown
  * }} JournalRow */
 
 const events = "('telegram.login','telegram.connect','telegram.rpc','telegram.updates')";
@@ -31,6 +31,7 @@ const pageQuery = `
      ORDER BY id DESC LIMIT $4)
   )
   SELECT id, created_at, event, context->>'method' AS method, context->>'reason' AS reason,
+    context->>'chatId' AS chat_id, context->>'stage' AS stage,
     context->'rpcCode' AS rpc_code, context->'retryAfterSeconds' AS wait_seconds, context->>'retryAt' AS retry_at
   FROM page ORDER BY id DESC LIMIT $4`;
 
@@ -50,6 +51,8 @@ function retryTimestamp(row) {
 function entry(row) {
   const result = {
     id: row.id, occurredAt: row.created_at.toISOString(), operation: row.event.slice('telegram.'.length),
+    ...(isNegativeId(row.chat_id) && { chatId: row.chat_id,
+      stage: row.stage === 'membership' || row.stage === 'resolve' ? row.stage : 'read' }),
     method: knownMethod(row.method) ? row.method : '', reason: safeJournalReason(row.reason), retryAt: retryTimestamp(row),
   };
   return typeof row.rpc_code === 'number' && Number.isInteger(row.rpc_code) && row.rpc_code >= 300 && row.rpc_code <= 599

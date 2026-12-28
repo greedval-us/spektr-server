@@ -1,3 +1,9 @@
+import { discussionSchedule, unreadSchedule } from '../../../config/telegram.js';
+
+const maxThreads = 32;
+const maxDiscussionRequests = 96;
+const maxHistoryRequests = 240;
+
 // A fresh reply changes the high-water mark and makes the thread eligible immediately.
 export class ThreadCooldown {
   #until = new Map<string, number>();
@@ -21,27 +27,50 @@ export class SweepBudget {
   constructor(cooldown = new ThreadCooldown()) { this.cooldown = cooldown; }
 
   #history = 0;
-  recentPages = 3;
-  limitRecovery() { this.recentPages = 2; }
+  #busy = false;
+  limitRecovery() { this.#busy = true; }
+  recentLimit(refresh = false) {
+    // A loaded reader leaves reverse pagination to scheduled recovery.
+    if (this.#busy) return refresh ? 1 : 2;
+    return discussionSchedule.recentPages;
+  }
   #discussion = 0;
+  #refresh = 0;
   #threads = 0;
   #paused = new Set<string>();
   postpone(channel: string) { this.#paused.add(channel); }
   postponed(channel: string) { return this.#paused.has(channel); }
 
   available(discussion: boolean) {
-    return discussion ? this.#threads < 32 && this.#discussion < 96 : this.#history < 240;
+    return discussion ? this.#threads < maxThreads && this.#discussion < maxDiscussionRequests : this.#history < maxHistoryRequests;
   }
 
-  request(discussion: boolean) {
+  request(discussion: boolean, refresh = false) {
+    if (refresh) this.#refresh++;
     if (discussion) this.#discussion++;
     else this.#history++;
   }
 
-  thread() { return this.#threads++ < 32; }
-  // Reserve headroom for a more expensive page on the following pass.
-  get canExpand() {
-    return this.#history < 120 && this.#discussion <= 48 && this.#threads <= 16 && !this.unavailable.size;
+  thread() { return this.#threads++ < maxThreads; }
+
+  // A checkpoint can finish its page, but cannot keep consuming ordinary turns.
+  get canRefresh() {
+    const limit = this.#busy ? 8 : maxDiscussionRequests / 4;
+    return this.available(true) && this.#refresh < limit;
+  }
+
+  nextLimit(selected: number, elapsedMs: number, overdue: boolean) {
+    const base = discussionSchedule.pagesPerSweep;
+    if (!selected || this.unavailable.size || this.#history >= maxHistoryRequests / 2) return base;
+    // Keep one base round of requests in reserve for additional lookups.
+    // Older work can use the full sweep interval, even when RPC waits dominate.
+    const windowMs = unreadSchedule.sweepMs * (overdue ? 1 : 0.6);
+    const capacity = Math.min(
+      windowMs / Math.max(1, elapsedMs),
+      (maxDiscussionRequests - base) / Math.max(1, this.#discussion),
+      0.75 * maxThreads / Math.max(1, this.#threads),
+    );
+    return Math.max(base, Math.min(discussionSchedule.catchUpPages, Math.floor(selected * capacity)));
   }
 
   get requests() { return this.#history + this.#discussion; }

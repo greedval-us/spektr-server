@@ -19,7 +19,7 @@ async function installPreviousSchema(pool, before='056_') {
   const previous = {
     '056_': '055_match_sender.sql', '057_': '056_recent_discussions.sql',
     '058_': '057_collection_safety.sql', '059_': '058_collection_recovery.sql',
-    '060_': '059_reply_archives.sql',
+    '060_': '059_reply_archives.sql', '061_': '060_reply_schedule.sql',
   };
   assert.equal(names.at(-1), previous[before]);
   await transaction(pool, async client => {
@@ -304,9 +304,7 @@ test('058 to 059 separates archived, awaiting and inaccessible replies without r
   });
 
 // Synthetic 033 distribution. No Telegram text, credentials or real peer identifiers.
-test('059 to 060 preserves 1060 markers and separates reviews, manual recovery and access', {
-  skip: !process.env.TEST_DATABASE_URL,
-}, async t => {
+async function upgradePool(t) {
   const schema = 'schedule_' + randomUUID().replaceAll('-', '');
   const url = new URL(process.env.TEST_DATABASE_URL);
   const admin = createPool(url.href);
@@ -317,6 +315,20 @@ test('059 to 060 preserves 1060 markers and separates reviews, manual recovery a
     await pool.end();
     try { await admin.query('DROP SCHEMA ' + schema + ' CASCADE'); } finally { await admin.end(); }
   });
+  return pool;
+}
+
+function fullSnapshot(pool) {
+  return Promise.all(['telegram_history_starts','telegram_history_cursors','telegram_discussion_cursors',
+    'telegram_discussion_threads','telegram_collection_holds','telegram_deferred_replies','telegram_memberships',
+    'telegram_membership_snapshots','telegram_join_targets','telegram_reply_archives'].map(async name =>
+    (await pool.query('SELECT to_jsonb(t)::text FROM '+name+' t ORDER BY 1')).rows));
+}
+
+test('059 to 060 preserves 1060 markers and separates reviews, manual recovery and access', {
+  skip: !process.env.TEST_DATABASE_URL,
+}, async t => {
+  const pool = await upgradePool(t);
   await installPreviousSchema(pool,'060_');
   await seedPositions(pool);
   await pool.query(`
@@ -336,10 +348,7 @@ test('059 to 060 preserves 1060 markers and separates reviews, manual recovery a
         CASE WHEN n<=764 THEN 1+(n-1)%201 END, n>177, n<=437, CASE WHEN n<=437 THEN n END,now()-interval '1 hour'
       FROM generate_series(1,1060) n;
   `);
-  const dump = () => Promise.all(['telegram_history_starts','telegram_history_cursors','telegram_discussion_cursors',
-    'telegram_discussion_threads','telegram_collection_holds','telegram_deferred_replies','telegram_memberships',
-    'telegram_membership_snapshots','telegram_join_targets','telegram_reply_archives'].map(async name =>
-    (await pool.query('SELECT to_jsonb(t)::text FROM '+name+' t ORDER BY 1')).rows));
+  const dump = () => fullSnapshot(pool);
   const before = await dump();
   await migrate(pool);
   await migrate(pool);
@@ -404,3 +413,37 @@ test('059 to 060 preserves 1060 markers and separates reviews, manual recovery a
   await members.replace('reader',userId,groups);
   assert.deepEqual((await dump())[5],restored[5]);
 });
+
+test('034 to 035 only adds evidence and leases, preserving every original marker, hold and position twice',
+  { skip: !process.env.TEST_DATABASE_URL }, async t => {
+    const pool = await upgradePool(t);
+    await installPreviousSchema(pool,'061_');
+    await seedPositions(pool);
+    await pool.query(`
+      INSERT INTO telegram_accounts(account,telegram_user_id) VALUES ('reader',${userId});
+      UPDATE telegram_membership_snapshots SET scan_started_at=now()-interval '10 min';
+      INSERT INTO telegram_join_targets(account,chat_id,target_kind,target_value,status,created_at)
+        SELECT 'reader',-100-n,'username','test_'||n,'joined',now()-interval '1 day'
+        FROM generate_series(1,42) n;
+      INSERT INTO telegram_join_targets(account,chat_id,target_kind,target_value,status,created_at)
+        VALUES ('reader',-44,'username','requires_approval','awaiting_approval',now());
+      UPDATE telegram_discussion_cursors SET recent_gaps='[{"floor":560,"before":630}]';
+      INSERT INTO telegram_collection_holds VALUES (${userId},'history:-42:0',1,901,1000,'empty_page',2,now()+interval '1 hour');
+      INSERT INTO telegram_deferred_replies(telegram_user_id,chat_id,message_id,attempts,retry_at,
+        last_reason,root_message_id,safety_reviewed,edited,edit_pts,checked_at)
+        SELECT ${userId},CASE WHEN n<=153 THEN -101-n%2 ELSE -42 END,
+          1000+n,CASE WHEN n<=680 THEN 8 ELSE 2 END,CASE WHEN n>680 THEN now()+interval '1 hour' END,
+          'root_missing',1+(n-1)%110,n<=680,true,n,now()-interval '1 hour'
+        FROM generate_series(1,1567) n;`);
+    const before = await fullSnapshot(pool);
+    assert.equal(before[5].length,1568);
+    for (let pass=0; pass<2; pass++) {
+      await migrate(pool);
+      assert.deepEqual(await fullSnapshot(pool),before);
+      const { rows } = await pool.query(`SELECT
+        (SELECT count(*)::int FROM telegram_unavailable_groups WHERE status='membership_missing') AS groups,
+        (SELECT count(*)::int FROM telegram_reply_diagnostics) AS leases,
+        (SELECT count(*)::int FROM telegram_suspended_replies) AS suspended`);
+      assert.deepEqual(rows,[{groups:42,leases:680,suspended:0}]);
+    }
+  });

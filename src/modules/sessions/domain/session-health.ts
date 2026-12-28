@@ -27,11 +27,12 @@ export class SessionHealth {
     const discussions = this.discussions.summary();
     return {
       pressure: this.rpc.pressure?.() ?? 'normal',
-      queueMs: rpc.usage.averageQueueMs,
+      queueMs: Math.max(rpc.usage.averageQueueMs, this.rpc.waitTimes.snapshot()?.p90Ms ?? 0),
+      rpcMs: rpc.averageMs,
       stalled: discussions.stalledDiscussions ?? 0,
       warming: !this.#lastSweep,
       fresh: discussions.freshCommentSeconds ?? 0,
-      ...(this.#sweep && {discussions: this.#sweep.discussionChannels}),
+      ...(this.#sweep && { discussions: this.#sweep.discussionChannels, deferred: this.#sweep.deferredDiscussions }),
       requests: Math.max(rpc.hour, rpc.day / 24),
       messages: Math.max(hour, day / 24),
       delay: discussions.commentLagSeconds ?? 0,

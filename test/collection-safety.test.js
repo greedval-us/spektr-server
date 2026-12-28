@@ -77,12 +77,14 @@ test('eight workloads share a saturated dispatcher while unused slots stay avail
   assert.deepEqual(counts,{fresh:30,join:2,live:10,messages:25,background:8,recovery:12,retry:8,maintenance:5});
 });
 
-test('a silent discussion backs off for at most fifteen minutes',async()=>{
+test('a silent discussion backs off for at most thirty minutes',async()=>{
   const {DiscussionCadence}=await import('../src/modules/matches/domain/discussion-cadence.ts');
   let now=10000;
   const cadence=new DiscussionCadence(()=>now);
   for(let i=0;i<5;i++) cadence.complete('a',0,'v');
-  now+=900000;
+  now+=1800000-1;
+  assert.equal(cadence.skip('a','v'),true);
+  now++;
   assert.equal(cadence.skip('a','v'),false);
 });
 

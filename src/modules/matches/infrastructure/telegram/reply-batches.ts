@@ -2,7 +2,7 @@ import { Api, utils } from 'teleproto';
 import type { PendingReply } from '../../ports/history.ts';
 import { replyAttemptLimit } from '../../domain/reply-disposition.ts';
 import { ReplyHistoryProbe } from './reply-history-probe.ts';
-import { matchesReplyChat } from './reply-check.ts';
+import { indexReplies } from './reply-check.ts';
 import type { LoadRoot, MessageReader, Unread } from './types.ts';
 import { discussionRootId } from './discussion-origin.js';
 import { excludesCapture } from './message-dto.js';
@@ -11,13 +11,14 @@ import { createRootLoader } from './discussion-page.js';
 type Entity = Api.Channel | Api.Chat;
 type Request = MessageReader['request'];
 type Lookup = (id: number) => Api.Message | undefined;
-type ReplyPage = { message: Lookup; root: LoadRoot; parent: LoadRoot };
+type ReplyPage = { message: Lookup; root: LoadRoot; parent: LoadRoot; rejected: ReadonlySet<number> };
 type Recovery = { final: ReadonlySet<number>; probe: ReplyHistoryProbe };
 
 // A batch exists for one sweep only. Preview grants and pages never enter
 // the member cache, even when a membership is published mid-sweep.
 export class ReplyBatches {
   readonly #ids = new Map<string, number[]>();
+  readonly #memberOnly = new Map<string, Set<number>>();
   readonly #lastChance = new Map<string, Set<number>>();
   readonly #memberPages = new WeakMap<Entity, Promise<ReplyPage>>();
   readonly #previews = new Map<string, Promise<Unread | undefined>>();
@@ -26,10 +27,15 @@ export class ReplyBatches {
 
   constructor(client: MessageReader['client'], due: PendingReply[]) {
     this.#client = client;
-    for (const { chatId, messageId, attempts } of due) {
+    for (const { chatId, messageId, attempts, diagnostic } of due) {
       const ids = this.#ids.get(chatId) ?? [];
       ids.push(messageId);
       this.#ids.set(chatId, ids);
+      if (diagnostic) {
+        const restricted = this.#memberOnly.get(chatId) ?? new Set<number>();
+        restricted.add(messageId);
+        this.#memberOnly.set(chatId, restricted);
+      }
       if (attempts !== undefined && attempts >= replyAttemptLimit - 1) {
         const final = this.#lastChance.get(chatId) ?? new Set<number>();
         final.add(messageId);
@@ -38,22 +44,20 @@ export class ReplyBatches {
     }
   }
 
-  async #fetch(entity: Entity, ids: number[] | Api.InputMessageReplyTo[], request: Request, visitor: boolean) {
+  async #fetch(entity: Entity, ids: number[] | Api.InputMessageReplyTo[], request: Request) {
     const peer = utils.getInputPeer(entity);
-    const messages = await request(() => this.#client.getMessages(peer, { ids }));
-    const chatId = utils.getPeerId(entity);
-    return messages.filter(message => matchesReplyChat(message, chatId, visitor));
+    return request(() => this.#client.getMessages(peer, { ids }));
   }
 
   async #loadPage(entity: Entity, ids: number[], request: Request, start: number, visitor: boolean): Promise<ReplyPage> {
-    const messages = await this.#fetch(entity, ids, request, visitor);
-    const requested = new Set(ids);
-    const byId = new Map(messages.filter(row => requested.has(row.id)).map(row => [row.id, row]));
+    const rejected = new Set<number>();
+    const messages = await this.#fetch(entity, ids, request);
+    const byId = indexReplies(messages, utils.getPeerId(entity), new Set(ids), { preview: visitor, rejected });
     const peer = utils.getInputPeer(entity);
     const reader = { client: this.#client, request };
     const final = visitor ? undefined : this.#lastChance.get(utils.getPeerId(entity));
     const recovery = final && { final, probe: new ReplyHistoryProbe(reader, peer) };
-    const message = recovery ? await recovery.probe.supplement(byId, recovery.final) : byId.get.bind(byId);
+    const message = recovery ? await recovery.probe.supplement(byId, recovery.final, rejected) : byId.get.bind(byId);
     // Keep queue order even if getMessages and getHistory return different orders.
     const page = ids.flatMap(id => byId.get(id) ?? []);
     const loadRoot = createRootLoader(reader, { page, peer, start });
@@ -66,7 +70,7 @@ export class ReplyBatches {
       fallback ??= this.#parents(entity, request, { page, root, start, recovery, visitor });
       return (await fallback)(id);
     };
-    return { message, root, parent };
+    return { message, root, parent, rejected };
   }
 
   // Telegram can resolve the direct parent through the reply itself. A nested
@@ -86,11 +90,8 @@ export class ReplyBatches {
         parents.set(id, new Api.InputMessageReplyTo({ id: message.id }));
       }
     }
-    const result = new Map<number, Api.Message>();
-    const fetched = parents.size ? await this.#fetch(entity, [...parents.values()], request, visitor) : [];
-    for (const message of fetched) {
-      if (parents.has(message.id)) result.set(message.id, message);
-    }
+    const fetched = parents.size ? await this.#fetch(entity, [...parents.values()], request) : [];
+    const result = indexReplies(fetched, chatId, new Set(parents.keys()), { preview: visitor });
     return recovery ? recovery.probe.supplement(result, missing) : result.get.bind(result);
   }
 
@@ -108,7 +109,9 @@ export class ReplyBatches {
     const pages = visitor ? this.#visitorPages : this.#memberPages;
     let pending = pages.get(entity);
     if (!pending) {
-      pending = this.#loadPage(entity, this.#ids.get(id) ?? [], request, start, visitor);
+      const ids = this.#ids.get(id) ?? [];
+      const restricted = visitor && this.#memberOnly.get(id);
+      pending = this.#loadPage(entity, restricted ? ids.filter(mid => !restricted.has(mid)) : ids, request, start, visitor);
       pages.set(entity, pending);
     }
     return pending;

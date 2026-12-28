@@ -1,4 +1,4 @@
-const linkedIntervals = [300000, 600000, 900000] as const;
+import { discussionSchedule } from '../../../config/telegram.js';
 
 type Check = { step: number; until: number; linkedId: string | undefined };
 
@@ -40,7 +40,7 @@ export class IdleChecks {
   empty(id: string, linkedId?: string) {
     if (!this.#versions.has(id) || (linkedId && !this.#versions.has(linkedId))) return;
     const prior = this.#previous.get(id);
-    const intervals = linkedId ? linkedIntervals : this.#intervals;
+    const intervals = linkedId ? discussionSchedule.quietIntervalsMs : this.#intervals;
     const step = prior && prior.linkedId === linkedId ? Math.min(prior.step + 1, intervals.length - 1) : 0;
     const delay = intervals[step];
     if (delay) this.#current.set(id, { linkedId, step, until: this.#now() + delay });

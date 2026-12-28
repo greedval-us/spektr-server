@@ -3,7 +3,8 @@
 /** @import { MembershipDetails } from '../../../../../.cache/grpc/spektr/v1/MembershipDetails.js' */
 import { Api, utils } from 'teleproto';
 import { dialogMembership } from '../../../../telegram/dialog-membership.js';
-import { rpcErrorName, safeError } from '../../../../telegram/group-errors.js';
+import { safeError } from '../../../../telegram/group-errors.js';
+import { tagPeerFailure } from '../../../../telegram/rpc-peer.ts';
 
 /** @param {TelegramConnection} client @param {Invoke} invoke @param {Api.PeerChannel} peer */
 async function channelDetails(client, invoke, peer) {
@@ -12,16 +13,11 @@ async function channelDetails(client, invoke, peer) {
   if (!(input instanceof Api.InputPeerChannel) || utils.getPeerId(input) !== id) {
     throw new Error('Unexpected Telegram channel.');
   }
+  const request = new Api.channels.GetFullChannel({ channel: utils.getInputChannel(input) });
   try {
-    return await invoke(new Api.channels.GetFullChannel({ channel: utils.getInputChannel(input) }));
+    return await invoke(request);
   } catch (error) {
-    // A newer dialog or update can refresh this peer while the RPC is queued.
-    const cache = client.entityCache;
-    if (rpcErrorName(error) === 'CHANNEL_INVALID' && cache?.has(id)) {
-      const current = cache.get(id);
-      if (current instanceof Api.InputPeerChannel && utils.getPeerId(current) === id &&
-          String(current.accessHash) === String(input.accessHash)) cache.delete(id);
-    }
+    tagPeerFailure(client, request, error);
     throw error;
   }
 }

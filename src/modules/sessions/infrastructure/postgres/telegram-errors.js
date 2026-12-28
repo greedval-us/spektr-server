@@ -1,3 +1,5 @@
+import { rpcPeer } from '../../../../telegram/rpc-peer.ts';
+import { recordAccessFailure } from '../../../../db/group-access.ts';
 import { connectionTimeout, isTransportCode } from '../../../../telegram/read-failures.ts';
 import { logEvent } from '../../../../shared/logger.ts';
 import { Api } from 'teleproto';
@@ -5,7 +7,7 @@ import { rpcErrorsDict, rpcErrorsRe } from 'teleproto/errors';
 import { isValidAccountName } from '../../../../config/index.js';
 import { floodWait, GroupOperationError, rpcErrorName } from '../../../../telegram/group-errors.js';
 
-/** @typedef {{method?: string, stage?: string, reason: string, rpcCode?: number, retryAfterSeconds?: number, userId?: string, retryAt?: string}} JournalContext */
+/** @typedef {{chatId?: string, method?: string, stage?: string, reason: string, rpcCode?: number, retryAfterSeconds?: number, userId?: string, retryAt?: string}} JournalContext */
 
 /** @param {unknown} value @param {string} name @returns {unknown} */
 function field(value, name) {
@@ -70,8 +72,10 @@ function diagnostics(error) {
   return context;
 }
 
-/** @param {import('pg').Pool} pool @returns {import('../../ports/telegram-journal.ts').RecordTelegramError} */
-export function createTelegramErrorRecorder(pool) {
+/** @param {import('pg').Pool} pool
+ * @param {(account: string, userId: string) => void} [notify]
+ * @returns {import('../../ports/telegram-journal.ts').RecordTelegramError} */
+export function createTelegramErrorRecorder(pool, notify) {
   const seen = new WeakSet();
   return async function recordError({ operation, error, stage, method, userId, accountName, retryAt }) {
     if (!Object.hasOwn(summaries, operation) || expectedOutcomes.has(rpcErrorName(error)) ||
@@ -83,6 +87,8 @@ export function createTelegramErrorRecorder(pool) {
     }
     try {
       const context = diagnostics(error);
+      const peer = operation === 'rpc' ? rpcPeer(error) : undefined;
+      if (peer) Object.assign(context, peer);
       if (operation === 'connect' && (stage === 'transport' || stage === 'identity')) context.stage = stage;
       if (knownMethod(method)) context.method = method;
       if (typeof userId === 'string' && /^[1-9]\d{0,18}$/.test(userId)) context.userId = userId;
@@ -94,6 +100,10 @@ export function createTelegramErrorRecorder(pool) {
         context.retryAt || context.retryAfterSeconds !== undefined ? 'warn' : 'error',
         'telegram.' + operation, summaries[operation], JSON.stringify(context), isValidAccountName(accountName) ? accountName : null,
       ]);
+      if (peer && context.userId && accountName && isValidAccountName(accountName) &&
+          await recordAccessFailure(pool, accountName, context.userId, peer.chatId, context.reason)) {
+        notify?.(accountName, context.userId);
+      }
     } catch {
       if (error && typeof error === 'object') seen.delete(error);
       logEvent('telegram.journal.failed');

@@ -36,15 +36,16 @@ export async function collectRecent(options: DiscussionOptions, progress: Discus
     if (page.length && !delivered) return;
     const first = page[0];
     const next = first && first.id > after + 1 && first.date >= start && page.length === limit ? first.id : 0;
-    return { next, head: page.at(-1), date: delivered?.latestCommentDate };
+    return { next, head: page.at(-1), count: page.length, date: delivered?.latestCommentDate };
   }
 
   const newest = await read(ranges.top);
   if (!newest || !isActive()) return;
   const head = newest.head;
   ranges.newest(head?.id ?? ranges.top, newest.next);
-  for (let i = 1; ranges.first && i < (budget?.recentPages ?? discussionSchedule.recentPages); i++) {
-    if (budget && !budget.available(true)) break;
+  const pages = budget?.recentLimit(options.recentOnly) ?? discussionSchedule.recentPages;
+  for (let i = 1; ranges.first && i < pages; i++) {
+    if (budget && !(options.recentOnly ? budget.canRefresh : budget.available(true))) break;
     const result = await read(ranges.first.floor, ranges.first.before);
     if (!result || !isActive()) return;
     ranges.consume(result.next);
@@ -55,4 +56,5 @@ export async function collectRecent(options: DiscussionOptions, progress: Discus
   }
   progress.recent(channelId, groupId, head?.id ?? ranges.top, head?.date ?? 0,
     newest.date ? Math.max(0, Math.floor(Date.now() / 1000) - newest.date) : undefined);
+  if (options.recentOnly) options.onRecentGroup?.(newest.count);
 }
