@@ -2,6 +2,7 @@
 /** @import { DiscussionOptions } from './types.ts' */
 /** @import { DiscussionState } from '../../ports/history.ts' */
 import { readDiscussionRange } from './discussion-range.ts';
+import { CommentWindow } from '../../domain/comment-window.ts';
 import { collectRecent } from './recent-discussion.ts';
 import { Api, utils } from 'teleproto';
 import { processGroupPage } from './discussion-page.js';
@@ -75,7 +76,8 @@ export async function scanDiscussionFeed(options) {
   if (!group.megagroup) return;
   const key = { userId, channelId, groupId };
   const state = await store.open(key, options.monitoringStartedAt);
-  const start = Math.max(state.startedAt, channel.date ?? 0, options.localProgress ? options.monitoringStartedAt : 0);
+  const start = Math.max(state.startedAt, channel.date ?? 0, options.localProgress ? options.monitoringStartedAt : 0,
+    CommentWindow.historyFloor());
   const peer = utils.getInputPeer(group);
   const sweep = options.localProgress ? options.sweep : undefined;
   /** @param {number} cursor */

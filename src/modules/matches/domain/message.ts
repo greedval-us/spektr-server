@@ -11,6 +11,9 @@ export type Discussion = {
   channelId: string; postId: string; discussionChatId: string; rootId: string; protectedSource?: boolean;
 };
 
+// Collection requires a publication time. Stored links from earlier versions do not.
+export type DiscussionOrigin = Discussion & { postDate: number };
+
 export type IncomingMessage = CaptureMessage & MatchInput & {
   liveEdit?: boolean;
   messageId: string;

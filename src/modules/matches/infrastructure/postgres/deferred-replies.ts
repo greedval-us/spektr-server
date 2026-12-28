@@ -1,13 +1,13 @@
 import { replyBatchLimit, replyPageSize } from '../../../../config/telegram.js';
 import type { Pool } from 'pg';
-import { fields, due, scope, oldest, admitted, replySelection } from './reply-selection.ts';
+import { fields, due, scope, oldest, admitted, replySelection, type ReplyRow } from './reply-selection.ts';
+import { replyAttemptLimit } from '../../domain/reply-disposition.ts';
 import { reviewOne } from './reply-review.ts';
 import { deferredBatch } from '../../../../config/database.js';
 import type { PendingReply, Reply, ReplyOutcome, ReplyCheck, ReplyQueue } from '../../ports/history.ts';
 import { WriteBatch } from './write-batch.ts';
 import type { WriteLoad } from '../../application/write-load.ts';
 
-type ReplyRow = Omit<PendingReply, 'editPts'> & { editPts: number | null };
 type QueuedReply = Reply & { userId: string; key: string };
 export class DeferredReplies implements ReplyQueue {
   readonly #pool: Pool;
@@ -72,7 +72,7 @@ export class DeferredReplies implements ReplyQueue {
       const chats = [...new Set(rows.map(row => row.chatId).filter(id => members.has(id) && (!readable || readable.has(id))))];
       if (chats.length) {
         const extra = await this.#pool.query<ReplyRow>(`${fields} ${due}
-          AND chat_id=ANY($2::bigint[]) AND attempts<8
+          AND chat_id=ANY($2::bigint[]) AND attempts<${replyAttemptLimit}
           AND (chat_id,message_id) NOT IN (SELECT * FROM unnest($3::bigint[],$4::integer[]))
           ${oldest} LIMIT $5`, [userId, chats, rows.map(r => r.chatId), rows.map(r => r.messageId),
           replyBatchLimit - replyPageSize]);
@@ -119,8 +119,8 @@ export class DeferredReplies implements ReplyQueue {
     // A manual recovery gets one more check, not a fresh series of eight retries.
     const update = reason === 'paused' || reason === 'transient'
       ? "retry_at=now()+CASE WHEN $10='paused' THEN interval '15 minutes' ELSE interval '1 minute' END"
-      : `attempts=least(attempts+1,8),
-         retry_at=CASE WHEN attempts < 7 THEN now() + interval '5 minutes' * power(2, attempts) END`;
+      : `attempts=least(attempts+1,${replyAttemptLimit}),
+         retry_at=CASE WHEN attempts < ${replyAttemptLimit - 1} THEN now() + interval '5 minutes' * power(2, attempts) END`;
     await this.#record(key, check, { reason, update });
   }
 }

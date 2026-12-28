@@ -193,7 +193,8 @@ function reader(account,sources,clock,stats) {
 for(const [sessions,total] of [[13,750],[13,1200],[20,1500],[30,3000],[50,5000]]) {
   const clock=new Clock();
   const time=Date.now;
-  Date.now=()=>1700000000000+clock.now;
+  // Synthetic posts start at Unix second 1. Keep the clock in the same epoch.
+  Date.now=()=>300000+clock.now;
   const stats={messageDelay:[],expected:0,messages:0,comments:0,replays:0,interrupted:0,lastCommentDelay:[],activeDelay:[]};
   const buckets=Array.from({length:sessions},()=>[]);
   for(let i=0;i<total;i++) buckets[Math.floor(i*sessions/total)].push(source(i));

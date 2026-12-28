@@ -1,4 +1,5 @@
-export const reviewableReasons = ['missing','root_missing','request_failed'] as const;
+export const replyAttemptLimit = 8;
+export const reviewableReasons = ['missing','root_missing','root_unverified','request_failed'] as const;
 
 export function replyDisposition(reason: string) {
   switch (reason) {

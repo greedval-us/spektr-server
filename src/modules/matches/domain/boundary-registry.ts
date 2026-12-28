@@ -37,22 +37,36 @@ export class BoundaryRegistry {
     return next === Infinity ? undefined : Math.max(0, next - now);
   }
 
+  async #save(next: Boundary, row?: Boundary) {
+    if (this.#rows.get(next.source) !== row) return false;
+    const revision = await this.#store?.put(next, row?.revision);
+    if (revision === null) return false;
+    if (typeof revision === 'string') next.revision = revision;
+    this.#rows.set(next.source, next);
+    return true;
+  }
+
   scope(source: string, start: number, cursor: number) {
     const row = this.#rows.get(source);
     const previous = row?.start === start && row.cursor === cursor ? row : undefined;
+    const now = this.#now();
+    const paused = previous && previous.retryAt > now ? previous : undefined;
+    // Only an empty history page uses the upper bound as a sampled head.
+    // It is never a verified bound for a subsequent binary seek.
+    const sampled = previous?.reason === 'empty_page' && source.startsWith('history:');
     return {
-      retry: !!previous && previous.retryAt <= this.#now(),
-      upper: previous?.upper ?? 0,
-      paused: previous && previous.retryAt > this.#now() ? previous : undefined,
+      retry: !!previous && previous.retryAt <= now,
+      upper: sampled ? 0 : previous?.upper ?? 0,
+      paused,
+      sampledTop: sampled ? paused?.upper : undefined,
+      rememberSample: async (upper: number) => {
+        if (sampled && paused && upper !== paused.upper) await this.#save({ ...paused, upper }, paused);
+      },
       defer: async (reason: BoundaryReason, upper = 0) => {
         const attempt = Math.min(3, (previous?.attempt ?? 0) + 1);
         const minutes = attempt === 1 ? 5 : attempt === 2 ? 15 : 60;
         const next: Boundary = { source, start, cursor, upper, reason, attempt, retryAt: this.#now() + minutes * 60000 };
-        const revision = await this.#store?.put(next, row?.revision);
-        if (revision === null) return next;
-        if (typeof revision === 'string') next.revision = revision;
-        this.#rows.set(source, next);
-        this.#report?.(this.#account, next);
+        if (await this.#save(next, row)) this.#report?.(this.#account, next);
         return next;
       },
       resolve: async () => {

@@ -5,6 +5,8 @@ import { StringSession } from 'teleproto/sessions';
 import { scanDiscussionFeed } from '../src/modules/matches/infrastructure/telegram/discussion-feed.js';
 import { DiscussionProgress } from '../src/modules/matches/domain/discussion-progress.ts';
 
+test.beforeEach(t => { t.mock.method(Date, 'now', () => 200_000); });
+
 const channel = new Api.Channel({ id: 1999999001n, accessHash: 10n, broadcast: true, hasLink: true, date: 20 });
 const group = new Api.Channel({ id: 1999999002n, accessHash: 11n, megagroup: true, left: true });
 const user = new Api.User({ id: 7001n, firstName: 'Author' });
@@ -197,7 +199,7 @@ test('reads new direct and nested comments on old posts in an unjoined linked gr
     reply(151, 100, 5), reply(152, 101, 151, 5), reply(153, 102, 10), reply(154, 103, 8), msg(155, 105)]);
   await f.scan();
   assert.deepEqual(f.saved, [[151, '15', '5'], [152, '15', '5'], [154, '99', '8']].map(([id, postId, rootId]) => ({
-    id, sender: 'Author', origin: { channelId: key.channelId, discussionChatId: key.groupId, postId, rootId },
+    id, sender: 'Author', origin: { channelId: key.channelId, discussionChatId: key.groupId, postId, rootId, postDate: 29 },
   })));
   assert.equal(f.state.cursor, 155);
   assert.equal(f.calls.filter(rpc => rpc instanceof Api.channels.GetMessages).length, 1);
@@ -278,7 +280,7 @@ test('reads an available post thread when Telegram withholds the linked group ti
     threadCursors: async () => new Map(), advanceThread: async value => { advances.push(value); } } });
   assert.equal(opens, 1, 'the group fallback reuses the open cursor and rotation');
   assert.deepEqual(f.saved.map(({ id, origin }) => [id, origin]), [[100, {
-    channelId: key.channelId, discussionChatId: key.groupId, postId: '15', rootId: '5',
+    channelId: key.channelId, discussionChatId: key.groupId, postId: '15', rootId: '5', postDate: 105,
   }]]);
   assert.deepEqual(advances, [{ ...key, postId: 15, cursor: 100 }]);
   assert.equal(f.state.cursor, 0);

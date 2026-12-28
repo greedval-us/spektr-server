@@ -123,13 +123,14 @@ for (const method of ['messages.GetHistory', 'channels.ReadHistory']) {
 for (const [method, pauseChat] of [['messages.GetHistory', channel], ['messages.ReadDiscussion', group]]) {
   test(`pausing one side of a linked discussion cancels queued ${method} and keeps the cursor`, async t => {
     const advanced = [];
+    const published = Math.floor(Date.now() / 1000) - 60;
     const peerId = utils.getPeer(group);
     const fromId = utils.getPeer(channel);
     const { running, sent, errors } = await scheduledScan(t, { method, pauseChat, dialogs: [dialog(channel, 0)], history: () => [
-      new Api.Message({ id: 42, date: 20, peerId, message: 'comment',
+      new Api.Message({ id: 42, date: published + 2, peerId, message: 'comment',
         replyTo: new Api.MessageReplyHeader({ replyToMsgId: 41 }) }),
-      new Api.Message({ id: 41, date: 18, peerId, fromId,
-        fwdFrom: new Api.MessageFwdHeader({ date: 18, savedFromPeer: fromId, savedFromMsgId: 9 }) }),
+      new Api.Message({ id: 41, date: published, peerId, fromId,
+        fwdFrom: new Api.MessageFwdHeader({ date: published, savedFromPeer: fromId, savedFromMsgId: 9 }) }),
     ], discussionStore: { open: async () => ({ startedAt: 10, cursor: 40 }), advance: page => advanced.push(page.cursor) } });
     await running;
     assert.deepEqual(errors, []);

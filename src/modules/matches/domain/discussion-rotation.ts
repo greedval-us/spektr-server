@@ -28,7 +28,12 @@ export class DiscussionRotation {
       .slice(0, Math.min(slots, discussionSchedule.recentChannels));
     const arrivals = ordinary.filter(id => changed.has(id));
     const timed = due.filter(id => eligible.has(id));
-    const candidates = [...arrivals.slice(0, Math.ceil(slots/2)), ...this.recent, ...timed, ...arrivals];
+    // A stream of push updates and busy recoveries must leave a slot for
+    // the oldest overdue channel without notifications.
+    const silent = timed.find(id => !changed.has(id) && !this.recent.includes(id));
+    const reserved = silent && slots >= 2 ? [silent] : [];
+    const pushSlots = Math.ceil((slots - reserved.length) / 2);
+    const candidates = [...arrivals.slice(0, pushSlots), ...reserved, ...this.recent, ...timed, ...arrivals];
     const live = new Set([...new Set(candidates)].slice(0, slots));
     this.urgent = new Set([...live].filter(id => changed.has(id) || timed.includes(id)));
     this.selected = [...manual,...this.urgent,...[...live].filter(id => !this.urgent.has(id)),

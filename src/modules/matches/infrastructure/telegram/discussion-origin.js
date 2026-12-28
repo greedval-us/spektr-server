@@ -1,11 +1,12 @@
 // @ts-check
 /** @import { VerifyPost, LoadRoot } from './types.ts' */
-/** @import { Discussion } from '../../domain/message.ts' */
+/** @import { DiscussionOrigin } from '../../domain/message.ts' */
 import { Api, utils } from 'teleproto';
 import { discussionSchedule } from '../../../../config/telegram.js';
 import { excludesCapture } from './message-dto.js';
 import { remember } from './discussion-cache.ts';
 import { isTelegramMessageId } from '../../domain/message.ts';
+import { CommentWindow } from '../../domain/comment-window.ts';
 
 /** @param {unknown} peer @param {string} markedId */
 function channelMatches(peer, markedId) {
@@ -51,14 +52,20 @@ export async function resolveDiscussionRoot(root, { rootId, groupId, channelId, 
   if (!(root instanceof Api.Message) || root.id !== rootId || !channelMatches(root.peerId, groupId)) return null;
   const postId = await autoForwardedPost(root, channelId, verifyPost);
   if (!postId) return null;
-  /** @type {Discussion} */
-  const origin = { channelId, postId: String(postId), discussionChatId: groupId, rootId: String(rootId) };
+  // For a repost the original forward date belongs to a different publication.
+  // The automatic group copy dates the linked post in that case.
+  const forward = root.fwdFrom;
+  const postDate = forward && channelMatches(forward.fromId, channelId) && forward.channelPost === postId &&
+    CommentWindow.validTimestamp(forward.date) ? forward.date : root.date;
+  if (!CommentWindow.validTimestamp(postDate)) return null;
+  /** @type {DiscussionOrigin} */
+  const origin = { channelId, postId: String(postId), discussionChatId: groupId, rootId: String(rootId), postDate };
   if (excludesCapture(root)) origin.protectedSource = true;
   return origin;
 }
 
 export function createDiscussionResolver() {
-  /** @type {Map<string, Discussion>} */
+  /** @type {Map<string, DiscussionOrigin>} */
   const roots = new Map();
   /** @param {{message:Api.Message, groupId:string, channelId:string, loadRoot:LoadRoot, verifyPost?:VerifyPost}} options */
   return async function resolve({ message, groupId, channelId, loadRoot, verifyPost }) {

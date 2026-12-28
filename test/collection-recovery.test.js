@@ -72,7 +72,8 @@ test('an empty result below the high water mark reports lag without advancing', 
   assert.equal(lag, true);
 });
 
-test('256 unavailable thread roots consume eight attempts per channel and resume at the next post', async () => {
+test('256 unavailable thread roots consume eight attempts per channel and resume at the next post', async t => {
+  t.mock.method(Date, 'now', () => 100_000);
   const channel = new Api.Channel({ id: 123n, accessHash: 7n, broadcast: true });
   const updates = createDiscussionUpdates();
   for (let id = 1; id <= 256; id++) updates.postUpdated(new Api.Message({ id, post: true, date: 90,
