@@ -52,7 +52,7 @@ class DialogPagination {
   #total = 0;
   #unchangedPages = 0;
   stalled = false;
-  /** @type {Map<string, {dialog: Api.Dialog, entity: Api.TypeChat | Api.User | undefined, topDate: number, head: ReturnType<typeof discussionHead>}>} */
+  /** @type {Map<string, {dialog: Api.Dialog, entity: Api.TypeChat | Api.User | undefined, topDate: number, head: ReturnType<typeof discussionHead>, skipThread: boolean}>} */
   rows = new Map();
   /** @type {Set<string>} */
   #offsets = new Set();
@@ -73,7 +73,10 @@ class DialogPagination {
       if (!previous || dialog.topMessage >= previous.dialog.topMessage) {
         const top = messages.get(id + ':' + dialog.topMessage);
         this.rows.set(id, { dialog, entity: entities.get(id) ?? previous?.entity,
-          topDate: messageDate(top), head: discussionHead(top) });
+          topDate: messageDate(top), head: discussionHead(top),
+          // The latest dialog entry can be a service message or a post
+          // without a thread. This says nothing about earlier publications.
+          skipThread: !!top && (!(top instanceof Api.Message) || !top.post || !top.replies?.comments) });
       }
     }
     if (!(page instanceof Api.messages.DialogsSlice)) return false;

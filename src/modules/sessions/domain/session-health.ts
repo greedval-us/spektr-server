@@ -14,6 +14,19 @@ type SweepMetrics = {
   idleDiscussions: number;
 };
 const iso = (time: number) => new Date(time).toISOString();
+type Interval = { from: number; to: number };
+type Observation = {
+  since: number; counter: boolean; notification?: number; unavailable?: boolean;
+  checked?: boolean; gaps?: Interval[];
+};
+
+// Only intervals covering a full five-minute deadline can explain a missed target.
+// At most 18 such disjoint intervals end in a 90-minute report window.
+function remember(intervals: Interval[], from: number, to: number) {
+  if (to - from < 300000) return;
+  intervals.push({ from, to });
+  if (intervals.length > 19) intervals.shift();
+}
 
 // One instance per verified connection. No message bodies, credentials or invite links.
 export class SessionHealth {
@@ -35,6 +48,8 @@ export class SessionHealth {
       ...(rpc.accountGapMs !== undefined && { accountGapMs: rpc.accountGapMs }),
       ...(coverage && {
         monitoredChannels: coverage.total, atRisk: coverage.atRisk, overdue300s: coverage.unchecked300s,
+        observedSeconds: coverage.observedSeconds,
+        ...(coverage.oldestUncheckedSeconds !== undefined && { oldestUncheckedSeconds: coverage.oldestUncheckedSeconds }),
         requests5m: coverage.requests5m, freshChecks5m: coverage.freshChecks5m,
         ...(coverage.sweepSeconds !== undefined && { sweepSeconds: coverage.sweepSeconds }),
         ...(coverage.capacity !== undefined && { capacity: coverage.capacity }),
@@ -86,7 +101,9 @@ export class SessionHealth {
   #matched = 0;
   #sweep: SweepMetrics | undefined;
   #comments = new Map<string, Reading>();
-  readonly #coverage = new Map<string, { since: number; counter: boolean; notification?: number; unavailable?: boolean }>();
+  readonly #coverage = new Map<string, Observation>();
+  readonly #waits: Interval[] = [];
+  #waitFrom = 0;
   readonly #earlyNotifications = new Map<string, number>();
   #indexed = false;
 
@@ -129,11 +146,22 @@ export class SessionHealth {
   discussionCheck(id: string, requests: number, fresh: boolean) {
     const row = this.#coverage.get(id);
     if (!row) return;
-    this.rpc.discussionCheck(requests, fresh);
+    const now = this.#now();
+    this.rpc.discussionCheck(requests, fresh, fresh && row.checked ? now - row.since : undefined);
     if (fresh) {
-      row.since = this.#now();
+      if (now - row.since >= 300000) remember(row.gaps ??= [], row.since, now);
+      row.since = now;
+      row.checked = true;
       row.unavailable = false;
     }
+  }
+
+  delayEvidence(channel: string, sent: number, limit: number) {
+    const covers = ({ from, to }: Interval) => from <= sent && to >= sent + limit;
+    if (this.#waits.some(covers) || covers({ from: this.#waitFrom, to: this.#waitUntil })) return 'waiting';
+    const row = this.#coverage.get(channel);
+    if (row && (row.gaps?.some(covers) || covers({ from: row.since, to: this.#now() }))) return 'unchecked';
+    return 'unknown';
   }
 
   discussionCoverage() {
@@ -142,7 +170,7 @@ export class SessionHealth {
     const ages = [];
     const coverage = { total: 0, withoutCounters: 0, withoutNotifications: 0,
       unchecked3m: 0, unchecked5m: 0, unchecked10m: 0, unchecked15m: 0,
-      unchecked180s: 0, unchecked210s: 0, unchecked240s: 0, unchecked300s: 0 };
+      unchecked180s: 0, unchecked210s: 0, unchecked240s: 0, unchecked300s: 0, unchecked1800s: 0 };
     for (const row of this.#coverage.values()) {
       if (row.unavailable) continue;
       coverage.total++;
@@ -156,6 +184,7 @@ export class SessionHealth {
       if (elapsed > 210_000) coverage.unchecked210s++;
       if (elapsed > 240_000) coverage.unchecked240s++;
       if (elapsed > 300_000) coverage.unchecked300s++;
+      if (elapsed > 1_800_000) coverage.unchecked1800s++;
       if (elapsed >= 180_000) coverage.unchecked3m++;
       if (elapsed >= 300_000) coverage.unchecked5m++;
       if (elapsed >= 600_000) coverage.unchecked10m++;
@@ -203,7 +232,14 @@ export class SessionHealth {
     this.#checked++;
     if (matched) this.#matched++;
   }
-  wait(ms: number) { this.#waitUntil = Math.max(this.#waitUntil, this.#now() + ms); }
+  wait(ms: number) {
+    const now = this.#now();
+    if (now > this.#waitUntil) {
+      remember(this.#waits, this.#waitFrom, this.#waitUntil);
+      this.#waitFrom = now;
+    }
+    this.#waitUntil = Math.max(this.#waitUntil, now + ms);
+  }
   get stalled() { return this.#phase === 'scanning' && !this.waiting && this.#now() - this.#lastProgress > this.#staleMs; }
   progress() { this.#lastProgress = this.#now(); }
   get waiting() { return this.#waitUntil > this.#now(); }

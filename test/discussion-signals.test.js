@@ -46,6 +46,20 @@ test('one dialog batch detects first, replaced and unnumbered replies without jo
   assert.equal(updates.changed.size, 0);
 });
 
+test('040 service messages and posts without comments cannot be used as thread IDs or hide ordinary history', async () => {
+  for (const top of [
+    new Api.MessageService({peerId:utils.getPeer(channel),id:3,date:60}),
+    post(0,undefined,channel,{replies:undefined}),
+  ]) {
+    const dialogs = await batch([top]);
+    assert.ok(dialogs.discussions.has(channelId));
+    assert.equal(dialogs.tops.get(channelId),3);
+    assert.equal(dialogs.discussionTops.has(channelId),false);
+  }
+  assert.equal((await batch([post(0)])).discussionTops.get(channelId),3);
+  assert.equal((await batch([])).discussionTops.get(channelId),3);
+});
+
 test('protected posts, paused or denied groups and missing top messages never supply a discussion signal', async () => {
   for (const dialogs of [
     await batch([post(2, 80, channel, { ttlPeriod: 60 })]),

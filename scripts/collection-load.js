@@ -5,19 +5,29 @@ import { Api, utils } from 'teleproto';
 import { createUnreadHistory } from '../src/modules/matches/infrastructure/telegram/unread-history.js';
 import { createDiscussionUpdates } from '../src/modules/matches/infrastructure/telegram/discussion-updates.js';
 import { SessionHealth } from '../src/modules/sessions/domain/session-health.ts';
+import { CommentWindow } from '../src/modules/matches/domain/comment-window.ts';
 import { RequestOrder } from '../src/telegram/request-priority.ts';
+import { RequestQueue } from '../src/telegram/request-queue.ts';
 import { CapacityWindow } from '../src/telegram/capacity-window.ts';
 import { GlobalPace } from '../src/telegram/global-pace.ts';
 import { AccountPace } from '../src/telegram/account-pace.ts';
 import { telegramRequestSchedule as schedule, unreadSchedule } from '../src/config/telegram.js';
+import { multiThreadReaders, multiThreadEpoch, multiThreadDiscussion, multiThreadDuration, multiThreadTraffic } from './multi-thread-load.js';
 
-const stream = process.argv.includes('--stream');
+const multiThread = process.argv.includes('--multi-thread');
+const stream = multiThread || process.argv.includes('--stream');
 const withHeads = process.argv.includes('--dialog-heads');
-const silent = process.argv.includes('--no-hints');
+const barePosts = process.argv.includes('--bare-posts');
+assert.ok(!barePosts || (multiThread && !withHeads), '--bare-posts requires --multi-thread without --dialog-heads');
+const signals = process.argv.includes('--signals');
+const silent = multiThread ? !signals : process.argv.includes('--no-hints');
+assert.ok(!signals || (multiThread && !process.argv.includes('--no-hints')), '--signals requires --multi-thread without --no-hints');
 const upgrade = process.argv.includes('--from-037');
 const interrupt = process.argv.includes('--interrupt');
 const burst = process.argv.includes('--burst');
 const outage = Number(process.argv.find(arg => arg.startsWith('--outage='))?.split('=')[1] ?? 0);
+const epoch = multiThread ? multiThreadEpoch : 0;
+const start = (epoch+300+outage*60)*1000;
 assert.ok(outage === 0 || (stream && [30,360,1440].includes(outage)));
 assert.ok(!upgrade || outage);
 assert.ok(!interrupt || outage);
@@ -27,6 +37,7 @@ class Clock {
   arrivals = [];
   now = 0;
   requests = 0;
+  windowRequests = 0;
   last = -Infinity;
   pace = new GlobalPace(schedule.globalGapMs,true);
   capacity = new CapacityWindow(schedule.globalGapMs);
@@ -34,19 +45,49 @@ class Clock {
   order = new RequestOrder(true, () => this.now, 10 * 60_000);
   accounts = new Map();
   ready = new Map();
+  responses = [];
+  waiting = [];
+  scheduled = false;
 
-  submit(account, priority, run) {
+  submit(account, priority, run, queued=this.now) {
     if (!this.accounts.has(account)) this.accounts.set(account,new AccountPace(schedule.accountGapMs));
     const item = { ...Promise.withResolvers(), account, priority, run, probe:false,
+      queued,
       ready: Math.max(this.ready.get(account) ?? 0, this.accounts.get(account).readyAt) };
     this.queue.add(item);
-    if (this.queue.size === 1) setImmediate(()=>this.tick());
+    this.scheduleTick();
     return item.promise;
   }
 
+  at(at, complete) {
+    this.responses.push({at,complete});
+    this.responses.sort((a,b)=>b.at-a.at);
+    this.scheduleTick();
+  }
+
+  sleep(ms) {
+    return new Promise(resolve=>this.at(this.now+ms,resolve));
+  }
+
+  scheduleTick() {
+    if (this.scheduled) return;
+    this.scheduled = true;
+    setImmediate(() => {
+      this.scheduled = false;
+      this.tick();
+    });
+  }
+
   tick() {
-    this.now = Math.max(this.now,this.pace.nextAt(this.now),Math.min(...Array.from(this.queue,t=>t.ready)));
+    const dispatch = Math.max(this.now,this.pace.nextAt(this.now),Math.min(...Array.from(this.queue,t=>t.ready)));
+    const response = this.responses.at(-1);
+    this.now = Math.min(dispatch, response?.at ?? Infinity);
     while (this.arrivals.length && this.arrivals.at(-1).at <= this.now) this.arrivals.pop().deliver();
+    if (response && response.at <= dispatch) {
+      this.responses.pop().complete();
+      if (this.queue.size || this.responses.length) this.scheduleTick();
+      return;
+    }
     const job = this.order.take(this.queue,t=>t.ready <= this.now);
     assert.ok(this.now - this.last >= schedule.globalGapMs);
     assert.ok(this.now >= (this.ready.get(job.account) ?? 0));
@@ -58,8 +99,16 @@ class Clock {
     this.capacity.started(this.now);
     this.ready.set(job.account,this.now+schedule.accountGapMs);
     this.requests++;
-    Promise.resolve().then(job.run).then(job.resolve,job.reject);
-    if (this.queue.size) setImmediate(()=>this.tick());
+    if (multiThread) {
+      if (this.now < multiThreadDuration) this.windowRequests++;
+      this.waiting.push(this.now-job.queued);
+      // Queue delay follows the real pacing/order policies. Only the wire delay
+      // is synthetic. Other accounts continue sending while this one awaits I/O.
+      const delay = this.requests % 19 ? 80 + this.requests * 71 % 340 : 2200;
+      const respond = complete => this.at(this.now+delay,complete);
+      Promise.resolve().then(job.run).then(value=>respond(()=>job.resolve(value)), error=>respond(()=>job.reject(error)));
+    } else Promise.resolve().then(job.run).then(job.resolve,job.reject);
+    if (this.queue.size) this.scheduleTick();
   }
 }
 
@@ -79,7 +128,7 @@ function reader(account,sources,clock,stats) {
   const byId = new Map(), cursors=new Map(), expected=new Map(), written=new Map();
   const chats=sources.map(s=>s.entity);
   let lastDiscussionId=null, lastHistoryChat=null, interrupted=false;
-  const fresh=new Map(), regular=new Set();
+  const fresh=new Map(), regular=new Set(), olderPosts=new Set();
   let wave=0;
   const updates=createDiscussionUpdates();
   const changedDiscussions=updates.changed;
@@ -101,8 +150,7 @@ function reader(account,sources,clock,stats) {
     cursors.set(utils.getPeerId(s.entity)+':0',s.discussion ? 9 : 99);
     if (!stream) issue(s,0);
     else {
-      // Start at a stored checkpoint. Publish one burst per source over
-      // thirty minutes, independently of reader speed and request ordering.
+      // Publish at predetermined times, independently of reader speed.
       const backlog = outage ? (s.count === 640 ? 640 : outage >= 360 ? s.count : Math.ceil(s.count/4)) : 0;
       s.count=1+backlog;
       s.before=s.count;
@@ -113,39 +161,64 @@ function reader(account,sources,clock,stats) {
       if (s.discussion) s.state.cursor=100;
       else cursors.set(utils.getPeerId(s.entity)+':0',100);
       const i=Number(s.entity.id)-1000;
-      const at = burst ? 0 : (i * 977 % 1800) * 1000;
-      clock.arrivals.push({at,deliver(){
-        s.count += 1 + i%7;
+      const traffic = multiThread ? multiThreadTraffic(s,i,burst) : [{at:burst ? 0 : (i * 977 % 1800) * 1000,count:1+i%7}];
+      s.dates=[];
+      for (const {at,count,post} of traffic) clock.arrivals.push({at,deliver(){
+        const first=s.count;
+        s.count += count;
         const hinted=!silent && i%2===0;
-        if(s.discussion && hinted) changedDiscussions.add(utils.getPeerId(s.entity));
-        s.arrivedAt=Date.now();
-        for(let j=s.before;j<s.count;j++) {
+        if(s.discussion && hinted && (!multiThread || post)) changedDiscussions.add(utils.getPeerId(s.entity));
+        for(let j=first;j<s.count;j++) {
+          s.dates[j]=multiThread ? start+at : Date.now();
+          if (s.fixture && !post) {
+            s.fixture.ordinary.add(j);
+            continue;
+          }
+          if(s.fixture) s.fixture.posts[j]=post;
           const key=utils.getPeerId(s.group)+':'+s.idAt(j);
           expected.set(key,at);
           if (s.discussion) {
             fresh.set(key,hinted);
+            if (post && post!==9) olderPosts.add(key);
           } else regular.add(key);
         }
       }});
     }
   }
+  const queue=new RequestQueue(128);
+  const signal=new AbortController().signal;
+  const scheduleRead=(kind,run) => {
+    if (!multiThread) return clock.submit(account,kind,run);
+    const queued=clock.now;
+    return queue.enqueue('read',signal,()=>clock.submit(account,kind,run,queued),kind);
+  };
+  async function refreshMemberships() {
+    // Simulate the competing once-a-minute membership poll on this account.
+    while (clock.now+60000<multiThreadDuration) {
+      await clock.sleep(60000);
+      await scheduleRead('maintenance',()=>{ stats.membershipRequests++; });
+    }
+  }
   const client={
     withDispatchCheck(check,fn,kind) {
-      return clock.submit(account,kind,()=>{check();return fn();});
+      return scheduleRead(kind,()=>{check();return fn();});
     },
     async invoke(rpc) {
       if (rpc instanceof Api.messages.GetDialogs) {
         const dialogs=sources.map(s=>new Api.Dialog({peer:utils.getPeer(s.entity),
           topMessage:s.discussion?9:s.idAt(s.count-1),readInboxMaxId:0,unreadCount:0}));
-        const messages=stream && withHeads ? sources.filter(s=>s.discussion).map(s=>new Api.Message({
+        const messages=barePosts ? sources.filter(s=>s.discussion).map(s=>new Api.Message({
+          id:9,peerId:utils.getPeer(s.entity),date:multiThreadEpoch,post:true,message:'post',
+        })) : stream && withHeads ? sources.filter(s=>s.discussion).map(s=>s.fixture?.dialogPost() ?? new Api.Message({
           id:9, peerId:utils.getPeer(s.entity), date:1, post:true, message:'post',
           replies:new Api.MessageReplies({comments:true, channelId:s.group.id, replies:s.count, maxId:s.idAt(s.count-1)}),
         })) : [];
         return new Api.messages.Dialogs({chats,dialogs,messages,users:[]});
       }
       if (rpc instanceof Api.messages.GetDiscussionMessage) {
-        const {entity,group,root}=byId.get(utils.getPeerId(rpc.peer));
-        assert.equal(rpc.msgId,9);
+        const {entity,group,fixture,root:single}=byId.get(utils.getPeerId(rpc.peer));
+        if (!fixture) assert.equal(rpc.msgId,9);
+        const root=fixture ? fixture.lookup(rpc.msgId,'getDiscussionMessage') : single;
         return new Api.messages.DiscussionMessage({messages:[root],chats:[entity,group],users:[],unreadCount:0});
       }
       assert.ok(rpc instanceof Api.channels.GetFullChannel);
@@ -156,17 +229,22 @@ function reader(account,sources,clock,stats) {
       const s=byId.get(utils.getPeerId(peer));
       if(q.replyTo) {
         assert.equal(utils.getPeerId(peer),utils.getPeerId(s.entity));
-        assert.equal(q.replyTo,9);
+        if(s.fixture) s.fixture.lookup(q.replyTo,'getReplies');
+        else assert.equal(q.replyTo,9);
       }
+      if(q.ids && s.fixture) return q.ids.map(id=>s.fixture.byRoot.get(id));
       if(q.ids) {assert.deepEqual(q.ids,[5]);return [s.root];}
       const rows=[];
       for(let i=q.reverse?0:s.count-1; i>=0 && i<s.count && rows.length<q.limit; i+=q.reverse?1:-1) {
         const id=s.idAt(i);
         if(id<=q.minId || id>=q.maxId || id>=q.offsetId) continue;
-        const date=stream && i>=s.before ? Math.floor(s.arrivedAt/1000) :
-          stream && outage && i ? 300+Math.floor((outage*60-1)*(i-1)/Math.max(1,s.before-2)) : 100+Math.floor(i/4);
+        const post=s.fixture?.ordinary.has(i) ? undefined : s.fixture?.postAt(i);
+        if (s.fixture && q.replyTo && q.replyTo!==post) continue;
+        const root=s.fixture ? s.fixture.roots.get(post)?.id : 5;
+        const date=stream && i>=s.before ? Math.floor(s.dates[i]/1000) :
+          stream && outage && i ? epoch+300+Math.floor((outage*60-1)*(i-1)/Math.max(1,s.before-2)) : epoch+100+Math.floor(i/4);
         rows.push(new Api.Message({peerId:s.peerId,id,date,message:String(id),
-          ...(s.discussion && {replyTo:new Api.MessageReplyHeader({replyToMsgId:5})})}));
+          ...(s.discussion && root && {replyTo:new Api.MessageReplyHeader({replyToMsgId:root})})}));
       }
       return rows;
     },
@@ -182,10 +260,11 @@ function reader(account,sources,clock,stats) {
   };
   const hints=new Map();
   const emptyActivity={checks:0,requests:0,comments:0,empty:0};
-  if (outage && !upgrade) for (const s of sources.filter(s=>s.discussion)) {
+  if ((multiThread || outage) && !upgrade) for (const s of sources.filter(s=>s.discussion)) {
     const channelId=utils.getPeerId(s.entity);
-    hints.set(channelId,{channelId,groupId:utils.getPeerId(s.group),cursor:100,checkedAt:300000,nextAt:540000,
-      comments:0,requests:2,roots:[],day:emptyActivity,week:emptyActivity,hours:Array(24).fill(0)});
+    const checkedAt=epoch*1000+(multiThread && !outage ? 0 : 300000);
+    hints.set(channelId,{channelId,groupId:utils.getPeerId(s.group),cursor:100,checkedAt,nextAt:checkedAt+240000,
+      comments:0,requests:2,roots:s.fixture?.previous ?? [],day:emptyActivity,week:emptyActivity,hours:Array(24).fill(0)});
   }
   const discussionStore={
     async loadHints(){return structuredClone(hints);},
@@ -194,6 +273,11 @@ function reader(account,sources,clock,stats) {
         .map(s=>[utils.getPeerId(s.entity),utils.getPeerId(s.group)]) : []);
     },
     async saveHints(_, rows){
+      if (multiThread) for (const row of rows) {
+        if (row.checkedAt >= start+multiThreadDuration) continue;
+        stats.checks.push(row.durationMs);
+        stats.checkRequests+=row.requests;
+      }
       for (const row of rows) hints.set(row.channelId,{roots:[],...row,day:emptyActivity,week:emptyActivity,hours:Array(24).fill(0)});
     },
     async open(key){return structuredClone(byId.get(key.groupId).state);},
@@ -221,6 +305,11 @@ function reader(account,sources,clock,stats) {
     const s=byId.get(id);
     assert.equal(!!origin,s.discussion);
     if(origin) assert.equal(origin.channelId,utils.getPeerId(s.entity));
+    if (s.fixture) {
+      const index=(m.id-100)/(s.idAt(1)-100);
+      assert.equal(Number(origin.postId),s.fixture.postAt(index),'wrong discussion post');
+      if (index>=s.before) assert.equal(m.date*1000,start+expected.get(key),'wrong publication date');
+    }
     assert.ok(expected.has(key),'unexpected '+key);
     if((!stream || interrupt) && !interrupted && m.id===106 && s.discussion){
       interrupted=true;
@@ -241,15 +330,19 @@ function reader(account,sources,clock,stats) {
       issue(s,before);
     }
   };
-  return async()=>{
+  async function collect(){
     let read=scan();
     let retry=false;
-    for(let pass=0;pass<80;pass++){
+    // A quiet reader can wake every 15 s throughout all 52 minutes.
+    const passes=multiThread ? Math.ceil(multiThreadDuration/15000)+120 : 80;
+    for(let pass=0;pass<passes;pass++){
       if (pass) {
         const gap = health.hasBacklog || changedDiscussions.size ? unreadSchedule.minimumSweepGapMs : unreadSchedule.sweepMs;
         const due = Math.min(health.discussions.nextCheckMs() ?? Infinity,read.nextDelay() ?? Infinity);
         const retryMs = Math.ceil(unreadSchedule.retryMs * (1 + unreadSchedule.retryJitter));
-        clock.ready.set(account,clock.now+(retry ? retryMs : Math.min(gap,Math.max(15000,due))));
+        const delay=retry ? retryMs : Math.min(gap,Math.max(15000,due));
+        if (multiThread) await clock.sleep(delay);
+        else clock.ready.set(account,clock.now+delay);
         retry=false;
       }
       try {
@@ -266,7 +359,7 @@ function reader(account,sources,clock,stats) {
         // a write during the resumed sweep and let the same reader retry.
         if (!stream) read=scan();
       }
-      if (stream && (clock.now<1800000 || written.size!==expected.size)) continue;
+      if (stream && (clock.now<(multiThread ? multiThreadDuration : 1800000) || written.size!==expected.size)) continue;
       if(!stream && pass===0) {
         wave=1;
         changedDiscussions.add(utils.getPeerId(active.entity));
@@ -281,6 +374,7 @@ function reader(account,sources,clock,stats) {
         assert.equal(written.size,expected.size);
         if (!stream) assert.equal(wave,2);
         for (const key of regular) stats.messageDelay.push(written.get(key)-expected.get(key));
+        for (const key of olderPosts) stats.older.push(written.get(key)-expected.get(key));
         for(const [key,hinted] of fresh) {
           (hinted?stats.activeDelay:stats.lastCommentDelay).push(written.get(key)-expected.get(key));
         }
@@ -288,27 +382,39 @@ function reader(account,sources,clock,stats) {
         return;
       }
     }
-    assert.fail('recovery stalled on '+account);
-  };
+    assert.fail('recovery stalled on '+account+' at '+clock.now+' ms; missing '+(expected.size-written.size)+' keys');
+  }
+  return multiThread ? () => Promise.all([collect(),refreshMemberships()]) : collect;
 }
 
 // Uneven distribution of discussions across readers. Exercise contiguous
 // windows and deleted IDs in the same sweep, without live sessions or peers.
 const uneven = [[84,53],[32,16],[39,19],[34,18],[33,17],[90,55],[89,55],
   [81,54],[82,53],[76,59],[79,57],[38,20],[37,18]];
-for(const [sessions,total,profile] of [[13,794,uneven],[13,750],[13,1200],[20,1500],[30,3000],[50,5000]]) {
+const runs = multiThread ? [[13,795,multiThreadReaders]] : [[13,794,uneven],[13,750],[13,1200],[20,1500],[30,3000],[50,5000]];
+for(const [sessions,total,profile] of runs) {
   if (stream && !profile) continue;
   const clock=new Clock();
   const time=Date.now;
   const monotonic=performance.now;
-  // Synthetic posts start at Unix second 1. Keep the clock in the same epoch.
-  Date.now=()=>300000+outage*60000+clock.now;
+  // Every relative delay is measured from the simulated restart.
+  Date.now=()=>start+clock.now;
   const stats={backlog:[],messageDelay:[],expected:0,messages:0,comments:0,oldComments:0,replays:0,interrupted:0,lastCommentDelay:[],activeDelay:[]};
   const buckets=Array.from({length:sessions},()=>[]);
   if (profile) {
-    let index=0;
-    for (const [n,[size,feeds]] of profile.entries()) {
-      for (let i=0;i<size;i++) buckets[n].push(source(index++,i<feeds,i%3===0?2:1));
+    if (multiThread) Object.assign(stats,{checks:[],checkRequests:0,membershipRequests:0,older:[],multi:0,single:0,invalid:{getReplies:0,getDiscussionMessage:0}});
+    let index=0, discussion=0;
+    for (const [n,[size,feeds,multi]] of profile.entries()) {
+      for (let i=0;i<size;i++) {
+        const s=source(index++,i<feeds,i%3===0?2:1);
+        // Permute the inventory so active threads do not always get the first slots.
+        if (multiThread && s.discussion) s.fixture=multiThreadDiscussion(s,discussion++,i*29%feeds<multi,stats);
+        buckets[n].push(s);
+      }
+    }
+    if (multiThread) {
+      assert.equal(discussion,465);
+      assert.equal(stats.multi,109);
     }
   } else for(let i=0;i<total;i++) buckets[Math.floor(i*sessions/total)].push(source(i));
   assert.equal(buckets.reduce((sum,rows)=>sum+rows.length,0),total);
@@ -323,22 +429,41 @@ for(const [sessions,total,profile] of [[13,794,uneven],[13,750],[13,1200],[20,15
   assert.equal(clock.arrivals.length,0);
   assert.equal(stats.interrupted,stream && !interrupt ? 0 : sessions);
   assert.equal(stats.messages+stats.comments,stats.expected);
-  const {lastCommentDelay,activeDelay,messageDelay,backlog,...totals}=stats;
+  if (multiThread) {
+    const oldest=Math.min(...buckets.flat().flatMap(s=>s.fixture?.previous.map(root=>root.postDate) ?? []));
+    const end=Math.floor((start+clock.now)/1000);
+    assert.ok(CommentWindow.open(oldest,end),'fixture expired before the last sweep');
+    stats.oldestPostHoursAtEnd=+((end-oldest)/3600).toFixed(2);
+  }
+  const {lastCommentDelay,activeDelay,messageDelay,backlog,checks,older,...totals}=stats;
   const distribution = values => {
     values.sort((a,b)=>a-b);
     const seconds = p => Math.round(values[Math.ceil(p*values.length)-1]/1000);
-    return {n:values.length,p50:seconds(.5),p90:seconds(.9),p95:seconds(.95),max:seconds(1)};
+    return {n:values.length,p50:seconds(.5),p90:seconds(.9),p95:seconds(.95),p99:seconds(.99),max:seconds(1)};
   };
   const samples=[...activeDelay,...lastCommentDelay];
   console.log(JSON.stringify({sessions,total,stream,withHeads,silent,outage,upgrade,interrupt,burst,...totals,requests:clock.requests,
     ...(outage && {backlogSinceRestart:distribution(backlog)}),
+    ...(multiThread && {profile:'multi-thread',barePosts,windowMinutes:multiThreadDuration/60000,windowRequests:clock.windowRequests,
+      requestsPerMinute:+(clock.windowRequests*60000/multiThreadDuration).toFixed(2),
+      olderPosts:distribution(older),checkSeconds:distribution(checks),
+      waitSeconds:distribution(clock.waiting),requestsPerCheck:+(stats.checkRequests/checks.length).toFixed(2),
+      deliveredWithin30m:samples.filter(ms=>ms<=1800000).length,
+      olderWithin30m:older.filter(ms=>ms<=1800000).length}),
     deliveredWithin5m:samples.filter(ms=>ms<=300000).length,
     commentsPollAndHints:distribution([...activeDelay,...lastCommentDelay]),
     hints:distribution(activeDelay),poll:distribution(lastCommentDelay),messagePoll:distribution(messageDelay),
     virtualSeconds:Math.round(clock.now/1000),elapsedMs:Math.round(performance.now()-started)}));
   if (stream) {
     assert.equal(samples.length+stats.oldComments,stats.comments);
-    assert.ok(samples.length && samples.every(ms=>ms>=0 && ms<=300000),
+    if (multiThread) {
+      assert.equal(samples.length,1314,'unexpected fresh comment count');
+      assert.equal(older.length,931,'unexpected number of comments under older posts');
+      if (withHeads || barePosts) assert.equal(stats.invalid.getReplies+stats.invalid.getDiscussionMessage,0,
+        'top posts without a discussion should not cause speculative thread reads');
+      assert.ok(checks.length && stats.membershipRequests);
+      assert.ok(samples.every(ms=>ms>=0 && ms<=1800000),'missed the thirty-minute deadline');
+    } else assert.ok(samples.length && samples.every(ms=>ms>=0 && ms<=300000),
       'at least one stream comment missed the five-minute deadline');
   }
 }

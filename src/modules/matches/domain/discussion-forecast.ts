@@ -14,6 +14,25 @@ export class DiscussionForecast {
   #restartUntil = 0;
   readonly #missed = new Map<string, number>();
 
+  multiple(ids: Iterable<string>) {
+    const result = new Set<string>();
+    for (const id of ids) {
+      const recent = this.#seen.get(id);
+      const known = this.#history.get(id);
+      const previous = known && (!recent || known.groupId === recent.groupId) ? known.roots : [];
+      let first: number | undefined;
+      for (const root of [...previous, ...(recent?.roots ?? [])]) {
+        if (!CommentWindow.open(root.postDate)) continue;
+        if (first !== undefined && root.postId !== first) {
+          result.add(id);
+          break;
+        }
+        first = root.postId;
+      }
+    }
+    return result;
+  }
+
   async load(store: DiscussionStore | undefined, userId: string) {
     const now = Date.now();
     if (!userId || !store?.loadHints || now < this.#reloadAt) return;
@@ -99,8 +118,14 @@ export class DiscussionForecast {
   }
 
   record(row: DiscussionCheck) {
+    // Two distinct recent publications are enough to avoid single-thread
+    // sampling. An empty poll must not erase them before the next DB refresh.
+    const old = this.#seen.get(row.channelId);
+    const previous = old?.groupId === row.groupId ? old.roots : undefined;
+    const byPost = new Map([...(previous ?? []), ...(row.roots ?? [])].map(root => [root.postId, root]));
+    const roots = [...byPost.values()].sort((a,b) => b.postDate - a.postDate).slice(0,2);
     this.#seen.delete(row.channelId);
-    this.#seen.set(row.channelId, row);
+    this.#seen.set(row.channelId, { ...row, roots });
     if (this.#seen.size > 1024) this.#seen.delete(this.#seen.keys().next().value!);
     this.#pending.push(row);
   }

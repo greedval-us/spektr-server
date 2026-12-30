@@ -97,6 +97,17 @@ export async function scanDiscussionFeed(options) {
         options.onCheckpoint?.(previous.groupId, previous.cursor);
         return false;
       }
+      // A short page of ordinary chat has no candidate comment. Defer the
+      // costly link proof, but keep the durable cursor and the original TTL.
+      // Re-read the overlap when a reply appears or the probe expires.
+      if (options.onSampled && rows.length < PAGE_SIZE && previous.expires > Date.now() &&
+          rows.every(row => row.id <= previous.cursor ||
+            (row instanceof Api.Message && !row.replyTo && !row.fwdFrom && !row.post))) {
+        options.onCacheHit?.();
+        options.onSampled(previous.groupId, previous.cursor, rows.at(-1)?.id ?? previous.cursor);
+        options.onRecentGroup?.(0);
+        return false;
+      }
       if (rows.length) {
         firstPage = rows;
         options.sweep?.links.delete(id);

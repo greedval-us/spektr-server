@@ -9,6 +9,7 @@ import { createTelegramErrorRecorder } from '../src/modules/sessions/infrastruct
 import { createSessionErrorReader } from '../src/modules/sessions/infrastructure/postgres/session-errors.js';
 import { tagPeerFailure, rpcPeer } from '../src/telegram/rpc-peer.ts';
 import { AccessRegistry } from '../src/modules/monitoring/access-registry.ts';
+import { planDiscussionBalance } from '../src/modules/targets/infrastructure/postgres/discussion-balance.ts';
 import { DeferredReplies } from '../src/modules/matches/infrastructure/postgres/deferred-replies.ts';
 import { CommentSamples } from '../src/modules/monitoring/collection-metrics.ts';
 import { PostgresSources } from '../src/modules/monitoring/postgres.ts';
@@ -189,6 +190,57 @@ test('transfer validates live candidate and revision; original positions stay bo
   assert.equal((await pool.query('SELECT account FROM telegram_join_targets')).rows[0].account,'second');
   assert.equal((await list('archived'))[0].reason,'reassigned');
   assert.deepEqual(await rows('telegram_history_cursors'),positions);
+});
+
+test('040 suggests the least loaded eligible participant and rechecks before explicit transfer',db,async t=>{
+  const {pool,memberships,scan,age,rows}=await fixture(t);
+  const third={accountName:'third',userId:'13'};
+  await pool.query("INSERT INTO telegram_accounts(account,telegram_user_id) VALUES ('third',13)");
+  await scan([]); await age(); await scan([]);
+  await memberships.replace('second','12',[chat]);
+  await memberships.replace('third','13',[chat]);
+  const loads = {first:90,second:80,third:10};
+  const registry=new AccessRegistry(pool,()=>[old,other,third],()=>{},s=>loads[s.accountName]);
+  const list=async()=> (await registry.list('replacement','',0)).unavailableGroups;
+  const before=await rows('telegram_join_targets');
+  const [proposal]=await list();
+  assert.equal(proposal.replacementAccount,'third');
+  loads.third=null;
+  await assert.rejects(registry.control({...old,chatId,action:'reassign',revision:proposal.revision}),{code:'ABORTED'});
+  assert.equal((await list())[0].replacementAccount,'second');
+  await pool.query("INSERT INTO telegram_unread_waits VALUES (12,now()+interval '1 minute')");
+  assert.deepEqual(await list(),[]);
+  assert.deepEqual(await rows('telegram_join_targets'),before);
+});
+
+test('040 read-only review requires two active memberships, matching discussions and fresh destination evidence',db,async t=>{
+  const {pool,memberships,rows}=await fixture(t);
+  for (const session of [old,other]) {
+    await memberships.replace(session.accountName,session.userId,[{...chat,kind:'channel'}]);
+  }
+  await pool.query("UPDATE telegram_memberships SET monitoring_started_at=now()-interval '1 hour' WHERE account='first'");
+  await pool.query(`INSERT INTO telegram_discussion_hints
+    (telegram_user_id,channel_id,group_id,position_id,checked_at,next_at,requests,comments,roots,activity,duration_ms)
+    VALUES (11,$1,-555,1,now()-interval '20 min',now(),3,1,'[]','[]',18000),
+           (12,$1,-555,1,now()-interval '1 min',now(),1,0,'[]','[]',3000)`,[chatId]);
+  const before=await rows('telegram_join_targets');
+  // A successful check from an earlier membership cannot confirm the new one.
+  assert.deepEqual(await planDiscussionBalance(pool),[]);
+  await pool.query("UPDATE telegram_memberships SET monitoring_started_at=now()-interval '1 hour' WHERE account='second'");
+  const [candidate]=await planDiscussionBalance(pool);
+  assert.equal(candidate.owner,'first');
+  assert.equal(candidate.candidate,'second');
+  assert.equal(candidate.ownerSweepSeconds,18);
+  assert.equal(candidate.candidateSweepSeconds,3);
+  assert.deepEqual(await rows('telegram_join_targets'),before);
+  await pool.query('UPDATE telegram_discussion_hints SET group_id=-556 WHERE telegram_user_id=12');
+  assert.deepEqual(await planDiscussionBalance(pool),[]);
+  await pool.query('UPDATE telegram_discussion_hints SET group_id=-555 WHERE telegram_user_id=12');
+  await pool.query("INSERT INTO telegram_source_modes(account,telegram_user_id,chat_id,mode) VALUES ('second',12,$1,'messages')",[chatId]);
+  assert.deepEqual(await planDiscussionBalance(pool),[]);
+  await pool.query("UPDATE telegram_source_modes SET mode='all'");
+  await pool.query("UPDATE telegram_membership_snapshots SET synced_at=now()-interval '2 min' WHERE account='second'");
+  assert.deepEqual(await planDiscussionBalance(pool),[]);
 });
 
 test('a pending approval takes precedence over the old access observation',db,async t=>{

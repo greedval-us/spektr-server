@@ -7,12 +7,41 @@ import { transaction } from '../src/db/pool.js';
 import { dialogRange, historyKey } from '../src/modules/matches/domain/history-position.ts';
 import { createHistoryStore } from '../src/modules/matches/infrastructure/postgres/history-store.ts';
 import { createDiscussionStore } from '../src/modules/matches/infrastructure/postgres/discussion-store.js';
-import { BacklogTrend, measureCollection } from '../src/modules/monitoring/collection-metrics.ts';
+import { BacklogTrend, CollectionMetrics, measureCollection } from '../src/modules/monitoring/collection-metrics.ts';
+import { publicationWindow } from '../src/modules/monitoring/comment-delivery.ts';
 
 const userId = '9007199254740993';
 const key = { userId, channelId: '-1000000000101', groupId: '-1000000000500' };
 const thread = { ...key, postId: 87 };
 const start = 1700000000;
+
+test('040 publication window clips to process start, counts old threads and accepts late arrivals', {
+  skip: !process.env.TEST_DATABASE_URL,
+}, async t => {
+  const pool = await upgradePool(t);
+  await migrate(pool);
+  await transaction(pool,async db => {
+    const { rows: [{ now }] } = await db.query('SELECT now() AS now');
+    const read = async minutes => (await publicationWindow(db, new Date(now.getTime()-minutes*60000)))(new Map());
+    await db.query(`INSERT INTO captured_messages(account,chat_id,message_id,body,sent_at,first_detected_at,message_details)
+      SELECT 'reader',-42,n,'sample',now()-age*interval '1 minute',now()-age*interval '1 minute'+lag*interval '1 millisecond',
+        jsonb_build_object('discussion',jsonb_build_object('channelId','-42','postId',post))
+      FROM (VALUES (1,90,1800000,1),(2,30,300000,2),(3,75,1800001,1),(4,91,5000,3),(5,29,1,4),
+         (6,61,-1,5),(7,65,300001,6)) v(n,age,lag,post)`);
+    const warming = await read(15);
+    assert.deepEqual([warming.count,warming.partial,warming.fromAt],[0,true,'']);
+    const part = await read(45);
+    assert.deepEqual([part.count,part.partial,part.onTime],[1,true,1]);
+    const all = await read(100);
+    assert.deepEqual([all.count,all.partial,all.onTime,all.activeThreads,all.maximumMs],[4,false,3,3,1800001]);
+    assert.deepEqual(all.late5m,{unknown:3,waiting:0,unchecked:0});
+    assert.equal(all.late30m.unknown,1);
+    await db.query(`INSERT INTO captured_messages(account,chat_id,message_id,body,sent_at,first_detected_at,message_details)
+      VALUES ('reader',-42,8,'late',now()-interval '85 minutes',now(),'{"discussion":{"channelId":"-42","postId":1}}')`);
+    const later = await read(100);
+    assert.deepEqual([later.count,later.onTime,later.late30m.unknown,later.activeThreads],[5,3,2,3]);
+  });
+});
 
 async function installPreviousSchema(pool, before='056_') {
   const directory = new URL('../migrations/', import.meta.url);
@@ -205,6 +234,13 @@ test('035 to 036 preserves captures, gaps and retry positions and counts recent 
     [1801000, 1801000, 1801000]);
   assert.equal(stats.history.count,1);
   assert.deepEqual([stats.delayed5m,stats.delayed15m,stats.delayed30m],[3,2,1]);
+  assert.throws(() => new CollectionMetrics(pool,'bad'), /SPEKTR_METRICS_SINCE/);
+  const { rows: [{ cutoff }] } = await pool.query('SELECT first_detected_at AS cutoff FROM captured_messages WHERE message_id=1');
+  const current = await new CollectionMetrics(pool,cutoff.toISOString()).read();
+  assert.deepEqual([current.comments5m.count,current.comments.count,current.comments24h.count],[2,2,2]);
+  assert.deepEqual([current.measuredComments,current.freshComments.count,current.freshComments.maximumMs],[2,1,3000]);
+  assert.deepEqual([current.delayed5m,current.history],[0,null]);
+  assert.deepEqual(await snapshot(),before);
 });
 
 async function seedPositions(pool) {

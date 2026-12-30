@@ -452,6 +452,28 @@ message CollectionPerformance {
   optional uint32 measured_comments = 33;
   optional DiscussionCoverage discussion_coverage = 34;
   optional FreshCommentLatency fresh_comments = 35;
+  optional CommentDelivery comment_delivery = 36;
+}
+
+// By publication time, 90 to 30 minutes ago, clipped at process start.
+// Counts include later detections up to the sample time, irrespective of post age.
+message CommentDelivery {
+  uint32 count = 1;
+  uint32 on_time = 2;
+  uint32 active_threads = 3;
+  double maximum_ms = 4;
+  bool partial = 5;
+  string from_at = 6;
+  string until_at = 7;
+  DelayEvidence late5m = 8;
+  DelayEvidence late30m = 9;
+}
+
+// Disjoint observations during the entire deadline, scoped to the detecting session.
+message DelayEvidence {
+  uint32 waiting = 1;
+  uint32 unchecked = 2;
+  uint32 unknown = 3;
 }
 
 // All saved comments both sent and first detected within the last hour.
@@ -506,6 +528,10 @@ message DiscussionCoverage {
   optional uint32 capacity = 27;
   optional uint32 at_risk = 28;
   repeated string risks = 29;
+  optional double average_response_ms = 30;
+  optional double average_check_interval_ms = 31;
+  optional double maximum_check_interval_ms = 32;
+  optional uint32 unchecked1800s = 33;
 }
 
 message MonitorPage {

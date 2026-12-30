@@ -59,15 +59,19 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
       }
       const rows = await store.list(search.trim(), offset);
       const metrics = await store.metrics?.().catch(() => undefined);
-      const { samples, ...summary } = metrics ?? {};
+      const { samples, delivery, ...summary } = metrics ?? {};
       let incomplete = 0, pending = 0, exhausted = 0, delayed = 0, errors = 0;
       const sources = [];
       const enabled = hasRules();
       const connections = new Set<SessionHealth>();
+      const sessions = new Map<string,SessionHealth>();
       for (const [index, row] of rows.entries()) {
         const archived = row.accessStatus === 'archived';
         const health = archived ? undefined : monitor.healthFor(row.accountName, row.userId);
-        if (enabled && health) connections.add(health);
+        if (enabled && health) {
+          connections.add(health);
+          sessions.set(row.userId, health);
+        }
         const reading = row.paused || row.mode === 'off' ? 'paused' : !health ? 'offline' : !enabled ? 'no_rules' :
           health.waiting ? 'waiting' : health.stalled ? 'stale' : health.reading(row.chatId);
         const unavailable = ['membership_missing', 'detached', 'awaiting_approval'].includes(row.accessStatus);
@@ -107,6 +111,7 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
       const performance = offset === 0 && !search && metrics ? {
         ...summary, ...(resources && { deliveryWidth: resources.deliveryWidth }),
         ...(coverage && { discussionCoverage: coverage }),
+        ...(delivery && { commentDelivery: delivery(sessions) }),
         ...(resources?.cpuPercent !== undefined && { cpuPercent: resources.cpuPercent }),
       } : undefined;
       return { ...(registry && {accessRegistry:true}), ...(performance && { performance }), ...await revisions?.(), ...(writes && { writes: writes.snapshot() }),
