@@ -222,6 +222,8 @@ message SessionInfo {
   optional uint32 scheduler_usage_percent = 35;
   optional CollectionLatency request_wait = 36;
   optional uint32 next_assignment_seconds = 37;
+  optional uint32 local_queue_p90_ms = 38;
+  optional uint32 scheduler_spare_percent = 39;
 }
 
 message RpcActivity {
@@ -236,6 +238,11 @@ message RpcActivity {
   // Current local pacing, independent of the global queue and the wait deadline.
   optional uint32 account_gap_ms = 9;
   optional bool recovering = 10;
+  // Successful history/reply RPC pages since connection, counted before fan-out.
+  optional uint32 page_reads = 11;
+  optional uint32 empty_pages = 12;
+  optional uint32 repeated_pages = 13;
+  optional uint32 cache_hits = 14;
 }
 
 // Per verified connection. Priorities are sampled at dispatch.
@@ -429,6 +436,76 @@ message CollectionPerformance {
   optional uint32 before_join_replies = 20;
   optional uint32 membership_missing_replies = 21;
   optional uint32 unavailable_messages = 22;
+  optional CollectionLatency comments5m = 23;
+  optional CollectionLatency comments24h = 24;
+  // Distinct channels by last observed comment latency in the past hour.
+  optional uint32 delayed5m = 25;
+  optional uint32 delayed15m = 26;
+  optional uint32 delayed30m = 27;
+  // Change in overdue active retries and boundary holds over five minutes.
+  optional sint32 backlog_delta = 28;
+  optional uint32 recovery_seconds = 29;
+  optional uint32 cpu_percent = 30;
+  optional uint32 delivery_width = 31;
+  // Detected in the last hour, including catch-up. Exclude invalid negative latencies.
+  optional uint32 on_time_comments = 32;
+  optional uint32 measured_comments = 33;
+  optional DiscussionCoverage discussion_coverage = 34;
+  optional FreshCommentLatency fresh_comments = 35;
+}
+
+// All saved comments both sent and first detected within the last hour.
+// Excludes invalid negative latencies. Omitted when there are no observations.
+message FreshCommentLatency {
+  uint32 count = 1;
+  double p95_ms = 2;
+  double p99_ms = 3;
+  double maximum_ms = 4;
+  string sampled_at = 5;
+  uint32 on_time = 6;
+}
+
+// Enabled discussions in the latest dialog index of each active connection.
+// Check age starts at discovery until the first successful check of the head.
+// Counters, notifications and RPC timing cover up to one hour per connection.
+message DiscussionCoverage {
+  uint32 total = 1;
+  uint32 without_counters = 2;
+  uint32 without_notifications = 3;
+  // Cumulative thresholds. A 15 minute delay contributes to all four.
+  uint32 unchecked3m = 4;
+  uint32 unchecked5m = 5;
+  uint32 unchecked10m = 6;
+  uint32 unchecked15m = 7;
+  uint32 checks = 8;
+  uint32 discussion_requests = 9;
+  optional double requests_per_check = 10;
+  // Cache and scheduler totals include all workloads. A queued request
+  // waited at least one millisecond before dispatch.
+  uint32 cache_hits = 11;
+  uint32 requests = 12;
+  uint32 queued_requests = 13;
+  double average_queue_ms = 14;
+  // Time with at least one pending dispatch, weighted by connection time.
+  double queue_busy_percent = 15;
+  // Shortest connection observation window in this report.
+  uint32 observed_seconds = 16;
+  // Strict age thresholds in seconds. The 038 minute fields stay inclusive.
+  optional uint32 unchecked180s = 17;
+  optional uint32 unchecked210s = 18;
+  optional uint32 unchecked240s = 19;
+  optional uint32 unchecked300s = 20;
+  optional uint32 oldest_unchecked_seconds = 21;
+  // Actual RPC starts across all workloads, and logical discussion reads.
+  optional uint32 requests5m = 22;
+  optional uint32 checks5m = 23;
+  optional uint32 discussion_requests5m = 24;
+  optional uint32 fresh_checks5m = 25;
+  // Estimates, absent while there is insufficient evidence.
+  optional uint32 sweep_seconds = 26;
+  optional uint32 capacity = 27;
+  optional uint32 at_risk = 28;
+  repeated string risks = 29;
 }
 
 message MonitorPage {

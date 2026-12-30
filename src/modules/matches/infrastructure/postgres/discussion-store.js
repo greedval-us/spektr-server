@@ -1,12 +1,14 @@
 // @ts-check
 /** @typedef {{cursor:number, started_at:Date, rotation_offset:number, recent_floor:number, recent_top:number, recent_before:number, recent_gaps: import('../../ports/history.ts').Gap[]}} CursorRow */
 import { commitCursor } from './cursor-commit.ts';
+import { discussionHints } from './discussion-hints.ts';
 import { failure } from '../../../../errors.js';
 
 /** @param {import('pg').Pool} pool @returns {import('../../ports/history.ts').DiscussionStore} */
 export function createDiscussionStore(pool) {
   const fields = 'cursor, started_at, rotation_offset, recent_floor, recent_top, recent_before, recent_gaps';
   return {
+    ...discussionHints(pool),
     async open({ userId, channelId, groupId }, startedAt) {
       const key = [userId, channelId, groupId];
       /** @type {{rows: CursorRow[]}} */

@@ -1,8 +1,63 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { RequestOrder } from '../src/telegram/request-priority.ts';
+import { DiscussionForecast } from '../src/modules/matches/domain/discussion-forecast.ts';
 import { DiscussionProgress } from '../src/modules/matches/domain/discussion-progress.ts';
 import { JoinCandidates } from '../src/modules/targets/domain/join-candidates.ts';
+
+test('039 restart shares expire and protect sustained recovery', () => {
+  let now = 0;
+  const order = new RequestOrder(true, () => now, 600000);
+  const startup = { fresh:65, messages:20, recovery:5, live:5, retry:2, background:1, maintenance:1, join:1 };
+  const waiting = new Set(Object.keys(startup).map(priority => ({ priority, probe:false })));
+  function cycle() {
+    const counts = {};
+    for (let i=0; i<100; i++) {
+      const task = order.take(waiting, () => true);
+      counts[task.priority] = (counts[task.priority] ?? 0) + 1;
+      waiting.add(task);
+    }
+    return counts;
+  }
+  assert.deepEqual(cycle(), startup);
+  now = 120000;
+  assert.equal(cycle().recovery, 12);
+  now = 900001;
+  assert.equal(cycle().fresh, 30);
+});
+
+test('038 restored activity prioritizes first visits without overriding new deadlines', async t => {
+  let now = 900000;
+  t.mock.method(Date, 'now', () => now);
+  const forecast = new DiscussionForecast();
+  const hint = comments => {
+    const activity = { checks:1, requests:3, comments, empty:Number(!comments) };
+    return { checkedAt:100000, nextAt:340000, groupId:'g', day:activity, week:activity, roots:[], hours:[] };
+  };
+  let saved;
+  const store = { loadHints:async () => new Map([['quiet',hint(0)],['busy',hint(30)]]),
+    saveHints:async (user, rows) => { saved = [user, rows]; } };
+  await forecast.load(store, 'reader');
+  assert.equal(forecast.restarting, true);
+  assert.deepEqual(forecast.route('busy', 42), { groupId:'g', postId:42 });
+  assert.equal(forecast.target('busy','other'), undefined);
+  assert.equal(forecast.target('busy','g'), 30000);
+  assert.deepEqual(forecast.order(['quiet','busy'], ['other']), ['busy','quiet','other']);
+  const row = { channelId:'busy', groupId:'g', checkedAt:now, nextAt:now+30000 };
+  forecast.record(row);
+  assert.deepEqual(forecast.order(['quiet','busy'], []), ['quiet']);
+  await forecast.flush(store, 'reader');
+  assert.deepEqual(saved, ['reader',[row]]);
+  now += 900001;
+  assert.equal(forecast.restarting, false);
+  assert.equal(forecast.route('quiet', 42).groupId, 'g');
+  forecast.discard('quiet');
+  assert.equal(forecast.route('quiet', 42), undefined);
+  now += 900000;
+  assert.equal(forecast.route('busy', 42), undefined);
+  forecast.record({...row,checkedAt:now});
+  assert.deepEqual(forecast.route('busy',42),{groupId:'g',postId:42});
+});
 
 test('steady contention reserves slots for fresh, regular, recovery and retry work',()=>{
   const order = new RequestOrder(true);
@@ -14,6 +69,45 @@ test('steady contention reserves slots for fresh, regular, recovery and retry wo
     waiting.add(item);
   }
   assert.deepEqual(counts,{live:42,background:33,recovery:12,retry:13});
+});
+
+test('dialog discovery borrows only idle join slots and never delays an eligible join', () => {
+  for (const ready of [true, false]) {
+    const order = new RequestOrder(true);
+    const counts = { fresh: 0, maintenance: 0, join: 0 };
+    const waiting = new Set(Object.keys(counts).map(priority => ({ priority, probe: false })));
+    for (let i = 0; i < 100; i++) {
+      const item = order.take(waiting, task => ready || task.priority !== 'join');
+      counts[item.priority]++;
+      waiting.add(item);
+    }
+    assert.equal(counts.join, ready ? 2 : 0);
+    assert.equal(counts.maintenance, ready ? 5 : 7);
+  }
+});
+
+test('037 sustained fresh work can borrow slots for one cycle while recovery ages', () => {
+  let now = 0;
+  const order = new RequestOrder(true, () => now);
+  const lanes = ['live','fresh','messages','recovery','retry','background','maintenance','join'];
+  const waiting = new Set(lanes.map(priority => ({ priority, probe: false })));
+  function cycle() {
+    const counts = Object.fromEntries(lanes.map(key => [key, 0]));
+    for (let i=0; i<100; i++) {
+      const task = order.take(waiting, () => true);
+      counts[task.priority]++;
+      waiting.add(task);
+      now += 300;
+    }
+    return counts;
+  }
+  const base = cycle();
+  assert.equal(base.fresh, 30);
+  assert.deepEqual(cycle(), base);
+  const urgent = { live:10, fresh:45, messages:25, recovery:7, retry:5, background:3, maintenance:3, join:2 };
+  assert.deepEqual(cycle(), urgent);
+  assert.deepEqual(cycle(), urgent);
+  assert.deepEqual(cycle(), base);
 });
 
 test('actual progress distinguishes a stalled cursor from a pending rotation',()=>{

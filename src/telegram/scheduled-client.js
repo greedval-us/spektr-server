@@ -11,6 +11,8 @@ export class ScheduledTelegramClient extends TelegramClient {
   scheduleRequest;
   /** @type {(() => void) | undefined} */
   onSharedRead;
+  /** @type {import('./types.ts').TelegramConnection['onPageRead']} */
+  onPageRead;
   #reads = new PendingReads(() => this.onSharedRead?.());
   /** @type {AsyncLocalStorage<import('./pending-reads.ts').ReadContext>} */
   #context = new AsyncLocalStorage();
@@ -42,7 +44,12 @@ export class ScheduledTelegramClient extends TelegramClient {
     /** @param {AbortSignal} signal */
     const send = async signal => {
       try {
-        return await super.invoke(request, dcId, { ...options, ...telegramRpc, abortSignal: signal, timeout });
+        const value = await super.invoke(request, dcId, { ...options, ...telegramRpc, abortSignal: signal, timeout });
+        if (key && (request.className === 'messages.GetHistory' || request.className === 'messages.GetReplies') &&
+            value && typeof value === 'object' && 'messages' in value && Array.isArray(value.messages)) {
+          this.onPageRead?.(key, value.messages);
+        }
+        return value;
       } catch (error) {
         tagPeerFailure(this, request, error);
         throw error;

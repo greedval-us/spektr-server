@@ -6,7 +6,7 @@ export interface QueueOperations {
   onMembershipsChanged?(): Promise<void>;
   processRemoval(): Promise<boolean>;
   reconcileShared(online: Session[]): Promise<boolean>;
-  reserve(): Promise<JoinWork | null>;
+  reserve(preferApproval: boolean): Promise<JoinWork | null>;
   join(work: JoinWork): Promise<unknown>;
 }
 
@@ -17,6 +17,7 @@ const order = ['removal', 'shared', 'join'] as const;
 export class QueueScheduler {
   readonly #tasks: QueueOperations;
   #first = 0;
+  #preferApproval = true;
 
   constructor(tasks: QueueOperations) {
     this.#tasks = tasks;
@@ -47,8 +48,11 @@ export class QueueScheduler {
   };
 
   async #processJoin(): Promise<boolean> {
-    const work = await this.#tasks.reserve();
+    const work = await this.#tasks.reserve(this.#preferApproval);
     if (!work) return false;
+    // An old import and overdue approvals must both advance. Only the
+    // applicant's read-only check consumes an approval turn.
+    this.#preferApproval = !(work.readOnly && work.previousAccount === work.accountName);
     try {
       await this.#tasks.join(work);
     } catch (error) {

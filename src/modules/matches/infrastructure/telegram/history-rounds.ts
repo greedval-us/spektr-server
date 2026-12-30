@@ -8,6 +8,8 @@ import type { unreadDialogs } from './unread-dialogs.js';
 
 type Dialogs = Awaited<ReturnType<typeof unreadDialogs>>;
 type RoundOptions = {
+  early?: HistoryTask[];
+  drain?: boolean;
   visitors: Visitor[];
   rotation: DiscussionRotation;
   available(chat: HistoryTask): boolean;
@@ -42,7 +44,8 @@ export async function readInRounds(dialogs: Dialogs, options: RoundOptions) {
     else if (task.discussion && (rotation.urgent.has(idOf(task)) || rotation.recent.includes(idOf(task)))) recent.push(task);
     else background.push(task);
   }
-  const jumps = [...manual, ...recent];
+  const jumps = [...manual, ...(options.early ?? []), ...recent];
+  const early = new Set(options.early);
   let pending: (HistoryTask | RoundOptions['replay'])[] = [...jumps, options.replay, ...background];
   // A handful of busy discussions can spend the entire thread budget.
   // Keep the first priority jump, then serve the actual rotation head.
@@ -77,14 +80,15 @@ export async function readInRounds(dialogs: Dialogs, options: RoundOptions) {
         await chat(checkpoint);
         continue;
       }
-      if (chat.discussion && !rotation.takePage(idOf(chat))) continue;
+      if (chat.discussion && !early.has(chat) && !rotation.takePage(idOf(chat))) continue;
       if (!available(chat)) {
         if (chat.discussion) rotation.postpone();
         continue;
       }
       if (firstRound && !chat.discussion) lastHistory = idOf(chat);
       try {
-        next.push(...await readPage(chat));
+        const more = await readPage(chat);
+        if (!early.has(chat) || (firstRound && options.drain)) next.push(...more);
       } catch (error) {
         const classified = safeError(error);
         if (classified.code === 'RESOURCE_EXHAUSTED') throw classified;

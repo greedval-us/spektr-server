@@ -8,7 +8,22 @@ import { SweepBudget } from '../src/modules/matches/domain/sweep-budget.ts';
 import { AssignmentPlan } from '../src/modules/targets/domain/assignment-plan.ts';
 import { SessionHealth } from '../src/modules/sessions/domain/session-health.ts';
 import { readInRounds } from '../src/modules/matches/infrastructure/telegram/history-rounds.ts';
+import { DiscussionChecks } from '../src/modules/matches/infrastructure/telegram/discussion-checks.ts';
+import { IdleChecks } from '../src/modules/matches/domain/idle-checks.ts';
 import { Api, utils } from 'teleproto';
+
+test('038 a recovery pass samples one fresh page without expanding its request budget', () => {
+  const budget = new SweepBudget();
+  budget.prioritizeFirstPass();
+  assert.equal(budget.recentLimit(),1);
+  assert.equal(budget.recentLimit(true),1);
+  for (let i=0; i<96; i++) {
+    assert.equal(budget.available(true), true);
+    budget.request(true);
+  }
+  assert.equal(budget.available(true), false);
+  assert.equal(budget.available(false), true);
+});
 
 test('repeated short bursts speed up polling, inactivity backs off and a version change cancels it', () => {
   let now = 0;
@@ -26,6 +41,45 @@ test('repeated short bursts speed up polling, inactivity backs off and a version
   assert.equal(cadence.skip('feed', 'changed'), false);
   cadence.complete('feed', 0, 'changed');
   assert.equal(cadence.delay(), 300_000);
+});
+
+test('037 renewed capacity shortens quiet waits without extending an existing deadline', () => {
+  let now = 0;
+  const cadence = new DiscussionCadence(() => now);
+  cadence.complete('quiet', 0, 'same');
+  now = 300000;
+  cadence.complete('quiet', 0, 'same');
+  assert.equal(cadence.delay(), 600000);
+  now += 180000;
+  cadence.shortenQuietWaits();
+  assert.equal(cadence.delay(), 60000);
+  now += 60000;
+  assert.deepEqual(cadence.due(), ['quiet']);
+  cadence.complete('quiet', 0, 'same', true);
+  assert.equal(cadence.delay(), 240000);
+  cadence.complete('busy', 100, 'new', true);
+  assert.equal(cadence.delay(), 15000);
+});
+
+test('a late poll can borrow fresh turns during a slow sweep without increasing the request budget', () => {
+  let clock = 0;
+  const cadence = new DiscussionCadence(() => clock);
+  const budget = new SweepBudget();
+  budget.limitRecovery();
+  cadence.complete('feed', 0);
+  for (const [seconds, count] of [[0,8],[60,16],[180,24],[900,24]]) {
+    clock = (300 + seconds) * 1000;
+    budget.prioritizeFresh(cadence.overdueSeconds());
+    while (budget.canRefresh) budget.request(true, true);
+    assert.equal(budget.requests, count);
+  }
+  assert.equal(budget.recentLimit(true), 1);
+  for (let i = 0; i < 72; i++) {
+    assert.equal(budget.available(true), true);
+    budget.request(true);
+  }
+  assert.equal(budget.available(true), false);
+  assert.equal(budget.requests, 96);
 });
 
 test('a deadline and a recovering head get turns during a push storm, with repeat checks in one sweep', () => {
@@ -46,6 +100,56 @@ test('a deadline and a recovering head get turns during a push storm, with repea
   assert.equal(progress.nextCheckMs(), 3000);
   now += 3000;
   assert.equal(next(), 'busy');
+});
+
+test('036 skips redundant timed polls while first visits wait, reserving extra slots for new signals', t => {
+  let now=100000;
+  t.mock.method(Date,'now',()=>now);
+  const checks=new DiscussionChecks(), progress=new DiscussionProgress();
+  const budget=new SweepBudget();
+  budget.limitRecovery();
+  const signals=new Set();
+  const dialogs={pending:[],discussions:new Map(['first','timer','unseen'].map(id=>[id,{id}])),versions:new Map()};
+  checks.prepare(dialogs,new Set(),progress,new IdleChecks([]));
+  checks.complete('timer','group',1);
+  checks.started('timer');
+  now+=310000;
+  const sweep=checks.sweep(progress);
+  const cold=checks.refreshes(sweep,budget,signals,[],['first']);
+  assert.equal(cold(),undefined);
+  checks.started('unseen');
+  const warm=checks.refreshes(sweep,budget,signals,[],['first']);
+  assert.equal(warm().id,'timer');
+  checks.refreshed('timer',1);
+  now+=310000;
+  assert.equal(warm(),undefined);
+  for(let i=0;i<8;i++) budget.request(true,true);
+  signals.add('first');
+  assert.equal(warm().id,'first');
+  assert.equal(budget.canPoll,false);
+  assert.equal(budget.canRefresh,true);
+});
+
+test('a long first sweep releases overdue timers after 15 minutes within the ordinary poll budget', t => {
+  let now = 100000;
+  t.mock.method(Date, 'now', () => now);
+  const checks = new DiscussionChecks(), progress = new DiscussionProgress();
+  const budget = new SweepBudget();
+  budget.limitRecovery();
+  const dialogs = { pending: [], discussions: new Map(['first', 'timer', 'unseen'].map(id => [id, { id }])), versions: new Map() };
+  checks.prepare(dialogs, new Set(), progress, new IdleChecks([]));
+  const next = checks.refreshes(checks.sweep(progress), budget, new Set(), [], ['first']);
+  checks.started('timer');
+  checks.complete('timer', 'group', 1);
+  checks.visited('timer');
+  now += 899999;
+  assert.equal(next(), undefined);
+  now++;
+  assert.equal(next()?.id, 'timer');
+  checks.refreshed('timer', 1);
+  for (let i = 0; i < 8; i++) budget.request(true, true);
+  now += 310000;
+  assert.equal(next(), undefined);
 });
 
 test('under pressure repeat checks leave first visits in rotation and cannot move its cursor', () => {

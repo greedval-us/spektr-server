@@ -51,7 +51,7 @@ export function createTargetService({ pool, monitor, planning, assignmentProbes,
     ...(onMembershipsChanged && { onMembershipsChanged }),
     processRemoval: () => processTargetRemoval(pool, monitor),
     reconcileShared: online => reconcileSharedChat(pool, monitor, online, sharedChatIds, sharedChatRetryMs),
-    reserve: () => reserveNextTarget(pool, directory.online, directory.ready, assignmentProbes, planning),
+    reserve: preferApproval => reserveNextTarget(pool, directory.online, directory.ready, assignmentProbes, planning, preferApproval),
     join,
   });
   return { ...commands, ...createTargetQueries(repository), addBatch: batch.run, join, processNext: scheduler.processNext };

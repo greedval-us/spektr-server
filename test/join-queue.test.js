@@ -969,6 +969,65 @@ databaseTest('a paced newcomer keeps its quota and a newly synced identity can j
   assert.deepEqual(submissions,[['new','first_new'],['later','second_new']]);
 });
 
+databaseTest('overdue approvals alternate with older imports and do not consume a recovery permit', async pool => {
+  let spare = 12;
+  const { online, service, submissions } = fixture(pool, {
+    joinAttemptIntervalSeconds: 4500,
+    planning: {
+      workload: () => ({ pressure: 'critical', warming: false, suspended: false, stalled: 0, fresh: 0, delay: 0,
+        schedulerSparePercent: spare, queueMs: 16000, localQueueP90Ms: 1200 }),
+      publish() {},
+    },
+  });
+  online.set('applicant', '1');
+  online.set('reader', '2');
+  const queue = service();
+  await pool.query(`INSERT INTO telegram_accounts(account,telegram_user_id,accepts_joins)
+    VALUES ('applicant',1,false),('reader',2,true);
+    INSERT INTO telegram_join_targets(target_kind,target_value,account,chat_id,status,next_join_at) VALUES
+      ('username','older_import',NULL,NULL,'pending',now()-interval '1 day'),
+      ('username','next_import',NULL,NULL,'pending',now()-interval '1 hour'),
+      ('username','check_first','applicant',-41,'awaiting_approval',now()-interval '2 minutes'),
+      ('username','check_second','applicant',-42,'awaiting_approval',now()-interval '1 minute')`);
+  assert.equal(await queue.processNext(), true);
+  assert.equal((await pool.query('SELECT count(*) FROM telegram_admission_clock')).rows[0].count, '0');
+  assert.equal((await pool.query("SELECT next_join_at > now() AS checked FROM telegram_join_targets WHERE chat_id=-41")).rows[0].checked, true);
+  assert.equal(await queue.processNext(), true);
+  assert.deepEqual(submissions, [['reader', 'older_import']]);
+  assert.equal((await pool.query('SELECT count(*) FROM telegram_admission_clock')).rows[0].count, '1');
+  spare = 1;
+  assert.equal(await queue.processNext(), true);
+  assert.equal(await queue.processNext(), false);
+  assert.deepEqual(submissions, [['reader', 'older_import']]);
+  assert.equal((await pool.query(`SELECT count(*) FROM telegram_join_targets
+    WHERE status='awaiting_approval' AND account='applicant' AND next_join_at>now()`)).rows[0].count, '2');
+});
+
+databaseTest('039 deadline risk leaves new targets due, checks approvals, and resumes when there is room', async pool => {
+  const { reserveNextTarget } = await import('../src/modules/targets/infrastructure/postgres/join-queue.ts');
+  const sessions = [{ accountName: 'reader', userId: '1' }];
+  await pool.query(`INSERT INTO telegram_accounts(account,telegram_user_id,accepts_joins) VALUES ('reader',1,true);
+    INSERT INTO telegram_join_targets(target_kind,target_value,account,chat_id,status,next_join_at) VALUES
+    ('username','unassigned',NULL,NULL,'pending',now()-interval '1 day'),
+    ('username','approval','reader',-41,'awaiting_approval',now()-interval '1 minute')`);
+  let atRisk = 1, capacity = 11, allocation;
+  const reserve = () => reserveNextTarget(pool, () => sessions, () => true, undefined, {
+    workload: () => ({ requests: 90, messages: 0, delay: 0, suspended: false, pressure: 'normal',
+      monitoredChannels: 10, capacity, atRisk, sweepSeconds: 200, requestsPerFreshCheck: 2 }),
+    publish: (name, user, plan) => { allocation = plan; },
+  });
+  assert.equal((await reserve()).readOnly, true);
+  assert.equal(allocation.reason, 'deadline_risk');
+  atRisk = 0;
+  assert.equal(await reserve(), null); // The application still consumes the last slot.
+  assert.equal((await pool.query(`SELECT count(*)::int AS n FROM telegram_join_targets
+    WHERE status='pending' AND account IS NULL AND next_join_at<now()`)).rows[0].n, 1);
+  capacity = 12;
+  assert.equal((await reserve()).accountName, 'reader');
+  assert.deepEqual([allocation.reason, allocation.planned], ['', 1]);
+  assert.equal((await pool.query('SELECT count(*)::int AS n FROM telegram_admission_clock')).rows[0].n, 0);
+});
+
 databaseTest('critical traffic reserves only one global lease and prefers a healthy light reader', async pool => {
   const { reserveNextTarget } = await import('../src/modules/targets/infrastructure/postgres/join-queue.ts');
   const sessions = ['old','light','warm'].map((accountName,i)=>({accountName,userId:String(i+1)}));

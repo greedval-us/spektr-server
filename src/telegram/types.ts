@@ -11,6 +11,7 @@ export type ScheduleRequest = <T>(send: (signal: AbortSignal) => Promise<T>, can
   method: string, checkDispatch?: () => void, priority?: PrioritySource) => Promise<T>;
 export type TelegramConnection = TelegramClient & {
   onSharedRead?: (() => void) | undefined;
+  onPageRead?: ((key: string, rows: Api.TypeMessage[]) => void) | undefined;
   scheduleRequest?: ScheduleRequest | undefined;
   withDispatchCheck?<T>(check: () => void, run: () => T, priority?: PrioritySource, signal?: AbortSignal): T;
 };

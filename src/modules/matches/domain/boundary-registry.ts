@@ -30,6 +30,8 @@ export class BoundaryRegistry {
     return [...this.#rows.values()].filter(row => row.retryAt <= now).sort((a,b) => a.retryAt - b.retryAt);
   }
 
+  has(source: string) { return this.#rows.has(source); }
+
   nextDelay() {
     let next = Infinity;
     const now = this.#now();
@@ -58,7 +60,9 @@ export class BoundaryRegistry {
       retry: !!previous && previous.retryAt <= now,
       upper: sampled ? 0 : previous?.upper ?? 0,
       paused,
-      sampledTop: sampled ? paused?.upper : undefined,
+      // Recheck even an unchanged head on the second and subsequent
+      // deadlines: a previously empty sample may have been transient.
+      sampledTop: sampled && (paused || previous.attempt === 1) ? previous.upper : undefined,
       rememberSample: async (upper: number) => {
         if (sampled && paused && upper !== paused.upper) await this.#save({ ...paused, upper }, paused);
       },

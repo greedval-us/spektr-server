@@ -110,6 +110,32 @@ test('session usage counts a promoted shared read once at dispatch and isolates 
   assert.equal(activity().usage.interactive, 1);
 });
 
+test('036 counts physical history pages once, keeping edits, repeats and empty reads visible', async t => {
+  let client;
+  t.mock.method(TelegramClient.prototype, 'connect', async function () {
+    client = this;
+    Object.defineProperty(this, 'connected', { value: true });
+  });
+  t.mock.method(TelegramClient.prototype, 'getMe', async () => new Api.User({ id: 77n }));
+  let page = [{id:2}];
+  t.mock.method(TelegramClient.prototype,'invoke',async () => ({messages:page}));
+  const monitor = createTelegramMonitor({ ...monitorOptions, shouldRead: () => false,
+    unreadWaits: { remaining: async () => 0 }, requestSchedule: { globalGapMs: 0, accountGapMs: 0 } });
+  t.after(() => monitor.stop());
+  await monitor.connect({ name:'reader', session:fakeSession(1) });
+  const read = () => client.invoke(new Api.messages.GetHistory({peer:new Api.InputPeerSelf(),limit:50,hash:0n}));
+  await Promise.all([read(), read()]);
+  await read();
+  page = [{id:2,editDate:42}];
+  assert.equal((await read()).messages[0].editDate,42);
+  page = [];
+  await read();
+  const {rpc} = monitor.healthFor('reader');
+  rpc.cacheHit();
+  const {pageReads,emptyPages,repeatedPages,cacheHits,usage} = rpc.summary();
+  assert.deepEqual([pageReads,emptyPages,repeatedPages,cacheHits,usage.sharedReads],[4,1,1,1,1]);
+});
+
 test('a Telegram wait stops other requests for the same account and survives reconnect', async t => {
   const clients = new Map();
   t.mock.method(TelegramClient.prototype, 'connect', async function () {

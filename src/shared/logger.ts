@@ -31,6 +31,8 @@ const catalog = {
   'telegram.wait.failed': ['warn', 'Не удалось сохранить паузу Telegram. Повторим запись при следующем запросе.'],
   'telegram.limit.failed': ['warn', 'Не удалось сохранить ограничение Telegram. Сервер повторит запись при следующем запросе.'],
   'telegram.discussion.seek.unresolved': ['warn', 'Discussion boundary deferred for {account}', 'boundary'],
+  'telegram.discussion.hints.load': ['warn', 'Не удалось загрузить статистику обсуждений. Обход продолжится по текущим данным.'],
+  'telegram.discussion.hints.save': ['warn', 'Не удалось сохранить статистику обсуждений. Позиции чтения сохраняются отдельно.'],
   'telegram.unread.wait.failed': ['warn', 'Не удалось сохранить срок паузы Telegram для чтения.'],
   'telegram.unread.scan.failed': ['warn', 'Не удалось завершить проверку непрочитанных сообщений для {account}.', 'scan'],
 } as const satisfies Record<string, Definition>;

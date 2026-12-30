@@ -120,6 +120,7 @@ test('legacy 337 + 70 markers get a single bounded review without duplicate or p
     const marker = { chatId: '-45', messageId: 408, parentId: 90, rootId: 51 };
     await queue.enqueue('7',marker);
     const [original] = await queue.due('7');
+    assert.equal(original.rootId, marker.rootId);
     await queue.recordLimit('7',original,{ stage: 'message', result: 'limited', rpc: 'FLOOD_WAIT_120' });
     const [limited] = (await sources.deferred(identity,407)).items;
     assert.equal(limited.attempts,0);

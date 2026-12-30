@@ -1,4 +1,4 @@
-import { admission, GlobalAdmission } from './capacity-policy.ts';
+import { admission, discussionBudget, GlobalAdmission, joinPause } from './capacity-policy.ts';
 
 export type Workload = {
   pressure?: 'normal'|'elevated'|'high'|'critical';
@@ -6,9 +6,22 @@ export type Workload = {
   fresh?: number;
   warming?: boolean;
   queueMs?: number;
+  localQueueP90Ms?: number;
+  schedulerSparePercent?: number;
+  recovering?: boolean;
+  slowing?: boolean;
   rpcMs?: number;
   deferred?: number;
   discussions?: number;
+  monitoredChannels?: number;
+  capacity?: number;
+  sweepSeconds?: number;
+  requestsPerFreshCheck?: number;
+  accountGapMs?: number;
+  atRisk?: number;
+  overdue300s?: number;
+  requests5m?: number;
+  freshChecks5m?: number;
   requests: number;
   messages: number;
   delay: number;
@@ -37,7 +50,7 @@ function score(row: Capacity) {
   return 25 * groups / 80 + 25 * discussions / 50 +
     20 * (work?.requests ?? 0) / 1200 + 15 * (work?.messages ?? 0) / 5000 +
     10 * Math.min(1, (work?.delay ?? 0) / 900) + 5 * waiting / 10 +
-    10 * Math.min(1, (work?.fresh ?? 0) / 180) + 10 * Math.min(1, (work?.queueMs ?? 0) / 5000) +
+    10 * Math.min(1, (work?.fresh ?? 0) / 180) + 10 * Math.min(1, (work?.localQueueP90Ms ?? work?.queueMs ?? 0) / 5000) +
     10 * Math.min(1, work?.stalled ?? 0) + 15 * Math.min(1, deferredShare) +
     10 * Math.min(1, (work?.rpcMs ?? 0) / 2000);
 }
@@ -53,38 +66,44 @@ export class AssignmentPlan {
   constructor(rows: Capacity[], demand: Demand) {
     const global = new GlobalAdmission(demand);
     const oldestSeconds = Math.min(demand.oldestSeconds, demand.secondsSinceAssignment ?? Infinity);
-    const ranked = rows.map(row => ({ row, load: score(row) })).sort((a,b) => a.load - b.load);
-    this.ordered = ranked.filter(x => !x.row.paced).map(x => x.row.accountName);
+    const ranked = rows.map(row => {
+      const { slots, utilization } = discussionBudget(row);
+      return { row, slots, load: score(row) + 10 * utilization };
+    }).sort((a,b) => a.load - b.load);
+    this.ordered = ranked.filter(x => !x.row.paced && !joinPause(x.row.workload)).map(x => x.row.accountName);
     const open = ranked.filter(x => !admission(x.row));
     const permit = !open.length && !global.wait ? ranked.find(x => global.eligible(x.row,x.load)) : undefined;
     this.limited = !!permit;
     const pool = permit ? [permit] : open;
     const pending = permit ? 1 : demand.pending;
     const step = 25 / 80;
-    let remaining = pending;
+    // Each account contributes to balancing only until its estimated five-
+    // minute budget is filled. Redistribute unused shares without a per-job loop.
+    const events = pool.flatMap(({ load, slots }) => [
+      { level: load, delta: 1 }, { level: load + step * Math.min(slots, pending), delta: -1 },
+    ]).sort((a, b) => a.level - b.level);
+    let remaining = pending, active = 0;
     let level = pool[0]?.load ?? 0;
-    for (let i = 1; i < pool.length; i++) {
-      const next = pool[i]!.load;
-      const cost = (next - level) * i / step;
-      if (cost > remaining) {
-        level += remaining * step / i;
-        remaining = 0;
+    for (const event of events) {
+      const cost = (event.level - level) * active / step;
+      if (active && cost >= remaining) {
+        level += remaining * step / active;
         break;
       }
       remaining -= cost;
-      level = next;
+      level = event.level;
+      active += event.delta;
     }
-    if (pool.length) level += remaining * step / pool.length;
     let assigned = 0;
-    const shares = pool.map(({row,load}) => {
-      const target = Math.max(0, (level - load) / step);
+    const shares = pool.map(({row,load,slots}) => {
+      const target = Math.min(slots, Math.max(0, (level - load) / step));
       const planned = Math.floor(target);
       assigned += planned;
-      return { row, planned, fraction: target - planned };
+      return { row, planned, slots, fraction: target - planned };
     });
     shares.sort((a,b) => b.fraction - a.fraction);
-    const quotas = new Map(shares.map(({row,planned},i) =>
-      [row.accountName, planned + Number(i < pending - assigned)]));
+    const quotas = new Map(shares.map(({row,planned,slots},i) =>
+      [row.accountName, Math.min(slots, planned + Number(i < pending - assigned))]));
     for (const {row,load} of ranked) {
       const planned = quotas.get(row.accountName) ?? 0;
       // Allow nearby peers to absorb rounding and avoid idle slots. If no

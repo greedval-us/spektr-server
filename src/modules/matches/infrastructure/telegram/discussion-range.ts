@@ -4,15 +4,18 @@ import { probeBoundary } from '../../domain/boundary-probe.ts';
 import { CursorGuard } from '../../domain/cursor-guard.ts';
 import { BoundaryRegistry } from '../../domain/boundary-registry.ts';
 import type { DiscussionOptions } from './types.ts';
+import type { collectRecent } from './recent-discussion.ts';
 
 type Range = {
   peer: Api.TypeInputPeer; groupId: string; start: number; cursor: number;
   thread?: { id: number; date: number }; top?: number | undefined;
+  newest?: Awaited<ReturnType<typeof collectRecent>>;
+  firstPage?: Api.Message[] | undefined;
 };
 
 // Date lookups are hints. A failed lookup never turns an old page into progress.
 export async function readDiscussionRange(options: DiscussionOptions,
-  { peer, groupId, start, cursor, thread, top }: Range) {
+  { peer, groupId, start, cursor, thread, top, newest, firstPage }: Range) {
   const { client, request, budget, channel } = options;
   const channelId = utils.getPeerId(channel);
   const scope = (options.boundaries ?? new BoundaryRegistry('')).scope(
@@ -27,6 +30,25 @@ export async function readDiscussionRange(options: DiscussionOptions,
     return undefined;
   };
   if (scope.paused) return deferred(scope.paused);
+  const shared = options.sweep?.sharedPages?.get(groupId);
+  const group = options.sweep?.links.get(channelId)?.linked.group;
+  if (shared && !thread && !options.hinted && !scope.retry && options.localProgress &&
+      group && !group.left && !group.min && !group.noforwards && !group.bannedRights?.viewMessages &&
+      !channel.noforwards && shared.expires > performance.now() && cursor > 0 && cursor >= shared.after) {
+    const page = shared.page.filter(m => m.id > cursor);
+    if (page.length && page.length < limit && page.at(-1)!.id >= (top ?? 0)) {
+      guard.page(page, cursor);
+      options.onCacheHit?.();
+      return { page, after: cursor, resolve: scope.resolve };
+    }
+  }
+  // Only reuse this call's completed, guarded page when every ID from
+  // the durable cursor is accounted for. Never infer coverage from recent_top.
+  if (!thread && cursor && newest?.delivered && newest.page.length < limit &&
+      newest.delivered.cursor - cursor === newest.page.length) {
+    options.onCacheHit?.();
+    return { page: newest.page, after: cursor, resolve: scope.resolve, delivered: newest.delivered };
+  }
   const seek = (offsetDate: number, count: number) =>
     request(() => client.getMessages(peer, { ...topic, offsetDate, limit: count }), method);
   const read = async (after: number) => {
@@ -40,7 +62,12 @@ export async function readDiscussionRange(options: DiscussionOptions,
     const [prior] = await seek(start, 1);
     if (prior && !guard.rejection(prior, cursor)) after = prior.id;
   }
-  let page = await read(after);
+  let page;
+  if (firstPage && after === cursor && !thread && !scope.retry) {
+    guard.page(firstPage, 0);
+    page = firstPage.filter(m => m.id > after);
+    options.onCacheHit?.();
+  } else page = await read(after);
   if (page.length === limit && page.every(m => m.date < start)) {
     const last = page.at(-1)!.id;
     const window = await seek(start, 8);
@@ -56,7 +83,7 @@ export async function readDiscussionRange(options: DiscussionOptions,
     }
     page = await read(after);
   }
-  if (!page.length && scope.retry && top && after < top) {
+  if (!page.length && (!thread || scope.retry) && top && after < top) {
     return deferred(await scope.defer('empty_page',scope.upper));
   }
   // Resolve only after the caller has committed the corresponding writes and position.

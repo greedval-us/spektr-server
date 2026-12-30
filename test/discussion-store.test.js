@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
+import { Api, utils } from 'teleproto';
+import { discussionSchedule } from '../src/config/telegram.js';
+import { capturePressure } from '../src/config/database.js';
+import { WriteLoad } from '../src/modules/matches/application/write-load.ts';
+import { processGroupPage } from '../src/modules/matches/infrastructure/telegram/discussion-page.js';
 import { createMatchWriter } from '../src/modules/matches/infrastructure/postgres/messages.js';
 import { createDiscussionStore } from '../src/modules/matches/infrastructure/postgres/discussion-store.js';
 import { createPool, migrate, saveMatches } from '../src/db/index.js';
@@ -108,6 +113,40 @@ test('PostgreSQL persists discussion cursors and enriches previous captures', {
       await saveMatches(pool, { ...replay, messageId: '13' }, []);
       const legacy = await pool.query('SELECT message_details FROM captured_messages WHERE message_id = 13');
       assert.deepEqual(legacy.rows[0].message_details, { discussion });
+    });
+    await t.test('036 verified comments share commits and replay without gaps or duplicate evidence', async t => {
+      const peer = new Api.PeerChannel({channelId:500n});
+      const fromId = new Api.PeerChannel({channelId:101n});
+      const linked = {channelId:utils.getPeerId(fromId),groupId:utils.getPeerId(peer)};
+      const date = Math.floor(Date.now()/1000);
+      const root = new Api.Message({id:5,date,peerId:peer,fromId,message:'post',
+        fwdFrom:new Api.MessageFwdHeader({date,fromId,channelPost:9,savedFromPeer:fromId,savedFromMsgId:9})});
+      const page = Array.from({length:80},(_,i)=>new Api.Message({peerId:peer,id:i+10,date,message:'sample',
+        replyTo:new Api.MessageReplyHeader({replyToMsgId:5})}));
+      for (const localProgress of [false,true]) {
+        const account = localProgress ? 'window' : 'serial';
+        const load = new WriteLoad(capturePressure);
+        const write = createMatchWriter(pool,load);
+        const started = performance.now();
+        for (let pass=0;pass<2;pass++) {
+          const result = await processGroupPage({
+            localProgress, isActive:()=>true, request:fn=>fn(), client:{getMessages:async()=>[root]},
+            processMessage:(message,discussion)=>write({account,chatId:linked.groupId,messageId:String(message.id),
+              senderId:'8',sentAt:new Date(date*1000),text:message.message,details:{discussion}},
+            [{kind:'phrase',value:'sample',matchedText:'sample',priority:1,ruleId:'1'}]),
+          }, {page,peer,start:date,after:9,linked});
+          assert.equal(result.cursor,89);
+        }
+        const {batches,pendingRows,failedRows} = load.snapshot();
+        t.diagnostic(account+' batches='+batches+' elapsedMs='+Math.round(performance.now()-started));
+        assert.equal(batches,2*Math.ceil(80/(localProgress?discussionSchedule.localDeliveries:1)));
+        assert.deepEqual([pendingRows,failedRows],[0,0]);
+        const {rows} = await pool.query(`SELECT c.message_id::int AS id FROM captured_messages c
+          JOIN message_matches m ON m.captured_message_id=c.id
+          WHERE c.account=$1 AND c.message_details#>>'{discussion,channelId}'=$2 ORDER BY c.message_id`,
+        [account,linked.channelId]);
+        assert.deepEqual(rows.map(row=>row.id),page.map(message=>message.id));
+      }
     });
     await t.test('50 accounts and 5000 sources persist each message and comment once after full replay',async()=>{
       const write=createMatchWriter(pool);

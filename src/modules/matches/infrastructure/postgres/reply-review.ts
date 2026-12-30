@@ -23,7 +23,8 @@ export async function reviewOne(pool: Pool, userId: string, members: string[]) {
     UPDATE telegram_deferred_replies q SET revision=DEFAULT,safety_reviewed=true,retry_at=now()
     FROM candidate c WHERE q.telegram_user_id=$1 AND q.revision=c.revision
       AND q.chat_id=c.chat_id AND q.message_id=c.message_id
-    RETURNING q.chat_id::text AS "chatId",q.message_id AS "messageId",q.revision::text,q.attempts,q.edited,q.edit_pts AS "editPts"`,
+    RETURNING q.chat_id::text AS "chatId",q.message_id AS "messageId",q.revision::text,q.attempts,q.edited,
+      q.edit_pts AS "editPts", q.root_message_id AS "rootId"`,
     [userId,members]);
   return rows;
 }

@@ -62,7 +62,9 @@ export function createTelegramMonitor(options) {
         });
         health.rpc.pacing = schedule.pacing;
         health.rpc.pressure = schedule.pressure;
+        health.rpc.admission = schedule.admission;
         client.onSharedRead = () => health.rpc.sharedRead();
+        client.onPageRead = (key, rows) => health.rpc.pageRead(key, rows);
         client.scheduleRequest = async (send, cancelled, method, check, priority) => {
           const result = await health.rpc.track(method, dispatch => schedule(dispatch, cancelled, method, check, priority),
             send, () => currentPriority(priority));

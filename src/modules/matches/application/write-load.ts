@@ -8,6 +8,10 @@ export interface ReadPressure {
   wait(signal: AbortSignal): Promise<void>;
 }
 
+export interface LocalResources {
+  snapshot(remaining?: number): { cpuPercent?: number; deliveryWidth: number };
+}
+
 export class WriteLoad {
   readonly #rows: number;
   readonly #bytes: number;
@@ -29,6 +33,10 @@ export class WriteLoad {
   }
 
   get paused() { return this.#paused; }
+
+  get busy() {
+    return this.#paused || this.#pendingRows >= this.#rows / 2 || this.#pendingBytes >= this.#bytes / 2;
+  }
 
   admit(bytes: number) {
     this.#pendingRows++;
@@ -80,10 +88,12 @@ export class WriteLoad {
 export class CollectionPressure implements ReadPressure {
   readonly #captures: WriteLoad;
   readonly #replies: WriteLoad;
+  readonly resources?: LocalResources;
 
-  constructor(captures: WriteLoad, replies: WriteLoad) {
+  constructor(captures: WriteLoad, replies: WriteLoad, resources?: LocalResources) {
     this.#captures = captures;
     this.#replies = replies;
+    if (resources) this.resources = resources;
   }
 
   get paused() { return this.#captures.paused || this.#replies.paused; }

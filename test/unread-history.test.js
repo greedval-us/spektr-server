@@ -331,6 +331,31 @@ test('quiet forums keep their real check time and react to manual refresh, chang
   assert.equal(f.calls.filter(r => r instanceof Api.messages.GetDialogs).length, 8);
 });
 
+test('a complete two-page forum walk can back off, but an incomplete first page or a new version prevents it', async () => {
+  const chat = new Api.Channel({ id: 558n, accessHash: 9n, megagroup: true, forum: true, date: 1 });
+  const dialog = row(chat, 30, 30);
+  const idleChecks = new IdleChecks([60000]);
+  let checks = 0, incomplete = true;
+  const f = fixture({ scanOptions: { idleChecks }, rows: [dialog], chats: [chat], messages: [], intercept(request) {
+    if (!(request instanceof Api.messages.GetForumTopics)) return;
+    checks++;
+    const first = !request.offsetTopic;
+    const topic = new Api.ForumTopic({ id: first ? 3 : 4, date: 10, short: first && incomplete,
+      topMessage: 30, readInboxMaxId: 30, unreadCount: 0 });
+    return { count: 2, topics: [topic], orderByCreateDate: true };
+  } });
+  await f.scan(f.options);
+  assert.equal(checks, 2);
+  incomplete = false;
+  await f.scan(f.options);
+  assert.equal(checks, 4);
+  await f.scan(f.options);
+  assert.equal(checks, 4);
+  dialog.pts = 2;
+  await f.scan(f.options);
+  assert.equal(checks, 6);
+});
+
 test('short topic lists, live updates and pauses invalidate quiet forum checks', async () => {
   const chat = new Api.Channel({ id: 508n, accessHash: 9n, megagroup: true, forum: true, date: 1 });
   const id = utils.getPeerId(chat);
@@ -1276,6 +1301,159 @@ test('a light sweep with a large backlog expands rotation and a Telegram wait re
   checked.clear();
   await f.scan(f.options);
   assert.equal(checked.size,16);
+});
+
+test('a completed nonempty pair waits for its deadline unless a dialog changes or a hint arrives', async t => {
+  let now = 800_000;
+  t.mock.method(Date, 'now', () => now);
+  const feed = new Api.Channel({ id: 761n, accessHash: 9n, broadcast: true, hasLink: true, date: 1 });
+  const linked = new Api.Channel({ id: 762n, accessHash: 10n, megagroup: true, date: 1 });
+  const rows = [row(feed,30,30), row(linked,20,20)];
+  const changes = new Set();
+  let cursor = 19;
+  const health = new SessionHealth(900000);
+  const f = fixture({ rows, chats: [feed,linked], messages: [msg(linked,20,700)],
+    scanOptions: { health, changedDiscussions: changes, discussionStore: {
+      open: async () => ({ startedAt: 10, cursor }), advance: async row => { cursor = row.cursor; },
+    } },
+    intercept(request) {
+      if (request instanceof Api.channels.GetFullChannel) {
+        return { fullChat: { id: feed.id, linkedChatId: linked.id }, chats: [feed,linked] };
+      }
+    },
+  });
+  const reads = async () => {
+    await f.scan(f.options);
+    return f.calls.filter(r => r instanceof Api.messages.GetHistory).length;
+  };
+  assert.equal(await reads(), 1);
+  assert.equal(cursor, 20);
+  now += 60_000;
+  assert.equal(await reads(), 1);
+  now += 60_000;
+  assert.equal(await reads(), 2);
+  rows[1].pts = 42;
+  assert.equal(await reads(), 3);
+  changes.add(utils.getPeerId(feed));
+  assert.equal(await reads(), 4);
+});
+
+test('GetDialogs wakes an unchanged channel for its first unjoined comments without skipping intermediate IDs', async t => {
+  t.mock.method(Date, 'now', () => 800_000);
+  let observed = 800_000;
+  const health = new SessionHealth(900_000, () => observed);
+  const feed = new Api.Channel({ id: 781n, accessHash: 9n, broadcast: true, hasLink: true, date: 1 });
+  const linked = new Api.Channel({ id: 782n, accessHash: 10n, megagroup: true, left: true, date: 1 });
+  const fromId = utils.getPeer(feed);
+  const root = msg(linked, 5, 550, { fromId, fwdFrom: new Api.MessageFwdHeader({
+    fromId, channelPost: 11, savedFromPeer: fromId, savedFromMsgId: 11, date: 550,
+  }) });
+  const replies = new Api.MessageReplies({ comments: true, channelId: linked.id, replies: 0 });
+  const messages = [msg(feed, 11, 550, { post: true, replies })];
+  const updates = createDiscussionUpdates();
+  const { cursors, scanOptions } = durable();
+  cursors.set(utils.getPeerId(feed) + ':0', 11);
+  let cursor = 5;
+  const f = fixture({ rows: [row(feed, 11, 11)], chats: [feed], messages,
+    scanOptions: { ...scanOptions, health, changedDiscussions: updates.changed, observeDialogs: updates.observeDialogs,
+      discussionStore: {
+        open: async () => ({ startedAt: 500, cursor }), advance: async row => { cursor = row.cursor; },
+      } },
+    intercept(request) {
+      if (request instanceof Api.channels.GetFullChannel) {
+        return { fullChat: { id: feed.id, linkedChatId: linked.id }, chats: [feed, linked] };
+      }
+      if (request instanceof Api.channels.GetMessages) {
+        return new Api.messages.Messages({ messages: [root], chats: [feed, linked], users: [] });
+      }
+    },
+  });
+  await f.scan(f.options);
+  assert.equal(health.discussionCoverage().total, 1);
+  assert.equal(health.discussionCoverage().withoutCounters, 0);
+  observed += 300_000;
+  await f.scan(f.options);
+  assert.equal(health.discussionCoverage().checks, 1);
+  assert.equal(health.discussionCoverage().unchecked5m, 1);
+  assert.equal(f.calls.filter(r => r instanceof Api.channels.GetFullChannel).length, 1);
+  replies.replies = 2;
+  replies.maxId = 7;
+  for (const id of [6, 7]) messages.push(msg(linked, id, 600, { replyTo: new Api.MessageReplyHeader({ replyToMsgId: 5 }) }));
+  await f.scan(f.options);
+  await f.scan(f.options);
+  assert.equal(health.discussionCoverage().checks, 2);
+  assert.equal(health.discussionCoverage().unchecked3m, 0);
+  assert.equal(health.discussionCoverage().withoutNotifications, 1);
+  assert.deepEqual(f.saved.map(([, id]) => id), [6, 7]);
+  assert.equal(cursor, 7);
+  assert.equal(f.calls.filter(r => r instanceof Api.channels.GetFullChannel).length, 2);
+  assert.equal(f.calls.filter(r => r instanceof Api.messages.GetDialogs).length, 4);
+  // With gaps between IDs the recent read cannot certify chronological
+  // coverage. History must still run even though both replies were seen.
+  replies.replies = 4;
+  replies.maxId = 11;
+  for (const id of [9, 11]) messages.push(msg(linked, id, 650, { replyTo: new Api.MessageReplyHeader({ replyToMsgId: 5 }) }));
+  const prior = f.calls.length;
+  await f.scan(f.options);
+  assert.deepEqual([...new Set(f.saved.map(([, id]) => id))], [6, 7, 9, 11]);
+  assert.equal(cursor, 11);
+  assert.equal(f.calls.slice(prior).filter(r => r instanceof Api.messages.GetHistory).length, 2);
+  assert.equal(health.discussionCoverage().discussionRequests, f.calls.filter(r => !(r instanceof Api.messages.GetDialogs)).length);
+});
+
+test('discussion monitoring excludes disabled, paused and inaccessible channels before looking for missing counters', async () => {
+  const health = new SessionHealth(900_000);
+  const feeds = [91n, 92n, 93n, 94n].map(id => new Api.Channel({ id, accessHash: 9n, broadcast: true, hasLink: true, date: 1 }));
+  const linked = new Api.Channel({ id: 95n, accessHash: 4n, megagroup: true, date: 1 });
+  const seen = [];
+  const f = fixture({ chats: feeds, rows: feeds.map(feed => row(feed, 2, 2)),
+    scanOptions: { health, discussionStore: { open: async () => ({ startedAt: 1, cursor: 1 }) },
+      canReadChat: id => id !== utils.getPeerId(feeds[0]),
+      commentsEnabled: id => id !== utils.getPeerId(feeds[1]) },
+    intercept(request) {
+      if (request instanceof Api.channels.GetFullChannel) {
+        seen.push(String(request.channel.channelId));
+        if (String(request.channel.channelId) === String(feeds[3].id)) {
+          return { fullChat: { id: feeds[3].id, linkedChatId: linked.id }, chats: [feeds[3], linked] };
+        }
+        return { fullChat: { id: feeds[2].id }, chats: [feeds[2]] };
+      }
+    },
+  });
+  await f.scan(f.options);
+  assert.deepEqual(seen.sort(), ['93', '94']);
+  assert.equal(health.discussionCoverage().total, 1);
+  assert.equal(health.discussionCoverage().withoutCounters, 1);
+});
+
+test('037 reuses a confirmed member timeline only for contiguous pages and commits discussion progress separately', async t => {
+  t.mock.method(Date, 'now', () => 1000000);
+  for (const gap of [false, true]) {
+    const feed = new Api.Channel({ id: 811n, accessHash: 7n, broadcast: true, hasLink: true, date: 1 });
+    const linked = new Api.Channel({ id: 812n, accessHash: 8n, megagroup: true, date: 1 });
+    const fromId = utils.getPeer(feed);
+    const root = msg(linked, 10, 600, { fromId, fwdFrom: new Api.MessageFwdHeader({
+      fromId, date:600, channelPost:5, savedFromPeer:fromId, savedFromMsgId:5,
+    }) });
+    const reply = msg(linked, gap ? 12 : 11, 700, { replyTo: new Api.MessageReplyHeader({ replyToMsgId:10 }) });
+    const { cursors, scanOptions } = durable(500);
+    cursors.set(utils.getPeerId(linked) + ':0', 9);
+    cursors.set(utils.getPeerId(feed) + ':0', 5);
+    let cursor = 9;
+    const f = fixture({ rows:[row(feed,5,5),row(linked,9,reply.id)], chats:[feed,linked], messages:[root,reply],
+      scanOptions:{ ...scanOptions, discussionStore:{
+        open:async()=>({ startedAt:500, cursor }), advance:async row=>{ cursor=row.cursor; },
+      } }, intercept(r) {
+        if (r instanceof Api.channels.GetFullChannel) return { fullChat:{ id:feed.id, linkedChatId:linked.id }, chats:[feed,linked] };
+      },
+    });
+    const comments = [];
+    await f.scan({ ...f.options, processMessage:async(m, origin)=>{ if (origin) comments.push(m.id); } });
+    assert.deepEqual(comments, [reply.id]);
+    assert.equal(cursor, reply.id);
+    assert.equal(cursors.get(utils.getPeerId(linked) + ':0'), reply.id);
+    assert.equal(f.calls.filter(r => r instanceof Api.messages.GetHistory).length, gap ? 2 : 1);
+  }
 });
 
 test('only a verified unchanged member pair reuses the discussion link across passes',async()=>{

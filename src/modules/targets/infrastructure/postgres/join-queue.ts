@@ -44,7 +44,7 @@ async function lockAccounts(client: PoolClient, names: string[], ids: string[], 
         WHERE m.account=a.account AND s.telegram_user_id=a.telegram_user_id AND m.kind='channel') AS channels,
       (SELECT count(*)::int FROM telegram_join_targets t WHERE t.account=a.account
         AND t.status IN ('assigned','joining','awaiting_approval')) AS waiting,
-      (SELECT extract(epoch FROM now()-max(t.assigned_from_queue_at))::int FROM telegram_join_targets t
+      (SELECT floor(extract(epoch FROM now()-max(t.assigned_from_queue_at)))::int FROM telegram_join_targets t
         WHERE t.account=a.account) AS "secondsSinceJoin",
       coalesce(p.next_attempt_at > now(), false) AS paced,
       EXISTS (SELECT 1 FROM telegram_account_restrictions r WHERE r.telegram_user_id = a.telegram_user_id) AS restricted
@@ -58,8 +58,8 @@ async function lockAccounts(client: PoolClient, names: string[], ids: string[], 
   const { rows: [demand] } = await client.query<Demand>(`
     SELECT count(*)::int AS pending,
       coalesce(extract(epoch FROM now()-min(next_join_at))::int,0) AS "oldestSeconds",
-      coalesce(extract(epoch FROM now()-greatest((SELECT max(assigned_from_queue_at) FROM telegram_join_targets),
-        (SELECT reserved_at FROM telegram_admission_clock)))::int,2147483647) AS "secondsSinceAssignment"
+      coalesce(floor(extract(epoch FROM now()-greatest((SELECT max(assigned_from_queue_at) FROM telegram_join_targets),
+        (SELECT reserved_at FROM telegram_admission_clock))))::int,2147483647) AS "secondsSinceAssignment"
     FROM telegram_join_targets WHERE status='pending' AND next_join_at <= now()`);
   const identities = new Map(names.map((name,i) => [name,ids[i]!]));
   for (const row of rows) {
@@ -76,7 +76,7 @@ async function lockAccounts(client: PoolClient, names: string[], ids: string[], 
   return candidates;
 }
 
-async function lockDueTarget(client: PoolClient, candidates: JoinCandidates, names: string[], ready: () => boolean) {
+async function lockDueTarget(client: PoolClient, candidates: JoinCandidates, names: string[], preferApproval: boolean, ready: () => boolean) {
   const { joinAccounts, approvalAccounts, canCheckNewTargets } = candidates;
   if (!approvalAccounts.length) return;
   // Paced accounts can still inspect their own outstanding applications.
@@ -89,7 +89,8 @@ async function lockDueTarget(client: PoolClient, candidates: JoinCandidates, nam
         t.status = 'assigned' AND $4 AND (NOT a.accepts_joins OR NOT (t.account = ANY($2::text[])))
         AND NOT a.join_capacity_reached AND (a.join_blocked_until IS NULL OR a.join_blocked_until <= now())
       )
-    ))) ORDER BY t.next_join_at, t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED`, [joinAccounts, names, approvalAccounts, candidates.canAssignPending]);
+    ))) ORDER BY ((t.status = 'awaiting_approval') = $5::boolean) DESC, t.next_join_at, t.id
+    LIMIT 1 FOR UPDATE OF t SKIP LOCKED`, [joinAccounts, names, approvalAccounts, candidates.canAssignPending, preferApproval]);
   if (!due || due.status === targetStatus.awaitingApproval || ready()) return due;
   return lockApproval(client, approvalAccounts);
 }
@@ -103,7 +104,8 @@ async function lockApproval(client: PoolClient, approvalAccounts: readonly strin
 }
 
 export async function reserveNextTarget(pool: Pool, connectedSessions: () => Session[],
-  isReadyForAssignment: (sessions: Session[]) => boolean, assignmentProbes?: (online: Session[]) => Session[] | null, planning?: Planning): Promise<JoinWork | null> {
+  isReadyForAssignment: (sessions: Session[]) => boolean, assignmentProbes?: (online: Session[]) => Session[] | null,
+  planning?: Planning, preferApproval = true): Promise<JoinWork | null> {
   if (!connectedSessions().length) return null;
   return transaction(pool, async client => {
     // Serialize load calculations and assignments. Release before any Telegram I/O.
@@ -122,7 +124,7 @@ export async function reserveNextTarget(pool: Pool, connectedSessions: () => Ses
     }
     const probes = assignmentProbes?.(sessions);
     const candidates = await lockAccounts(client, names, ids, new Set(probes?.map(s => s.accountName)), planning);
-    const due = await lockDueTarget(client, candidates, names, () =>
+    const due = await lockDueTarget(client, candidates, names, preferApproval, () =>
       assignmentProbes ? probes != null : isReadyForAssignment(sessions));
     const work = due && candidates.assign(due);
     if (!work) return null;

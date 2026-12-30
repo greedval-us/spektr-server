@@ -3,8 +3,11 @@ import test from 'node:test';
 import { Api, Logger, TelegramClient, utils } from 'teleproto';
 import { StringSession } from 'teleproto/sessions';
 import { scanDiscussionFeed } from '../src/modules/matches/infrastructure/telegram/discussion-feed.js';
+import { sampleThread } from '../src/modules/matches/infrastructure/telegram/discussion-thread-head.ts';
+import { MemberHeads } from '../src/modules/matches/infrastructure/telegram/discussion-member-heads.ts';
 import { DiscussionProgress } from '../src/modules/matches/domain/discussion-progress.ts';
 import { SweepBudget } from '../src/modules/matches/domain/sweep-budget.ts';
+import { discussionSchedule } from '../src/config/telegram.js';
 
 test.beforeEach(t => { t.mock.method(Date, 'now', () => 200_000); });
 
@@ -68,13 +71,258 @@ function fixture(history, intercept) {
       advance: async ({ cursor, ...k }) => { assert.deepEqual(k, key); assert.ok(cursor > state.cursor); state.cursor = cursor; },
     },
   };
-  return { calls, state, saved, scan: extra => scanDiscussionFeed({ ...options, ...extra }) };
+  return { calls, state, saved, options, scan: extra => scanDiscussionFeed({ ...options, ...extra }) };
 }
+
+test('early thread reads require the exact group and root and never checkpoint a historical gap', async () => {
+  const linked = new Api.Channel({ id:group.id, accessHash:11n, megagroup:true, hasLink:true, left:true });
+  let rows = [reply(111,175,110,5), reply(110,160,5)];
+  const f = fixture([], rpc => {
+    if (rpc instanceof Api.messages.GetReplies) {
+      assert.equal(utils.getPeerId(rpc.peer), key.channelId);
+      assert.equal(rpc.msgId,9);
+      return new Api.messages.Messages({ messages:rows, chats:[channel,linked], users:[user] });
+    }
+    assert.ok(rpc instanceof Api.messages.GetDiscussionMessage);
+    return new Api.messages.DiscussionMessage({ messages:[root(5,9)], chats:[channel,linked], users:[] });
+  });
+  f.state.cursor = 100;
+  const read = extra => sampleThread({ ...f.options, localProgress:true, monitoringStartedAt:100,
+    route:{groupId:key.groupId,postId:9}, sweep:{ links:new Map() }, ...extra }, 100,150);
+  await assert.rejects(read({ processMessage: async () => { throw new Error('interrupted'); } }), /interrupted/);
+  assert.deepEqual(await read(), {topId:111});
+  assert.deepEqual(f.saved.map(m => m.id), [110,111]);
+  rows = [reply(112,180,6)];
+  assert.equal(await read(), undefined);
+  rows = [msg(113,185,{peerId:utils.getPeer(channel)})];
+  assert.equal(await read(), undefined);
+  rows = [reply(114,190,5)];
+  linked.noforwards = true;
+  assert.equal(await read(),null);
+  await assert.rejects(read({ request:async () => { throw new Error('FLOOD_WAIT_600'); } }), /FLOOD_WAIT_600/);
+  assert.equal(f.saved.length,2);
+  assert.equal(f.state.cursor,100);
+  assert.equal(f.state.recent,undefined);
+});
+
+test('batched dialog heads use the SDK peer conversion and only wake currently readable members', async () => {
+  const { options } = fixture([]);
+  const heads = new MemberHeads();
+  const dialogs = { readable:new Map(), tops:new Map(), stalled:false };
+  const sweep = { links:new Map() };
+  const groups = [];
+  for (let i=1;i<=4;i++) {
+    const peer = new Api.Channel({id:BigInt(i), accessHash:11n, megagroup:true, left:i===3, noforwards:i===4});
+    const groupId = utils.getPeerId(peer);
+    groups.push(peer);
+    dialogs.readable.set(String(i),channel);
+    dialogs.readable.set(groupId,peer);
+    dialogs.tops.set(groupId,10);
+    sweep.links.set(String(i),{ linked:{groupId,group:peer}, expires:performance.now()+60000 });
+  }
+  let allowed = true;
+  const read = revoke => heads.changed(dialogs, sweep, () => allowed, valid => async rpc => {
+    assert.ok(rpc instanceof Api.messages.GetPeerDialogs && valid());
+    await rpc.resolve(options.client,utils);
+    assert.equal(rpc.peers.length,2);
+    assert.ok(rpc.peers.every(p => p instanceof Api.InputDialogPeer));
+    if (revoke) allowed = false;
+    return { dialogs:groups.map((peer,i) => new Api.Dialog({peer:utils.getPeer(peer),topMessage:i===1 ? 10 : 11})) };
+  });
+  assert.deepEqual(await read(false),['1']);
+  assert.deepEqual(await read(true),[]);
+  assert.deepEqual([...dialogs.tops.values()],[10,10,10,10]);
+});
 
 function managed(progress = new DiscussionProgress()) {
   return { localProgress: true, monitoringStartedAt: 100,
     sweep: { progress, links: new Map(), sampled: new Set() } };
 }
+
+test('038 a current linked post replaces two lookups only with fresh Telegram evidence', async () => {
+  const route = { groupId:key.groupId, postId:15 };
+  const paired = new Api.Channel({ id:group.id, accessHash:group.accessHash, left:true, megagroup:true, hasLink:true });
+  for (const mode of ['confirmed','relinked','protected','forbidden','partial','missing','wait']) {
+    const history = [root(5,15), reply(101,101,5)];
+    const f = fixture(history, rpc => {
+      if (!(rpc instanceof Api.messages.GetDiscussionMessage)) return;
+      assert.equal(rpc.msgId,15);
+      if (mode === 'wait') throw Error('FLOOD_WAIT_45');
+      if (mode === 'missing') throw Object.assign(Error('MSG_ID_INVALID'),{errorMessage:'MSG_ID_INVALID'});
+      const peer = mode === 'forbidden' ? new Api.ChannelForbidden({id:group.id}) :
+        mode === 'protected' ? new Api.Channel({id:group.id,noforwards:true}) : paired;
+      const copy = root(5,15);
+      if (mode === 'relinked') copy.peerId = new Api.PeerChannel({channelId:7777n});
+      return new Api.messages.DiscussionMessage({messages:[copy],chats:mode === 'partial' ? [channel] : [channel,peer],users:[]});
+    });
+    f.state.cursor = 100;
+    const scan = () => f.scan({ ...managed(), route });
+    if (mode === 'wait') await assert.rejects(scan(), /FLOOD_WAIT/);
+    else await scan();
+    assert.ok(f.calls[0] instanceof Api.messages.GetDiscussionMessage);
+    if (['protected','forbidden','wait'].includes(mode)) {
+      assert.equal(f.calls.length,1,mode);
+      assert.equal(f.state.cursor,100,mode);
+      assert.equal(f.saved.length,0);
+    } else {
+      assert.equal(f.calls.some(rpc => rpc instanceof Api.channels.GetFullChannel),mode !== 'confirmed',mode);
+      assert.equal(f.calls.some(rpc => rpc instanceof Api.channels.GetMessages),mode !== 'confirmed',mode);
+      assert.equal(f.state.cursor,101,mode);
+      assert.deepEqual(f.saved.map(m => m.id),[101]);
+    }
+  }
+});
+
+test('038 an empty guest poll saves only the association lookup, never the cursor or a positive proof', async () => {
+  const history = [root(5,15), reply(101,101,5)];
+  const f = fixture(history);
+  const probes = new Map();
+  const scan = () => {
+    const options = managed();
+    options.sweep.probes = probes;
+    return f.scan(options);
+  };
+  f.state.cursor = 100;
+  await scan();
+  assert.equal(probes.size, 1);
+  assert.equal(f.state.cursor, 101);
+  f.calls.length = 0;
+  await scan();
+  assert.deepEqual(f.calls.map(rpc => rpc.className), ['messages.GetHistory']);
+  assert.equal(f.state.cursor, 101);
+  f.calls.length = 0;
+  history.push(reply(102,102,5));
+  await scan();
+  assert.deepEqual(f.calls.map(rpc => rpc.className), ['messages.GetHistory','channels.GetFullChannel','channels.GetMessages']);
+  assert.deepEqual(f.saved.map(m => m.id), [101,102]);
+  probes.get(key.channelId).expires = Date.now();
+  f.calls.length = 0;
+  await scan();
+  assert.ok(f.calls[0] instanceof Api.channels.GetFullChannel);
+});
+
+test('038 a guest probe cannot publish after protection changes or swallow FloodWait', async () => {
+  const history = [root(5,15), reply(101,101,5)];
+  let restricted = false;
+  const f = fixture(history, rpc => {
+    if (restricted && rpc instanceof Api.channels.GetFullChannel) {
+      return { fullChat: { id: channel.id, linkedChatId: group.id },
+        chats: [channel,new Api.Channel({ id: group.id, megagroup: true, left: true, noforwards: true, accessHash: group.accessHash })] };
+    }
+  });
+  f.state.cursor = 100;
+  const probes = new Map();
+  const options = () => {
+    const extra = managed();
+    extra.sweep.probes = probes;
+    return extra;
+  };
+  await f.scan(options());
+  const wait = Object.assign(Error('FLOOD_WAIT_45'), { seconds: 45 });
+  await assert.rejects(f.scan({ ...options(), request: async () => { throw wait; } }), error => error === wait);
+  assert.equal(probes.size, 0);
+  assert.equal(f.state.cursor, 101);
+  await f.scan(options());
+  restricted = true;
+  history.push(reply(102,102,5));
+  await f.scan(options());
+  assert.deepEqual(f.saved.map(m => m.id), [101]);
+  assert.equal(probes.size, 0);
+});
+
+test('036 drains bounded local writes before a retry and replays the entire failed window', async () => {
+  const width = discussionSchedule.localDeliveries;
+  const ids = Array.from({length:20},(_,i)=>101+i);
+  const f = fixture([root(5,15),...ids.map(id=>reply(id,id,5))]);
+  f.state.cursor = 100;
+  let pending=0, peak=0;
+  const attempted=[];
+  await assert.rejects(f.scan({ ...managed(), processMessage:async m=>{
+    attempted.push(m.id);
+    peak=Math.max(peak,++pending);
+    try {
+      if (m.id === 101) throw Error('commit failed');
+      await new Promise(resolve=>setImmediate(resolve));
+    } finally { pending--; }
+  }}),/commit failed/);
+  assert.equal(pending,0);
+  assert.ok(peak<=width);
+  assert.deepEqual(attempted,ids.slice(0,width));
+  assert.equal(f.state.cursor,100);
+  await f.scan(managed());
+  assert.deepEqual(f.saved.map(m=>m.id),ids);
+  assert.equal(f.state.cursor,120);
+});
+
+test('a verified contiguous head covers an ordinary turn with one history request and one write per reply', async () => {
+  const f = fixture([root(5,15), reply(101,101,5), reply(102,102,5)]);
+  f.state.cursor = 100;
+  let hits = 0;
+  assert.equal(await f.scan({ ...managed(), hinted: true, onCacheHit: () => hits++ }), false);
+  assert.equal(f.calls.filter(r => r instanceof Api.messages.GetHistory).length, 1);
+  assert.equal(hits, 1);
+  assert.deepEqual(f.saved.map(row => row.id), [101,102]);
+  assert.equal(f.state.cursor, 102);
+  assert.equal(f.state.recent.top, 102);
+});
+
+test('a fast checkpoint, an interrupted write and a missing ID never authorize a jump in history', async () => {
+  const history = [root(5,15), reply(101,101,5), reply(102,102,5), reply(103,103,5)];
+  const f = fixture(history);
+  f.state.cursor = 100;
+  await f.scan({ ...managed(), recentOnly: true });
+  assert.equal(f.state.cursor, 100);
+  history.push(reply(104,104,5));
+  await assert.rejects(f.scan({ ...managed(), hinted: true, processMessage: async () => { throw Error('write stopped'); } }),
+    /write stopped/);
+  assert.equal(f.state.cursor, 100);
+  assert.equal(f.state.recent.top, 103);
+  f.saved.length = 0;
+  await f.scan({ ...managed(), hinted: true });
+  assert.equal(f.state.cursor, 104);
+  assert.deepEqual([...new Set(f.saved.map(m => m.id))].sort(), [101,102,103,104]);
+});
+
+test('an empty history page below the sampled head keeps a hold and retries the missing interval', async () => {
+  const { BoundaryRegistry } = await import('../src/modules/matches/domain/boundary-registry.ts');
+  let now = 0;
+  const boundaries = new BoundaryRegistry('reader', [], undefined, () => now);
+  const history = [root(5,15), reply(101,101,5), reply(102,102,5), reply(103,103,5)];
+  const f = fixture(history);
+  f.state.cursor = 100;
+  const progress = new DiscussionProgress();
+  const client = { getMessages: async (_, query) => {
+    if (query.ids) return [history[0]];
+    if (query.reverse) return [];
+    return [history[3], history[1]];
+  } };
+  await f.scan({ ...managed(progress), client, hinted: true, boundaries });
+  assert.deepEqual(f.saved.map(row => row.id), [101,103]);
+  assert.equal(f.state.cursor, 100);
+  assert.equal(progress.report(key.channelId).boundaryReason, 'empty_page');
+  assert.equal(boundaries.nextDelay(), 300_000);
+  now += 300_000;
+  await f.scan({ ...managed(), boundaries });
+  assert.equal(boundaries.nextDelay(), undefined);
+  assert.equal(f.state.cursor, 103);
+  assert.deepEqual([...new Set(f.saved.map(row => row.id))].sort(), [101,102,103]);
+});
+
+test('an empty reverse continuation preserves the durable gap for a restarted reader', async () => {
+  const f = fixture([root(5,15), ...Array.from({ length: 250 }, (_, i) => reply(101+i,101+i,5))]);
+  f.state.cursor = 100;
+  const budget = new SweepBudget();
+  budget.limitRecovery();
+  await f.scan({ ...managed(), recentOnly: true, budget });
+  const gap = { floor: 100, top: 350, before: 251 };
+  assert.deepEqual(f.state.recent, gap);
+  await f.scan({ ...managed(), recentOnly: true, client: { getMessages: async () => [] } });
+  assert.deepEqual(f.state.recent, gap);
+  await f.scan({ ...managed(), recentOnly: true });
+  assert.equal(f.state.cursor, 100);
+  assert.equal(f.state.recent.before, 0);
+  assert.deepEqual([...new Set(f.saved.map(row => row.id))].sort((a,b) => a-b), Array.from({length:250}, (_,i) => 101+i));
+});
 
 test('recent comments arrive before a multi-page gap closes and cannot move the durable cursor', async () => {
   const history = [root(5, 15), ...Array.from({length: 351}, (_, i) => reply(100 + i, 100 + 60 * i, 5))];

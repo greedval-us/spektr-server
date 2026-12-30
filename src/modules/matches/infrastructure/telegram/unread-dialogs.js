@@ -22,6 +22,8 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
   const pending = new Map();
   /** @type {Map<string, DiscussionDialog>} */
   const discussions = new Map();
+  /** @type {Map<string, import('./discussion-post.ts').DiscussionHead>} */
+  const discussionHeads = new Map();
   /** @type {Map<string, Api.Channel | Api.Chat>} */
   const readable = new Map();
   /** @type {Map<string, string>} */
@@ -31,7 +33,7 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
   // New arrivals can move above a failed offset. Restart with a fresh index.
   const { rows, stalled } = await reads.run('messages.GetDialogs', attempt => readDialogIndex(invoke,
     attempt === 1 ? unreadSchedule.pageSize : unreadSchedule.dialogRetryPageSize));
-  for (const [id, { dialog, entity, topDate }] of rows) {
+  for (const [id, { dialog, entity, topDate, head }] of rows) {
     if (!isReadableGroup(entity)) continue;
     if (!canReadChat(id)) {
       health?.chat(id, 'paused');
@@ -41,6 +43,11 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
     if (!entity.noforwards) readable.set(id, entity);
     if (includeDiscussions && entity instanceof Api.Channel && entity.broadcast && entity.hasLink) {
       discussions.set(id, { entity, discussion: true });
+      if (head && !entity.noforwards && canReadChat(head.groupId)) {
+        const group = rows.get(head.groupId)?.entity;
+        // A linked group need not be in this account's dialog list.
+        if (!group || (isReadableGroup(group) && !group.noforwards)) discussionHeads.set(id, head);
+      }
     }
     const forum = 'forum' in entity && entity.forum;
     if (forum) {
@@ -57,7 +64,7 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
     }
     if (!entity.noforwards && !forum) health?.chat(id, pending.has(id) ? 'checking' : 'current');
   }
-  return { pending: [...pending.values()], discussions, readable, versions, tops, stalled };
+  return { pending: [...pending.values()], discussions, discussionHeads, readable, versions, tops, stalled };
 }
 
 /** @param {Awaited<ReturnType<typeof unreadDialogs>>} dialogs
@@ -91,10 +98,15 @@ export function planChecks(dialogs, checks, priority, health) {
 export async function unreadTopicPage(forum, peer, invoke, snapshot, stalled) {
   const { complete, offsetTopic, offsetDate, offsetId } = forum.topics;
   const result = await invoke(new Api.messages.GetForumTopics({ peer, offsetTopic, offsetDate, offsetId, limit: unreadSchedule.pageSize }));
+  const topics = forum.topics;
+  topics.count ??= result.count;
   const next = [];
   for (const topic of result.topics) {
     // A short stub may be followed by the full topic on an overlapping page.
-    if (complete.get(topic.id)) continue;
+    if (complete.get(topic.id)) {
+      topics.changed = true;
+      continue;
+    }
     const full = topic instanceof Api.ForumTopic && !topic.short;
     complete.set(topic.id, full);
     if (full) {
@@ -109,9 +121,11 @@ export async function unreadTopicPage(forum, peer, invoke, snapshot, stalled) {
       }
     }
   }
-  // Short or incomplete topic lists cannot establish that a forum is quiet.
-  forum.topics.idle = !offsetTopic && !next.length && complete.size === result.count &&
-    result.topics.every(topic => topic instanceof Api.ForumTopic && !topic.short && topic.topMessage > 0);
+  // Only a complete, stable walk can back off. Pending work on the first
+  // page must survive even when every topic on the final page is current.
+  topics.changed ||= next.length > 0 || topics.count !== result.count ||
+    result.topics.some(topic => !(topic instanceof Api.ForumTopic) || topic.short || !(topic.topMessage > 0));
+  topics.idle = !topics.changed && complete.size === result.count;
   const last = result.topics.findLast(t => t instanceof Api.ForumTopic);
   if (complete.size < result.count && last) {
     const key = last.id + ':' + last.topMessage;

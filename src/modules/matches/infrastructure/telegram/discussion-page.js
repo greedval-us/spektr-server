@@ -2,6 +2,7 @@
 /** @import { DiscussionOrigin } from '../../domain/message.ts' */
 /** @import { GroupPage, MessageReader, DiscussionOptions, LinkedGroup } from './types.ts' */
 import { Api, utils } from 'teleproto';
+import { discussionSchedule } from '../../../../config/telegram.js';
 import { CommentWindow } from '../../domain/comment-window.ts';
 import { createDiscussionResolver, discussionRootId } from './discussion-origin.js';
 import { GroupOperationError } from '../../../../telegram/group-errors.js';
@@ -9,8 +10,8 @@ import { discussionAccess } from './discussion-lookup.js';
 import { excludesCapture } from './message-dto.js';
 import { isMissingPost } from './discussion-receipts.js';
 
-/** @param {MessageReader} reader @param {GroupPage} group */
-export function createRootLoader({ client, request }, { page, peer, start }) {
+/** @param {MessageReader} reader @param {GroupPage} group @param {ReadonlyMap<number,Api.Message | undefined>} [prefetched] */
+export function createRootLoader({ client, request }, { page, peer, start }, prefetched) {
   const groupId = utils.getPeerId(peer);
   const pageById = new Map(page.map(message => [message.id, message]));
   // Resolve any older roots together; a busy group can contain many independent threads.
@@ -19,13 +20,14 @@ export function createRootLoader({ client, request }, { page, peer, start }) {
   /** @param {number} id @param {number} cursor */
   return async function loadRoot(id, cursor) {
     if (pageById.has(id)) return pageById.get(id);
+    if (prefetched?.has(id)) return prefetched.get(id);
     if (!olderRoots) {
       /** @type {Set<number>} */
       const ids = new Set();
       for (const message of page) {
         if (excludesCapture(message)) continue;
         const root = discussionRootId(message, groupId);
-        if (message.id > cursor && message.date >= start && root && !pageById.has(root)) ids.add(root);
+        if (message.id > cursor && message.date >= start && root && !pageById.has(root) && !prefetched?.has(root)) ids.add(root);
       }
       // Share the failure too. Repeating a failed lookup per reply can stall
       // the whole sweep. The next page gets a fresh loader.
@@ -85,16 +87,28 @@ export async function processGroupPage(options, context) {
   }
 
   let latestCommentDate;
-  for (const { message, origin } of verified) {
-    if (!isActive()) return;
-    if (!CommentWindow.accepts(origin.postDate, message.date)) continue;
-    if (protectedChat || origin.protectedSource || protectedPosts.has(Number(origin.postId))) {
-      rememberRestrictedThread?.({ ...origin, protectedSource: true });
-    } else if (!excludesCapture(message)) {
-      await processMessage(message, origin);
-      latestCommentDate = message.date;
-    }
-    reads.set(Number(origin.rootId), message.id);
+  // Only verified local deliveries can share the writer's next transaction.
+  // Settle every launched write before retrying or releasing this page.
+  for (let offset = 0; offset < verified.length;) {
+    const width = options.localProgress
+      ? options.localResources?.snapshot(verified.length - offset).deliveryWidth ?? discussionSchedule.localDeliveries : 1;
+    const results = await Promise.allSettled(verified.slice(offset, offset + width).map(async ({ message, origin }) => {
+      if (!isActive()) return false;
+      if (!CommentWindow.accepts(origin.postDate, message.date)) return true;
+      if (protectedChat || origin.protectedSource || protectedPosts.has(Number(origin.postId))) {
+        rememberRestrictedThread?.({ ...origin, protectedSource: true });
+      } else if (!excludesCapture(message)) {
+        latestCommentDate = message.date;
+        await processMessage(message, origin);
+        options.onVerified?.(origin, message.id, message.date);
+      }
+      if (!options.localProgress) reads.set(Number(origin.rootId), message.id);
+      return true;
+    }));
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+    if (results.some(result => result.status === 'fulfilled' && !result.value) || !isActive()) return;
+    offset += results.length;
   }
   return { cursor, reads, latestCommentDate };
 }

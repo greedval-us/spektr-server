@@ -3,7 +3,9 @@
 /** @import { DiscussionState } from '../../ports/history.ts' */
 import { readDiscussionRange } from './discussion-range.ts';
 import { CommentWindow } from '../../domain/comment-window.ts';
+import { CursorGuard } from '../../domain/cursor-guard.ts';
 import { collectRecent } from './recent-discussion.ts';
+import { currentAssociation } from './discussion-association.ts';
 import { Api, utils } from 'teleproto';
 import { processGroupPage } from './discussion-page.js';
 import { createDiscussionResolver } from './discussion-origin.js';
@@ -15,14 +17,21 @@ import { acknowledgeDiscussion, isMissingPost, isVisitorRestriction } from './di
 const PAGE_SIZE = discussionSchedule.commentsPerPage;
 
 /** @param {DiscussionOptions} options */
-async function linkedDiscussion({ channel, invoke, isActive, sweep }) {
+async function linkedDiscussion(options) {
+  const { channel, invoke, isActive, sweep, onCacheHit } = options;
   if (!isActive() || !(channel instanceof Api.Channel) || !channel.broadcast || !channel.hasLink ||
       channel.left || channel.min || channel.bannedRights?.viewMessages || channel.accessHash == null) return;
 
   const channelId = utils.getPeerId(channel);
   const cached = sweep?.links.get(channelId);
-  if (cached && cached.expires > performance.now() && !channel.noforwards) return cached.linked;
+  if (cached && cached.expires > performance.now() && !channel.noforwards) {
+    onCacheHit?.();
+    return cached.linked;
+  }
   sweep?.links.delete(channelId);
+  const association = await currentAssociation(options, channelId);
+  if (!association && (options.route || options.discoveryPost)) options.onRouteMiss?.();
+  if (association !== undefined || !isActive()) return association;
   const { fullChat, chats } = await invoke(new Api.channels.GetFullChannel({ channel: utils.getInputChannel(channel) }));
   if (!('linkedChatId' in fullChat) || !fullChat.linkedChatId || String(fullChat.id) !== String(channel.id) || !isActive()) return;
   const current = chats.find(/** @returns {chat is Api.Channel | Api.ChannelForbidden} */ chat => String(chat.id) === String(channel.id) &&
@@ -36,7 +45,9 @@ async function linkedDiscussion({ channel, invoke, isActive, sweep }) {
   const protectedChat = Boolean(channel.noforwards || current?.noforwards || group?.noforwards);
   const linked = { channelId, groupId, group, protectedChat };
   if (group?.megagroup && !group.min && !protectedChat) {
-    sweep?.links.set(channelId, { linked, expires: performance.now() + discussionSchedule.linkLifetimeMs,
+    const now = performance.now();
+    sweep?.links.set(channelId, { linked, expires: now + discussionSchedule.linkLifetimeMs,
+      ...(!group.left && { stableUntil: now + discussionSchedule.stableAssociationMs }),
       resolve: createDiscussionResolver(), protectedPosts: new Set() });
   }
   return linked;
@@ -57,6 +68,45 @@ async function acknowledgePage({ invoke, isActive }, reads, peer, group) {
 /** @param {DiscussionOptions} options */
 export async function scanDiscussionFeed(options) {
   const { channel, store, userId, isActive } = options;
+  if (!isActive() || !(channel instanceof Api.Channel)) return;
+  const id = utils.getPeerId(channel);
+  const probes = options.sweep?.probes;
+  const previous = probes?.get(id);
+  let firstPage;
+  // A routing hint never grants access. Telegram must accept a new read.
+  // Only a negative answer can finish without revalidating the association.
+  if (previous && options.localProgress && !options.recentOnly && !options.hinted &&
+      previous.expires > Date.now() && !options.sweep?.progress.behind(id) &&
+      !options.boundaries?.has?.(['discussion',id,previous.groupId,0].join(':')) &&
+      channel.broadcast && channel.hasLink && !channel.left && !channel.min && !channel.noforwards &&
+      !channel.bannedRights?.viewMessages && channel.accessHash != null) {
+    options.onLinkedGroup?.(previous.groupId);
+    if (!isActive()) return;
+    try {
+      const rows = await options.request(() => options.client.getMessages(previous.peer, {
+        minId: previous.cursor, reverse: true, limit: PAGE_SIZE,
+      }), 'messages.GetHistory');
+      if (!isActive()) return;
+      // Reverse pagination can include the already committed tail.
+      const guard = new CursorGuard(0, (/** @type {Api.Message} */ row) =>
+        !!row.peerId && utils.getPeerId(row.peerId) === previous.groupId);
+      guard.page(rows, 0);
+      if (!rows.some(row => row.id > previous.cursor) && previous.expires > Date.now()) {
+        options.onCacheHit?.();
+        options.onCompleteGroup?.(previous.groupId, 0);
+        options.onCheckpoint?.(previous.groupId, previous.cursor);
+        return false;
+      }
+      if (rows.length) {
+        firstPage = rows;
+        options.sweep?.links.delete(id);
+      }
+    } catch (error) {
+      probes?.delete(id);
+      if (!isVisitorRestriction(error)) throw error;
+    }
+  }
+  probes?.delete(id);
   const linked = await linkedDiscussion(options);
   if (!linked) {
     if (isActive()) options.sweep?.progress.forget(utils.getPeerId(channel));
@@ -64,6 +114,7 @@ export async function scanDiscussionFeed(options) {
   }
   const { channelId, groupId, group, protectedChat } = linked;
   options.onLinkedGroup?.(groupId);
+  if (protectedChat) options.budget?.unavailable.add(channelId);
   if (!isActive()) return;
   /** @param {DiscussionState} [state] */
   const readPosts = state => {
@@ -86,11 +137,14 @@ export async function scanDiscussionFeed(options) {
         (!options.recentOnly && (sweep.sampled.size >= discussionSchedule.recentChannels || (!options.hinted && !sweep.progress.due(channelId)))) ||
         (options.budget && !options.budget.available(true)) || !isActive()) return;
     sweep.sampled.add(channelId);
-    await collectRecent(options, sweep.progress, { key, state, linked, peer, start, cursor });
+    const head = await collectRecent(options, sweep.progress, { key, state, linked, peer, start, cursor });
+    if (head && isActive()) options.onSampled?.(groupId, cursor, head.topId);
+    return head;
   };
   let recentFailure;
+  let newest;
   try {
-    await recent(state.cursor);
+    newest = await recent(state.cursor);
   } catch (error) {
     if (isVisitorRestriction(error)) return readPosts(state);
     if (options.recentOnly || !isActive() || safeError(error).code === 'RESOURCE_EXHAUSTED') throw error;
@@ -99,11 +153,16 @@ export async function scanDiscussionFeed(options) {
     recentFailure = error;
   }
   if (options.recentOnly || !isActive()) return;
+  const top = Math.max(state.recent?.top ?? 0, newest?.delivered?.cursor ?? 0);
   let batch;
   const reader = options.hinted && sweep?.sampled.has(channelId)
     ? { ...options, ...options.forWork?.('recovery') } : options;
   try {
-    batch = await readDiscussionRange(reader, { peer, groupId, start, cursor: state.cursor, top: state.recent?.top });
+    const reusable = firstPage && previous?.groupId === groupId && previous.cursor === state.cursor &&
+      previous.expires > Date.now() && !protectedChat && group.left &&
+      previous.peer instanceof Api.InputPeerChannel && String(previous.peer.accessHash) === String(group.accessHash);
+    batch = await readDiscussionRange(reader, { peer, groupId, start, cursor: state.cursor, top, newest,
+      ...(reusable && { firstPage }) });
   } catch (error) {
     if (isVisitorRestriction(error)) return readPosts(state);
     throw error;
@@ -113,7 +172,7 @@ export async function scanDiscussionFeed(options) {
     if (recentFailure) throw recentFailure;
     return true;
   }
-  const result = await processGroupPage(reader, { ...batch, peer, start, linked });
+  const result = batch.delivered ?? await processGroupPage(reader, { ...batch, peer, start, linked });
   if (!result) return;
   // A failed write, lookup or read receipt leaves the page available for replay.
   if (!options.localProgress) await acknowledgePage(options, result.reads, peer, group);
@@ -122,8 +181,13 @@ export async function scanDiscussionFeed(options) {
   const advanced = result.cursor > state.cursor;
   if (advanced) await store.advance({ ...key, cursor: result.cursor },state.cursor);
   await batch.resolve();
-  const more = advanced && batch.page.length === PAGE_SIZE && (batch.page[0]?.id ?? 0) > batch.after;
+  const more = advanced && (result.cursor < top || batch.page.length === PAGE_SIZE && (batch.page[0]?.id ?? 0) > batch.after);
+  if (!more && !protectedChat && !recentFailure && options.localProgress && group.left && result.cursor > 0 &&
+      !state.recent?.before && !state.recent?.gaps?.length) {
+    probes?.set(channelId, { groupId, peer, cursor: result.cursor, expires: Date.now() + discussionSchedule.stableAssociationMs });
+  }
   if (!more && !protectedChat && !recentFailure) options.onCompleteGroup?.(groupId, batch.page.length);
+  if (!protectedChat && !recentFailure) options.onCheckpoint?.(groupId, result.cursor);
   if (protectedChat) sweep?.progress.forget(channelId);
   else {
     sweep?.progress.history(channelId, groupId, result.cursor, batch.page.at(-1)?.date ?? 0, more, result.latestCommentDate);

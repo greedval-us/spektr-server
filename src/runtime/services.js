@@ -11,6 +11,7 @@ import { SourceModes, createMonitoring } from '../modules/monitoring/service.ts'
 import { PostgresSources } from '../modules/monitoring/postgres.ts';
 import { createMessageCollector } from '../modules/matches/application/collector.js';
 import { CollectionPressure, WriteLoad } from '../modules/matches/application/write-load.ts';
+import { DeliveryResources } from '../modules/matches/infrastructure/delivery-resources.ts';
 import { capturePressure, deferredPressure, deferredBatch } from '../config/database.js';
 import { createHistoryStore } from '../modules/matches/infrastructure/postgres/history-store.ts';
 import { DeferredReplies } from '../modules/matches/infrastructure/postgres/deferred-replies.ts';
@@ -58,7 +59,9 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
   const capture = createCaptureService(pool);
   const captures = new WriteLoad(capturePressure);
   const replies = new WriteLoad(deferredPressure);
-  const pressure = new CollectionPressure(captures, replies);
+  const pressure = new CollectionPressure(captures, replies, new DeliveryResources(() => ({
+    databaseWaiting: pool.waitingCount, writesBusy: captures.busy || replies.busy,
+  })));
   const storedReplies = new DeferredReplies(pool, replies);
   const deferred = journal ? new RecoverableReplies(storedReplies, journal, deferredBatch.rows) : storedReplies;
   const collector = createMessageCollector({

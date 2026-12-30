@@ -1,4 +1,6 @@
 import { collectionState } from './source-health.ts';
+import { discussionCoverage } from './collection-metrics.ts';
+import type { SessionHealth } from '../sessions/domain/session-health.ts';
 import { replyDisposition } from '../matches/domain/reply-disposition.ts';
 import { sourcePageSize } from './ports.ts';
 import type { SourceStore, Identity, Command, GroupAccess } from './ports.ts';
@@ -47,7 +49,7 @@ export class SourceModes {
 export function createMonitoring(store: SourceStore, modes: SourceModes,
   monitor: Pick<TelegramMonitor, 'healthFor' | 'requestCheck'>, hasRules: () => boolean,
   revisions?: () => Promise<{ rulesRevision: string; activeRevision: string; rulesStale: boolean }>,
-  writes?: Pick<CollectionPressure, 'snapshot'>, registry?: GroupAccess) {
+  writes?: Pick<CollectionPressure, 'snapshot' | 'resources'>, registry?: GroupAccess) {
   return {
     async list(search: string, offset: number, unavailableFilter?: string) {
       if (search.length > 120 || search.includes('\0') || !Number.isSafeInteger(offset) || offset < 0) throw failure('INVALID_ARGUMENT');
@@ -61,9 +63,11 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
       let incomplete = 0, pending = 0, exhausted = 0, delayed = 0, errors = 0;
       const sources = [];
       const enabled = hasRules();
+      const connections = new Set<SessionHealth>();
       for (const [index, row] of rows.entries()) {
         const archived = row.accessStatus === 'archived';
         const health = archived ? undefined : monitor.healthFor(row.accountName, row.userId);
+        if (enabled && health) connections.add(health);
         const reading = row.paused || row.mode === 'off' ? 'paused' : !health ? 'offline' : !enabled ? 'no_rules' :
           health.waiting ? 'waiting' : health.stalled ? 'stale' : health.reading(row.chatId);
         const unavailable = ['membership_missing', 'detached', 'awaiting_approval'].includes(row.accessStatus);
@@ -98,7 +102,13 @@ export function createMonitoring(store: SourceStore, modes: SourceModes,
             ...(discussion && { discussion }) });
         }
       }
-      const performance = offset === 0 && !search && metrics ? summary : undefined;
+      const resources = writes?.resources?.snapshot();
+      const coverage = offset === 0 && !search && metrics ? discussionCoverage(connections) : undefined;
+      const performance = offset === 0 && !search && metrics ? {
+        ...summary, ...(resources && { deliveryWidth: resources.deliveryWidth }),
+        ...(coverage && { discussionCoverage: coverage }),
+        ...(resources?.cpuPercent !== undefined && { cpuPercent: resources.cpuPercent }),
+      } : undefined;
       return { ...(registry && {accessRegistry:true}), ...(performance && { performance }), ...await revisions?.(), ...(writes && { writes: writes.snapshot() }),
         sources, incomplete, total: rows.length, pending, exhausted, delayed, errors };
     },

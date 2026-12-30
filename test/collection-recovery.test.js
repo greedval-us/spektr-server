@@ -154,6 +154,65 @@ test('deferred replies reuse roots from the batch and fetch other roots together
   assert.deepEqual(calls, [[5, 11, 12, 13], [6, 7]]);
 });
 
+test('48 member replies and their 48 different thread roots share one guarded ID lookup', async () => {
+  const calls = [], roots = [];
+  const due = Array.from({ length: 48 }, (_, i) => ({ chatId, messageId: 100 + i, rootId: 1 + i }));
+  await retryReplies({ userId: '7', readable: new Map([[chatId,entity]]), canRead: () => true, due,
+    requestsFor: () => ({ request: fn => fn() }), client: { getMessages: async (_, { ids }) => {
+      calls.push(ids);
+      return ids.map(id => new Api.Message({ id, peerId, date: 42,
+        ...(id >= 100 && { replyTo: new Api.MessageReplyHeader({ replyToTopId: id-99, replyToMsgId: id-1 }) }) })).reverse();
+    } }, processMessage: async (message, _, load) => {
+      roots.push((await load(message.replyTo.replyToTopId)).id);
+    }, store: { deferred: { settle: async (_, item, result) => assert.equal(result, true) } } });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].length, 96);
+  assert.deepEqual(roots, due.map(row => row.rootId));
+});
+
+test('a stale saved root cannot override a new header and a forbidden lookup cannot commit', async () => {
+  const calls = [], saved = [], settled = [];
+  const options = { userId: '7', readable: new Map([[chatId,entity]]), canRead: () => true,
+    due: [{ chatId, messageId: 11, rootId: 4, edited: true, revision: '2' }],
+    requestsFor: () => ({ request: fn => fn() }), client: { getMessages: async (_, { ids }) => {
+      calls.push(ids);
+      return ids.map(id => id === 11 ? reply : new Api.Message({ id, peerId, date: 40 }));
+    } }, processMessage: async (message, _, load) => saved.push((await load(message.replyTo.replyToMsgId)).id),
+    store: { deferred: { settle: async (_, item, result) => settled.push(result) } } };
+  await retryReplies(options);
+  assert.deepEqual(calls, [[11,4],[5]]);
+  assert.deepEqual(saved, [5]);
+  options.client.getMessages = async () => { throw { code: 403, errorMessage: 'CHANNEL_PRIVATE' }; };
+  await retryReplies(options);
+  assert.deepEqual(saved, [5]);
+  assert.deepEqual(settled, [true, 'access']);
+});
+
+test('a foreign prefetched thread is rejected and a valid retry still resolves the correct root', async () => {
+  const calls = [], saved = [];
+  const foreign = new Api.PeerChannel({ channelId: 999n });
+  await retryReplies({ userId: '7', readable: new Map([[chatId,entity]]), canRead: () => true,
+    due: [{ chatId, messageId: 11, rootId: 5 }], requestsFor: () => ({ request: fn => fn() }),
+    client: { getMessages: async (_, { ids }) => {
+      calls.push(ids);
+      return ids.map(id => id === 11 ? reply : new Api.Message({ id, peerId: ids.length === 2 ? foreign : peerId, date: 40 }));
+    } }, processMessage: async (message, _, load) => saved.push((await load(message.replyTo.replyToMsgId)).peerId),
+    store: { deferred: { settle: async (_, item, result) => assert.equal(result, true) } } });
+  assert.deepEqual(calls, [[11,5],[5]]);
+  assert.deepEqual(saved, [peerId]);
+});
+
+test('visitor and archival verification never prefetch stored root IDs', async () => {
+  const { ReplyBatches } = await import('../src/modules/matches/infrastructure/telegram/reply-batches.ts');
+  const calls = [];
+  const batches = new ReplyBatches({ getMessages: async (_, { ids }) => { calls.push(ids); return []; } }, [
+    { chatId, messageId: 11, rootId: 5 }, { chatId, messageId: 12, diagnostic: true, rootId: 6 },
+  ]);
+  await batches.page(entity, fn => fn(), 1, true);
+  await batches.page(entity, fn => fn(), 1, false);
+  assert.deepEqual(calls, [[11],[11,12]]);
+});
+
 test('replay batches member messages by chat and resolves each id separately', async () => {
   const calls = [], settled = [], seen = [];
   const due = [11, 12, 13].map(messageId => ({ chatId, messageId }));

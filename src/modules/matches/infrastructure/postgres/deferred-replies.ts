@@ -109,8 +109,8 @@ export class DeferredReplies implements ReplyQueue {
         }
       }
     }
-    return rows.map(({ edited, editPts, ...row }) => ({
-      ...row, ...(edited && { edited }), ...(editPts != null && { editPts }),
+    return rows.map(({ edited, editPts, rootId, ...row }) => ({
+      ...row, ...(edited && { edited }), ...(editPts != null && { editPts }), ...(rootId != null && { rootId }),
     }));
   }
 

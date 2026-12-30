@@ -1,7 +1,7 @@
 import type { SweepTrace } from './sweep-reads.ts';
 import type { MonitoringWindow } from '../../domain/history-position.ts';
 import type { SweepBudget } from '../../domain/sweep-budget.ts';
-import type { ReadPressure } from '../../application/write-load.ts';
+import type { LocalResources, ReadPressure } from '../../application/write-load.ts';
 import type { IdleChecks } from '../../domain/idle-checks.ts';
 import type { Api } from 'teleproto';
 import type { SessionHealth } from '../../../sessions/domain/session-health.ts';
@@ -52,6 +52,7 @@ export interface ReaderOptions {
     retryJitter?: number; maxRetryMs?: number; readRetryMs?: number };
 }
 type UpdateHooks = {
+  localResources?: LocalResources | undefined;
   getHintedPosts?: ((channel: Api.Channel) => DiscussionPost[]) | undefined;
   rememberRestrictedThread?: ((origin: DiscussionOrigin) => void) | undefined;
 };
@@ -67,6 +68,7 @@ export type HistoryOptions = UpdateHooks & {
   commentsEnabled?(id: string): boolean;
   discussionPagesPerSweep?: number;
   changedDiscussions?: Set<string>;
+  observeDialogs?: ReturnType<typeof createDiscussionUpdates>['observeDialogs'] | undefined;
 };
 
 export type Dialog = {
@@ -77,7 +79,10 @@ export type Dialog = {
   discussion?: false;
 };
 export type Forum = Dialog & {
-  topics: { offsets: Set<string>; complete: Map<number, boolean>; offsetTopic: number; offsetDate: number; offsetId: number; idle?: boolean };
+  topics: {
+    offsets: Set<string>; complete: Map<number, boolean>; offsetTopic: number; offsetDate: number; offsetId: number;
+    count?: number; changed?: boolean; idle?: boolean;
+  };
 };
 export type Unread = Dialog & { cursor: number; top?: number; initialSince?: number; topicId?: number; topics?: never };
 export type DiscussionDialog = { entity: Api.Channel; discussion: true };
@@ -90,6 +95,7 @@ export interface MessageReader {
 }
 export type ReadOptions = MessageReader & {
   fresh?: Pick<MessageReader,'request'>;
+  sharedPages?: DiscussionSweep['sharedPages'];
   memberships?: SweepMemberships;
   invoke: Invoke; check(): void; processMessage: ProcessMessage;
   snapshot?: Snapshot | undefined;
@@ -116,13 +122,23 @@ export type DiscussionOptions = Pick<ReadOptions, 'client' | 'request' | 'invoke
   onLinkedGroup?(id: string): void;
   onEmptyGroup?(id: string): void;
   onCompleteGroup?(id: string, count: number): void;
+  onCheckpoint?(group: string, cursor: number): void;
+  onVerified?(origin: DiscussionOrigin, id: number, date: number): void;
   onRecentGroup?(count: number): void;
+  onSampled?(groupId: string, cursor: number, topId: number): void;
+  route?: { groupId: string; postId: number } | undefined;
+  discoveryPost?: number | undefined;
+  onRouteMiss?(): void;
+  onCacheHit?(): void;
 };
 export type LinkedGroup = { channelId: string; groupId: string; protectedChat: boolean };
 export type DiscussionSweep = {
+  probes?: Map<string, { groupId: string; peer: Api.TypeInputPeer; cursor: number; expires: number }>;
+  sharedPages?: Map<string, { after: number; page: Api.Message[]; expires: number }>;
   progress: DiscussionProgress;
   links: Map<string, {
     expires: number;
+    stableUntil?: number;
     linked: LinkedGroup & { group: Api.Channel | undefined };
     resolve: ReturnType<typeof createDiscussionResolver>;
     protectedPosts: Set<number>;

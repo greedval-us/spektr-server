@@ -18,6 +18,11 @@ export class CapacityWindow {
     this.level(now);
   }
 
+  sparePercent(now: number) {
+    this.level(now);
+    return Math.max(0, Math.floor((60000 - this.#occupied) / 600));
+  }
+
   level(now: number) {
     while (this.#starts.length && this.#starts[0]!.at <= now - 60000) {
       this.#occupied -= this.#starts.shift()!.cost;

@@ -35,7 +35,32 @@ export type Gap = { floor: number; before: number };
 export type RecentRange = Gap & { top: number; gaps?: Gap[] };
 export type DiscussionState = { recent?: RecentRange; cursor: number; offsetId: number; startedAt: number };
 
+// Scheduling only. Times are epoch milliseconds except the Telegram post date
+// (seconds). Nothing in this cache establishes read access or a committed cursor.
+export type DiscussionRoot = { rootId: number; postId: number; postDate: number };
+export type DiscussionCheck = {
+  channelId: string; groupId: string; cursor: number; checkedAt: number; nextAt: number;
+  requests: number; comments: number; roots?: readonly DiscussionRoot[];
+  /** Group head at the successful check (checkedAt), independent of history progress. */
+  topId?: number;
+  /** Wall time for this check and cumulative RPC time, when measured. */
+  durationMs?: number; rpcMs?: number;
+};
+export type DiscussionActivity = {
+  requests: number; comments: number; checks: number; empty: number;
+  /** Counts for measured samples only, since 038 buckets contain no timings. */
+  durationMs?: number; timedChecks?: number; rpcMs?: number; timedRequests?: number;
+};
+export type DiscussionHint = DiscussionCheck & {
+  roots: DiscussionRoot[]; day: DiscussionActivity; week: DiscussionActivity;
+  /** Comments by UTC hour of day over the last 168 hourly buckets. */
+  hours: number[];
+};
+
 export interface DiscussionStore {
+  loadHints?(userId: string): Promise<Map<string, DiscussionHint>>;
+  previousGroups?(userId: string): Promise<Map<string, string>>;
+  saveHints?(userId: string, rows: readonly DiscussionCheck[]): Promise<void>;
   open(key: DiscussionKey, startedAt?: number): Promise<DiscussionState>;
   saveRecent(key: DiscussionKey, range: RecentRange, expected?: RecentRange | null): Promise<void>;
   advance(update: DiscussionKey & { cursor: number }, expected?: number): Promise<void>;

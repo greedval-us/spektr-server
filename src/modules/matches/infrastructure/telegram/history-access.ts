@@ -16,13 +16,14 @@ type RetryPolicy = {
 
 type DispatchOptions = {
   count(): void;
+  elapsed?(ms: number): void;
   priority: RequestPriority;
   signal?: AbortSignal | undefined;
   retry?: RetryPolicy;
 };
 
 export function pacedRequests(client: TelegramConnection, pause: () => void | Promise<void>, check: () => void,
-  { count, priority, signal, retry }: DispatchOptions) {
+  { count, priority, signal, retry, elapsed }: DispatchOptions) {
   async function dispatch<T>(run: () => Promise<T>, attempt = 1) {
     check();
     await pause();
@@ -32,7 +33,12 @@ export function pacedRequests(client: TelegramConnection, pause: () => void | Pr
       check();
     }
     count();
-    const result = await (client.withDispatchCheck ? client.withDispatchCheck(check, run, priority, signal) : run());
+    const timed = elapsed ? async () => {
+      const start = performance.now();
+      try { return await run(); }
+      finally { elapsed(performance.now() - start); }
+    } : run;
+    const result = await (client.withDispatchCheck ? client.withDispatchCheck(check, timed, priority, signal) : timed());
     check();
     return result;
   }

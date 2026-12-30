@@ -9,6 +9,7 @@ import { discussionSchedule, unreadSchedule } from '../../../../config/telegram.
 import { IdleChecks } from '../../../matches/domain/idle-checks.ts';
 import { invalidSession } from '../../../../telegram/monitor-error.js';
 import { createDiscussionUpdates } from '../../../matches/infrastructure/telegram/discussion-updates.js';
+import { remember } from '../../../matches/infrastructure/telegram/discussion-cache.ts';
 import { createMessageHandler } from '../../../matches/infrastructure/telegram/incoming-messages.js';
 import { listenForMembershipChanges } from './membership-updates.js';
 import { createUnreadHistory } from '../../../matches/infrastructure/telegram/unread-history.js';
@@ -48,18 +49,48 @@ export function createAccountUpdates({ onMessage, pressure, unreadWaits, discuss
     if (discussionStore) {
       const discussions = createDiscussionUpdates();
       entry.discussions = discussions;
-      client.addEventHandler(/** @param {Api.UpdateEditChannelMessage} update */ update => {
-        if (!update.message.peerId || !shouldRead() || !discussions.postUpdated(update.message, update.pts)) return;
-        const id = utils.getPeerId(update.message.peerId);
-        if (entry.userId && canReadChat(name, entry.userId, id) && commentsEnabled(name, entry.userId, id)) {
-          discussions.changed.add(id);
-          if (discussions.changed.size > discussionSchedule.maxPendingPostUpdates) {
-            const oldest = discussions.changed.values().next();
-            if (!oldest.done) discussions.changed.delete(oldest.value);
-          }
-          entry.reader?.wake();
+      /** @param {string} id */
+      const allowed = id => entry.userId && canReadChat(name, entry.userId, id);
+      client.addEventHandler(/** @param {Api.UpdateEditChannelMessage | Api.UpdateNewChannelMessage | Api.UpdateNewMessage} update */ update => {
+        const { message } = update;
+        if (!(message instanceof Api.Message) || !(message.peerId instanceof Api.PeerChannel) ||
+            isStopping() || entry.closing || !shouldRead()) return;
+        let id;
+        if (message.post) {
+          if (!discussions.postUpdated(message, update.pts, !(update instanceof Api.UpdateEditChannelMessage)) ||
+              message.replies?.channelId == null ||
+              (message.chat instanceof Api.Channel && (message.chat.left || message.chat.min || message.chat.bannedRights?.viewMessages)) ||
+              !allowed(utils.getPeerId(new Api.PeerChannel({ channelId: message.replies.channelId })))) return;
+          id = utils.getPeerId(message.peerId);
+        } else {
+          const { chat } = message;
+          if (update instanceof Api.UpdateEditChannelMessage || !message.replyTo || !(chat instanceof Api.Channel) ||
+              !chat.megagroup || chat.left || chat.min || chat.bannedRights?.viewMessages || chat.date > message.date ||
+              utils.getPeerId(chat) !== utils.getPeerId(message.peerId) || !allowed(utils.getPeerId(chat))) return;
+          id = discussions.newReply(message);
         }
-      }, new Raw({ types: [Api.UpdateEditChannelMessage] }));
+        if (!id || !entry.userId || !allowed(id) || !commentsEnabled(name, entry.userId, id)) return;
+        discussions.markChanged(id);
+        entry.health?.discussionNotification?.(id);
+        entry.reader?.wake();
+      }, new Raw({ types: [Api.UpdateEditChannelMessage, Api.UpdateNewChannelMessage, Api.UpdateNewMessage] }));
+    }
+    if (unreadWaits) {
+      // Teleproto owns PTS and difference recovery. Only an incomplete gap
+      // warrants bringing the existing, paced history reader forward.
+      /** @type {Map<string, number>} */
+      const gaps = new Map();
+      client.updates?.on?.('gap', (gap, next) => {
+        if (!gap.complete && gap.pts > gap.previousPts && entry.userId && !isStopping() && !entry.closing && shouldRead()) {
+          const id = gap.channelId == null ? '' : utils.getPeerId(new Api.PeerChannel({ channelId: gap.channelId }));
+          if ((!id || canReadChat(name, entry.userId, id)) && gap.pts > (gaps.get(id) ?? 0)) {
+            remember(gaps, id, gap.pts, discussionSchedule.maxPendingPostUpdates);
+            if (id) entry.idleChecks?.changed(id);
+            entry.reader?.wake();
+          }
+        }
+        return next();
+      });
     }
   }
 
@@ -77,11 +108,12 @@ export function createAccountUpdates({ onMessage, pressure, unreadWaits, discuss
     const idleChecks = entry.idleChecks = new IdleChecks(unreadSchedule.idleIntervalsMs);
     if (historyStore) entry.monitoring = { startedAt: Math.floor(Date.now() / 1000) };
     const scan = createUnreadHistory(client, {
+      localResources: pressure?.resources,
       onWindow: window => { entry.monitoring = window; },
       account: name, userId, discussionStore, historyStore, health: entry.health, idleChecks,
       commentsEnabled: id => commentsEnabled(name, userId, id),
       canReadChat: chatId => canReadChat(name, userId, chatId),
-      ...(discussions && { changedDiscussions: discussions.changed }),
+      ...(discussions && { changedDiscussions: discussions.changed, observeDialogs: discussions.observeDialogs }),
       getHintedPosts: discussions?.hintedPosts, rememberRestrictedThread: discussions?.rememberThread,
     });
     entry.reader = startUnreadReader({
