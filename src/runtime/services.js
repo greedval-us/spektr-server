@@ -32,6 +32,7 @@ import { createRuleCatalog } from '../modules/rules/infrastructure/postgres/rule
 import { createMatchFeed } from '../modules/matches/infrastructure/postgres/match-feed.js';
 import { createMatchViews } from '../modules/matches/infrastructure/postgres/match-views.js';
 import { createTargetService } from '../modules/targets/index.ts';
+import { replacementLoad } from '../modules/targets/domain/assignment-plan.ts';
 import { createJoinWorker } from '../modules/targets/application/join-worker.js';
 import { createCleanupService } from '../modules/sessions/application/cleanup.js';
 import { createMembershipService } from '../modules/sessions/memberships.js';
@@ -115,7 +116,8 @@ export function createServices(pool, { directory, apiId, apiHash, matchRules,
       const stored = await readRuleRevision(pool);
       const active = collector.activeRevision();
       return { rulesRevision: stored ?? '', activeRevision: active ?? '', rulesStale: stored !== active };
-    }, pressure, new AccessRegistry(pool, monitor.connectedSessions, memberships.changed)),
+    }, pressure, new AccessRegistry(pool, monitor.connectedSessions, memberships.changed,
+      ({accountName, userId}) => replacementLoad(monitor.healthFor(accountName, userId)?.workload()))),
     async listSessions() {
       const page = await listSessions();
       return { sessions: status.page(page.sessions) };

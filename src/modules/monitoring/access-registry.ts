@@ -26,9 +26,11 @@ const candidate = `
   JOIN telegram_memberships m USING(account)
   JOIN online o USING(account,telegram_user_id)
   WHERE m.chat_id=g.chat_id AND a.telegram_user_id<>g.telegram_user_id
+    AND o.reader_load IS NOT NULL
     AND g.status='archived' AND g.reason='membership_missing' AND g.replacement_account IS NULL
     AND s.synced_at>now()-${telegramConfig.membershipFreshnessMs}*interval '1 millisecond'
     AND ${clearance}
+    AND NOT EXISTS (SELECT FROM telegram_unread_waits w WHERE w.telegram_user_id=a.telegram_user_id AND w.blocked_until>now())
     AND NOT EXISTS (SELECT FROM telegram_account_restrictions r WHERE r.telegram_user_id=a.telegram_user_id)
     AND NOT EXISTS (SELECT FROM telegram_unavailable_groups x WHERE x.telegram_user_id=a.telegram_user_id
       AND x.chat_id=g.chat_id AND x.status<>'recovered')
@@ -41,8 +43,8 @@ const candidate = `
       AND t.status IN ('joined','already_member') AND coalesce(t.membership_observed_at,t.created_at)>=g.missing_since)
     AND NOT EXISTS (SELECT FROM telegram_target_removals z WHERE z.chat_id=g.chat_id AND z.status<>'removed')
     AND NOT EXISTS (SELECT FROM telegram_join_targets t WHERE t.chat_id=g.chat_id AND t.status IN ('joining','awaiting_approval','assigned'))
-  ORDER BY a.account COLLATE "C" LIMIT 1`;
-const online = `online AS (SELECT * FROM unnest($1::text[],$2::bigint[]) AS o(account,telegram_user_id))`;
+  ORDER BY o.reader_load, a.account COLLATE "C" LIMIT 1`;
+const online = `online AS (SELECT * FROM unnest($1::text[],$2::bigint[],$3::int[]) AS o(account,telegram_user_id,reader_load))`;
 
 const listing = `WITH ${online}, pending AS (
   SELECT DISTINCT ON (t.account,t.chat_id) t.account,a.telegram_user_id,t.chat_id,t.title,t.target_kind,
@@ -64,11 +66,11 @@ const listing = `WITH ${online}, pending AS (
   SELECT g.*, c.account AS replacement, c.telegram_user_id AS candidate_id,
     CASE WHEN c.account IS NOT NULL THEN 'replacement' ELSE g.status END AS state
   FROM observed g LEFT JOIN LATERAL (${candidate}) c ON true
-  WHERE $3='' OR strpos(lower(concat_ws(' ',g.account,g.title,g.username,g.chat_id)),lower($3))>0
+  WHERE $4='' OR strpos(lower(concat_ws(' ',g.account,g.title,g.username,g.chat_id)),lower($4))>0
 ), matched AS (
-  SELECT * FROM entries WHERE $4='all' OR state=$4
+  SELECT * FROM entries WHERE $5='all' OR state=$5
 ), page AS (
-  SELECT * FROM matched ORDER BY first_failed_at DESC,account,chat_id LIMIT $5 OFFSET $6
+  SELECT * FROM matched ORDER BY first_failed_at DESC,account,chat_id LIMIT $6 OFFSET $7
 )
 SELECT (SELECT count(*)::int FROM matched) AS total, p.account AS "accountName",p.telegram_user_id::text AS "userId",
   p.chat_id::text AS "chatId",p.title,p.username,p.state AS status,p.reason,p.last_error AS "lastError",
@@ -96,16 +98,19 @@ export class AccessRegistry implements GroupAccess {
   readonly #pool: Pool;
   readonly #online: () => Session[];
   readonly #refresh: (session: Session) => void;
+  readonly #load: (session: Session) => number | null;
 
-  constructor(pool: Pool, sessions: () => Session[], refresh: (session: Session) => void) {
+  constructor(pool: Pool, sessions: () => Session[], refresh: (session: Session) => void,
+    load: (session: Session) => number | null = () => 0) {
     this.#pool = pool;
     this.#online = sessions;
     this.#refresh = refresh;
+    this.#load = load;
   }
 
   #sessions() {
     const list = this.#online();
-    return [list.map(s=>s.accountName),list.map(s=>s.userId)];
+    return [list.map(s=>s.accountName),list.map(s=>s.userId),list.map(this.#load)];
   }
 
   async list(filter: string, search: string, offset: number) {
@@ -154,12 +159,12 @@ export class AccessRegistry implements GroupAccess {
       SELECT c.account,c.synced_at,g.chat_id FROM telegram_unavailable_groups g
       JOIN telegram_accounts a USING(account,telegram_user_id)
       JOIN LATERAL (${candidate}) c ON true
-      WHERE g.account=$3 AND g.telegram_user_id=$4 AND g.chat_id=$5 AND g.revision=$6 AND c.telegram_user_id=$7
-        AND c.account=$8 AND ${clearance} FOR UPDATE OF g
+      WHERE g.account=$4 AND g.telegram_user_id=$5 AND g.chat_id=$6 AND g.revision=$7 AND c.telegram_user_id=$8
+        AND c.account=$9 AND ${clearance} FOR UPDATE OF g
     )
     UPDATE telegram_join_targets t SET account=v.account,status='already_member',join_failures=0,
       membership_observed_at=v.synced_at,recheck_membership=false FROM verified v
-    WHERE t.account=$3 AND t.chat_id=v.chat_id AND t.status IN ('joined','already_member')`,
+    WHERE t.account=$4 AND t.chat_id=v.chat_id AND t.status IN ('joined','already_member')`,
     [...this.#sessions(),accountName,userId,chatId,version,replacement,owner.accountName]);
     if (!result.rowCount) throw failure('ABORTED');
     await db.query(`UPDATE telegram_unavailable_groups SET replacement_account=$1,reason='reassigned',

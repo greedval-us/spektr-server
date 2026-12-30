@@ -7,7 +7,8 @@ export type RequestPriority = 'interactive' | 'messages' | 'maintenance' | 'live
 
 const minuteMs = 60_000;
 const minute = (at: number) => Math.floor(at / minuteMs);
-const counters = () => ({ checks: 0, discussionRequests: 0, cacheHits: 0, requests: 0, queuedRequests: 0, queueMs: 0, busyMs: 0 });
+const counters = () => ({ checks: 0, discussionRequests: 0, cacheHits: 0, requests: 0, queuedRequests: 0, queueMs: 0, busyMs: 0,
+  responses: 0, responseMs: 0, intervals: 0, intervalMs: 0, longestMs: 0 });
 const recentCounters = () => ({ requests5m: 0, checks5m: 0, discussionRequests5m: 0, freshChecks5m: 0, freshRequests5m: 0 });
 
 // Per connection. Keep only method names and counters, never RPC arguments or responses.
@@ -79,11 +80,16 @@ export class RpcActivity {
     return totals;
   }
 
-  discussionCheck(requests: number, fresh: boolean) {
+  discussionCheck(requests: number, fresh: boolean, intervalMs?: number) {
     const now = this.#now();
     const bucket = this.#bucket(now);
     bucket.checks++;
     bucket.discussionRequests += requests;
+    if (intervalMs !== undefined && intervalMs >= 0) {
+      bucket.intervals++;
+      bucket.intervalMs += intervalMs;
+      bucket.longestMs = Math.max(bucket.longestMs, intervalMs);
+    }
     const recent = this.#second(now);
     recent.checks5m++;
     recent.discussionRequests5m += requests;
@@ -123,6 +129,11 @@ export class RpcActivity {
       totals.requests += bucket.requests;
       totals.queuedRequests += bucket.queuedRequests;
       totals.queueMs += bucket.queueMs;
+      totals.responses += bucket.responses;
+      totals.responseMs += bucket.responseMs;
+      totals.intervals += bucket.intervals;
+      totals.intervalMs += bucket.intervalMs;
+      totals.longestMs = Math.max(totals.longestMs, bucket.longestMs);
       totals.busyMs += bucket.busyMs;
     }
     if (this.#queued) totals.busyMs += Math.max(0, now - Math.max(from, this.#busySince));
@@ -179,7 +190,12 @@ export class RpcActivity {
         this.#methods.set(method, counts);
         try { return await send(signal); }
         finally {
-          this.#elapsed += Math.max(0, this.#now() - started);
+          const finished = this.#now();
+          const elapsed = Math.max(0, finished - started);
+          const response = this.#bucket(finished);
+          response.responses++;
+          response.responseMs += elapsed;
+          this.#elapsed += elapsed;
           this.#finished++;
         }
       });

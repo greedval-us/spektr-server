@@ -30,10 +30,12 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
   const versions = new Map();
   /** @type {Map<string,number>} */
   const tops = new Map();
+  /** @type {Map<string,number>} */
+  const discussionTops = new Map();
   // New arrivals can move above a failed offset. Restart with a fresh index.
   const { rows, stalled } = await reads.run('messages.GetDialogs', attempt => readDialogIndex(invoke,
     attempt === 1 ? unreadSchedule.pageSize : unreadSchedule.dialogRetryPageSize));
-  for (const [id, { dialog, entity, topDate, head }] of rows) {
+  for (const [id, { dialog, entity, topDate, head, skipThread }] of rows) {
     if (!isReadableGroup(entity)) continue;
     if (!canReadChat(id)) {
       health?.chat(id, 'paused');
@@ -54,6 +56,7 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
       pending.set(id, { entity, topics: { offsets: new Set(), complete: new Map(), offsetTopic: 0, offsetDate: 0, offsetId: 0 } });
     } else {
       tops.set(id, dialog.topMessage);
+      if (!skipThread && discussions.has(id)) discussionTops.set(id, dialog.topMessage);
       const range = dialogRange(dialog, historyKey(id), snapshot);
       if (range) pending.set(id, { entity, ...range });
       if (snapshot && !entity.noforwards) health?.timeline?.(id, topDate, !!range);
@@ -64,7 +67,7 @@ export async function unreadDialogs(invoke, includeDiscussions, canReadChat = ()
     }
     if (!entity.noforwards && !forum) health?.chat(id, pending.has(id) ? 'checking' : 'current');
   }
-  return { pending: [...pending.values()], discussions, discussionHeads, readable, versions, tops, stalled };
+  return { pending: [...pending.values()], discussions, discussionHeads, readable, versions, tops, discussionTops, stalled };
 }
 
 /** @param {Awaited<ReturnType<typeof unreadDialogs>>} dialogs

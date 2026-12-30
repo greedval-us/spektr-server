@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { JoinCandidates } from '../src/modules/targets/domain/join-candidates.ts';
 import { SessionHealth } from '../src/modules/sessions/domain/session-health.ts';
+import { replacementLoad } from '../src/modules/targets/domain/assignment-plan.ts';
 
 const account = (accountName, options) => ({
   accountName, acceptsJoins: true, atCapacity: false, restricted: false, paced: false, ...options,
@@ -15,6 +16,32 @@ const measured = (name, changes = {}, waiting = 0) => account(name, { groups: 30
     ...changes } });
 const assignment = (rows, pending = 100) => new JoinCandidates(rows, new Set(),
   { pending, oldestSeconds: 86400, secondsSinceAssignment: 10000 });
+
+test('040 recent check throughput limits admission even when theoretical capacity is ample', () => {
+  const speed = { observedSeconds: 300, requests5m: 40, freshChecks5m: 4, oldestUncheckedSeconds: 100 };
+  const queue = assignment([measured('slow', { ...speed, freshChecks5m: 3 }), measured('ready', speed, 2)]);
+  assert.equal(queue.plan.next, 'ready');
+  assert.equal(queue.plan.allocations.get('slow').reason, 'deadline_risk');
+  assert.equal(queue.plan.allocations.get('ready').planned, 2);
+  for (const changes of [{ freshChecks5m: 0 }, { oldestUncheckedSeconds: 1800 }]) {
+    const guarded = assignment([measured('reader', { ...speed, ...changes })]);
+    assert.equal(guarded.plan.next, undefined);
+    assert.equal(guarded.assign(target('joining', 'reader')).accountName, 'reader');
+  }
+  assert.equal(assignment([measured('cold', { ...speed, observedSeconds: 59, freshChecks5m: 0 })]).plan.next, 'cold');
+});
+
+test('040 age, RPC bursts and observed sweep speed break ties between equal-size accounts', () => {
+  const base = { observedSeconds: 300, requests5m: 30, freshChecks5m: 18, oldestUncheckedSeconds: 20 };
+  const light = measured('light', base);
+  for (const delta of [{ oldestUncheckedSeconds: 220 }, { freshChecks5m: 5 }, { requests5m: 100 }]) {
+    const busy = measured('busy', { ...base, ...delta });
+    assert.equal(assignment([busy, light]).plan.next, 'light');
+    assert.ok(replacementLoad(busy.workload) > replacementLoad(light.workload));
+  }
+  assert.equal(replacementLoad({ ...light.workload, suspended: true }), null);
+  assert.equal(replacementLoad({ ...light.workload, oldestUncheckedSeconds: 1801 }), null);
+});
 
 test('039 fresh coverage risk blocks only new assignments, even under the critical recovery exception', () => {
   for (const pressure of ['normal', 'elevated', 'high', 'critical']) {

@@ -201,6 +201,33 @@ test('038 an empty guest poll saves only the association lookup, never the curso
   assert.ok(f.calls[0] instanceof Api.channels.GetFullChannel);
 });
 
+test('040 plain guest traffic saves a lookup without advancing history or hiding replies to older posts', async () => {
+  const history = [root(5,15),root(6,16),reply(101,101,6)];
+  const f = fixture(history);
+  f.state.cursor = 100;
+  const probes = new Map();
+  const sampled = [];
+  const scan = () => {
+    const options = managed();
+    options.sweep.probes = probes;
+    return f.scan({...options,onSampled:(...args)=>sampled.push(args)});
+  };
+  await scan();
+  const expiry = probes.get(key.channelId).expires;
+  f.calls.length = 0;
+  history.push(msg(102,102),msg(103,103));
+  await scan();
+  assert.deepEqual(f.calls.map(rpc=>rpc.className),['messages.GetHistory']);
+  assert.deepEqual(sampled,[[key.groupId,101,103]]);
+  assert.equal(f.state.cursor,101);
+  assert.equal(probes.get(key.channelId).expires,expiry);
+  history.push(reply(104,104,5));
+  await scan();
+  assert.ok(f.calls.some(rpc=>rpc instanceof Api.channels.GetFullChannel));
+  assert.deepEqual(f.saved.map(row=>row.origin.postId),['16','15']);
+  assert.equal(f.state.cursor,104);
+});
+
 test('038 a guest probe cannot publish after protection changes or swallow FloodWait', async () => {
   const history = [root(5,15), reply(101,101,5)];
   let restricted = false;

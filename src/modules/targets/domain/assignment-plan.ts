@@ -1,4 +1,4 @@
-import { admission, discussionBudget, GlobalAdmission, joinPause } from './capacity-policy.ts';
+import { admission, discussionBudget, GlobalAdmission, joinPause, measuredCoverage } from './capacity-policy.ts';
 
 export type Workload = {
   pressure?: 'normal'|'elevated'|'high'|'critical';
@@ -22,6 +22,8 @@ export type Workload = {
   overdue300s?: number;
   requests5m?: number;
   freshChecks5m?: number;
+  observedSeconds?: number;
+  oldestUncheckedSeconds?: number;
   requests: number;
   messages: number;
   delay: number;
@@ -41,18 +43,29 @@ export type Allocation = { load: number; planned: number; reason: string; nextSe
 
 // Scores are comparable across sessions. One hundred points corresponds to
 // a busy reference account, not an imposed Telegram membership limit.
-function score(row: Capacity) {
+function score(row: Omit<Capacity, 'accountName' | 'paced'>) {
   const work = row.workload;
   const groups = row.groups ?? 0;
   const waiting = row.waiting ?? 0;
-  const discussions = work?.discussions ?? row.channels ?? 0;
+  const discussions = work?.monitoredChannels ?? work?.discussions ?? row.channels ?? 0;
+  const coverage = work && measuredCoverage(work);
+  const requests = Math.max(work?.requests ?? 0, coverage?.requestsPerHour ?? 0);
   const deferredShare = (work?.deferred ?? 0) / Math.max(1, discussions);
   return 25 * groups / 80 + 25 * discussions / 50 +
-    20 * (work?.requests ?? 0) / 1200 + 15 * (work?.messages ?? 0) / 5000 +
+    20 * requests / 1200 + 15 * (work?.messages ?? 0) / 5000 +
+    10 * (coverage?.age ?? 0) + 10 * (coverage?.utilization ?? 0) +
     10 * Math.min(1, (work?.delay ?? 0) / 900) + 5 * waiting / 10 +
     10 * Math.min(1, (work?.fresh ?? 0) / 180) + 10 * Math.min(1, (work?.localQueueP90Ms ?? work?.queueMs ?? 0) / 5000) +
     10 * Math.min(1, work?.stalled ?? 0) + 15 * Math.min(1, deferredShare) +
     10 * Math.min(1, (work?.rpcMs ?? 0) / 2000);
+}
+
+// A replacement is already collecting this channel. No join slot is needed,
+// but do not propose a paused reader or one missing its collection deadline.
+export function replacementLoad(workload: Workload | undefined) {
+  if (!workload || workload.suspended || workload.recovering || !measuredCoverage(workload).slots) return null;
+  const row = { workload };
+  return Math.round(score(row) + 10 * discussionBudget(row).utilization);
 }
 
 // Raise the lightest accounts together. Compute shares in O(n log n) even

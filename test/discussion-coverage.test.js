@@ -6,6 +6,7 @@ import loader from '@grpc/proto-loader';
 import { SessionHealth } from '../src/modules/sessions/domain/session-health.ts';
 import { createMonitoring } from '../src/modules/monitoring/service.ts';
 import { discussionCoverage, measureCollection } from '../src/modules/monitoring/collection-metrics.ts';
+import { publicationWindow } from '../src/modules/monitoring/comment-delivery.ts';
 
 const dialogs = (...ids) => new Map(ids.map(id => [id, { entity: {} }]));
 const snapshot = (...sessions) => discussionCoverage(new Set(sessions));
@@ -37,7 +38,7 @@ test('coverage ages overlap and only a successful head check resets them, even a
   assert.deepEqual(coverage, {
     total: 4, withoutCounters: 2, withoutNotifications: 3,
     unchecked3m: 4, unchecked5m: 3, unchecked10m: 2, unchecked15m: 1,
-    unchecked180s: 3, unchecked210s: 3, unchecked240s: 3, unchecked300s: 2,
+    unchecked180s: 3, unchecked210s: 3, unchecked240s: 3, unchecked300s: 2, unchecked1800s: 0,
     oldestUncheckedSeconds: 900, atRisk: 4, risks: ['overdue'], sweepSeconds: 1200,
     requests5m: 0, checks5m: 2, discussionRequests5m: 6, freshChecks5m: 1,
     checks: 4, discussionRequests: 10, requestsPerCheck: 2.5, requests: 0,
@@ -53,6 +54,60 @@ test('coverage ages overlap and only a successful head check resets them, even a
   assert.equal(snapshot(h).checks, 0);
   assert.equal(snapshot(h).requestsPerCheck, undefined);
   assert.equal(snapshot(h).observedSeconds, 3600);
+});
+
+test('040 separates actual dispatch from the response, and measures only successive successful group checks', async () => {
+  let now = 1000;
+  const h = new SessionHealth(900_000, () => now);
+  h.discussionIndex(dialogs('a','b'), new Map(), false);
+  await h.rpc.track('messages.GetHistory', send => { now += 750; return send(); }, async () => { now += 120; });
+  h.discussionCheck('a',1,true);
+  assert.equal(snapshot(h).averageCheckIntervalMs, undefined);
+  assert.equal(snapshot(h).averageQueueMs, 750);
+  assert.equal(snapshot(h).averageResponseMs, 120);
+  now += 300000;
+  h.discussionCheck('a',1,false);
+  now += 1500000;
+  assert.equal(snapshot(h).unchecked1800s, 1);
+  now++;
+  assert.equal(snapshot(h).unchecked1800s, 2);
+  h.discussionCheck('a',2,true);
+  now += 10001;
+  h.discussionCheck('a',2,true);
+  assert.equal(snapshot(h).averageCheckIntervalMs,905001);
+  assert.equal(snapshot(h).maximumCheckIntervalMs,1800001);
+  assert.equal(h.delayEvidence('a',1871,1800000),'unchecked');
+  assert.equal(h.delayEvidence('a',1872,1800000),'unknown');
+  assert.equal(h.delayEvidence('other',1871,1800000),'unknown');
+  h.wait(300000);
+  assert.equal(h.delayEvidence('b',now,300000),'waiting');
+  now += 3600001;
+  assert.equal(snapshot(h).maximumCheckIntervalMs,undefined);
+  assert.equal(snapshot(h).averageResponseMs,undefined);
+});
+
+test('040 late arrivals use evidence for the detecting account only and never expose identities on the wire', async () => {
+  let now = 1000;
+  const a = new SessionHealth(900_000, () => now);
+  const b = new SessionHealth(900_000, () => now);
+  a.discussionIndex(dialogs('-12'),new Map(),false);
+  b.wait(300000);
+  now += 1800001;
+  a.discussionCheck('-12',2,true);
+  const delivery = await publicationWindow({ query: async () => ({ rows: [{
+    fromAt: new Date(1000), untilAt: new Date(now), count: 5, onTime: 1, within5m: 0,
+    misses: ['1','2','3','4'].map(session => ({ session, channel:'-12', sent:1000, late30m:true })),
+  }] }) });
+  const list = async () => ['1','2'].map(userId => ({
+    accountName: 'test' + userId, userId, chatId:'-12', mode:'all', pending:0, exhausted:0,
+  }));
+  const monitor = createMonitoring({ list, metrics:async () => ({delivery}) }, {},
+    { healthFor: (_,id) => id==='1' ? a : b }, () => true);
+  const result = (await monitor.list('',0)).performance;
+  assert.equal('delivery' in result,false);
+  assert.equal('misses' in result.commentDelivery,false);
+  assert.deepEqual(result.commentDelivery.late5m,{waiting:1,unchecked:1,unknown:3});
+  assert.deepEqual(result.commentDelivery.late30m,{waiting:0,unchecked:1,unknown:3});
 });
 
 test('pending RPC time counts once, including cancellation, without treating rejected work as a dispatch', async () => {
@@ -263,7 +318,7 @@ test('039 fresh sent-and-detected samples stay distinct from all detections and 
   const pool = { async query(sql) {
     if (sql.includes('AS "measuredComments"')) {
       assert.match(sql, /percentile_disc\(ARRAY\[0\.95,0\.99,1\]\)/);
-      assert.match(sql, /FILTER \(WHERE sent_at >= now\(\)-interval '1 hour'\) AS "freshRanks"/);
+      assert.ok(sql.includes("FILTER (WHERE sent_at >= greatest(now()-interval '1 hour',$1::timestamptz)) AS \"freshRanks\""));
       assert.match(sql, /first_detected_at BETWEEN now\(\)-interval '1 hour' AND now\(\)/);
       return { rows: [totals] };
     }

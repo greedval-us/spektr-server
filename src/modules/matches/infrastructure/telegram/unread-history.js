@@ -254,7 +254,7 @@ export function createUnreadHistory(client, { account = '', userId = '', health,
       trace.stage = 'dialogs';
       const dialogs = await unreadDialogs(invoke, Boolean(discussionStore), canReadChat, snapshot, health, reads);
       const indexedAt = performance.now();
-      if (!dialogs.stalled) tops = dialogs.tops;
+      if (!dialogs.stalled) tops = dialogs.discussionTops;
       heads = dialogs.discussionHeads;
       indexed = true;
       for (const id of dialogs.discussions.keys()) if (!commentsEnabled(id)) dialogs.discussions.delete(id);
@@ -275,6 +275,9 @@ export function createUnreadHistory(client, { account = '', userId = '', health,
         }) : [];
       const fast = eligibleHeads.length > 0;
       const starting = new Map(dialogs.discussions);
+      const multiple = forecast.multiple(starting.keys());
+      const polls = !dialogs.stalled && historyStore && discussionStore?.loadHints && discussionPagesPerSweep === undefined
+        ? deadlines.polls(starting, multiple) : undefined;
       const idle = checks.prepare(dialogs, requested, progress, idleChecks, health);
       if ((fast || restarting) && dialogs.discussions.size) {
         // Serve a full ordinary round before yielding to the next sweep.
@@ -310,7 +313,7 @@ export function createUnreadHistory(client, { account = '', userId = '', health,
       const early = [];
       let deferred = 0;
       if (fast) {
-        const plan = deadlines.plan(eligibleHeads,sweep.probes ?? new Map(),changedDiscussions,forecast.discovery);
+        const plan = deadlines.plan(eligibleHeads,sweep.probes ?? new Map(),changedDiscussions,forecast.discovery,multiple);
         for (const id of eligibleHeads) dialogs.discussions.delete(id);
         wake = plan.wake;
         deferred = plan.deferred;
@@ -328,10 +331,20 @@ export function createUnreadHistory(client, { account = '', userId = '', health,
       const limit = withRecent ? Math.min(discussionSchedule.catchUpPages, pageLimit + discussionSchedule.recentChannels) : pageLimit;
       const rotation = new DiscussionRotation(dialogs.discussions.keys(), snapshot ? snapshot.lastDiscussionId : lastDiscussionId,
         limit, priority, changedDiscussions, progress, restarting ? 1 : busy ? 4 : undefined, [...timed]);
+      const nextRecent = historyStore && !fast ? checks.refreshes(sweep, budget, changedDiscussions,
+        [...priority, ...rotation.urgent, ...rotation.recent], rotation.selected) : undefined;
       await readInRounds(dialogs, { priority, retries: recovery.history, replay, after: snapshot?.lastHistoryChat ?? lastHistoryChat,
         early, drain: deadlines.drain,
-        ...(historyStore && !fast && { nextRecent: checks.refreshes(sweep, budget, changedDiscussions,
-          [...priority, ...rotation.urgent, ...rotation.recent], rotation.selected) }),
+        nextRecent() {
+          if (polls && budget.canRefresh) {
+            const id = polls.take();
+            if (id && !budget.postponed(id)) {
+              sweep.sampled.delete(id);
+              return starting.get(id);
+            }
+          }
+          return nextRecent?.();
+        },
         availableHistory: () => historyPages < historyLimit && budget.available(false),
         saveHistory: async id => {
           await historyStore?.saveHistoryPosition?.(userId, id);
