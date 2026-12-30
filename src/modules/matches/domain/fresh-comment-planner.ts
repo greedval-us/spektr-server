@@ -8,14 +8,15 @@ export class FreshCommentPlanner {
   // Alternate hints, deadlines and lagging heads. A continuous stream in one
   // lane cannot monopolise the checks between chronological pages.
   queue(eligible: ReadonlySet<string>, signals: ReadonlySet<string>,
-    recovering: () => readonly string[] = () => [], now = Date.now) {
+    recovering: () => readonly string[] = () => [], now = Date.now,
+    allowPoll: (id: string) => boolean = () => true) {
     const retryAt = new Map<string, number>();
     let turn = 0;
     const accept = (id: string) => eligible.has(id) && (retryAt.get(id) ?? 0) <= now();
     const lanes = [
       () => [...signals].find(accept),
-      () => this.#cadence.delay() === 0 ? this.#cadence.due().find(accept) : undefined,
-      () => recovering().find(accept),
+      () => this.#cadence.delay() === 0 ? this.#cadence.due().find(id => accept(id) && allowPoll(id)) : undefined,
+      () => recovering().find(id => accept(id) && allowPoll(id)),
     ];
     return () => {
       for (let attempt = 0; attempt < lanes.length; attempt++) {

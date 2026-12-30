@@ -22,7 +22,7 @@ type Candidate = {
 export class RequestDispatcher {
   readonly #pace: GlobalPace;
   readonly #waiting = new Set<Candidate>();
-  readonly #order = new RequestOrder(true);
+  readonly #order = new RequestOrder(true, () => performance.now(), 10 * 60_000);
   #timer: NodeJS.Timeout | undefined;
   #armedAt = Infinity;
   #dispatching = false;
@@ -54,10 +54,11 @@ export class RequestDispatcher {
         result.reject(error);
         return false;
       }
-      const now = performance.now();
-      this.#pace.started(now);
-      try { result.resolve(start(now)); }
+      // Synchronous transport setup (including an event-loop stall) must
+      // not consume the gap reserved after this dispatch.
+      try { result.resolve(start(performance.now())); }
       catch (error) { result.reject(error); }
+      finally { this.#pace.started(performance.now()); }
       return true;
     } };
     signal.addEventListener('abort', cancel, { once: true });

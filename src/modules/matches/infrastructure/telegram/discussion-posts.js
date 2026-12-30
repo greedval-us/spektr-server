@@ -175,5 +175,9 @@ export async function scanDiscussionPosts(options, opened) {
     const next = older.length === limit && lastPost && !CommentWindow.expired(lastPost.date) ? lastPost.id : 0;
     if (next !== offsetId) await store.setRotation({ ...key, offsetId: next });
   }
+  if (isActive() && !more && !options.protectedChat && !options.budget?.unavailable.has(key.channelId)) {
+    if (posts.size) options.onCompleteGroup?.(groupId, checked);
+    else options.budget?.unavailable.add(key.channelId);
+  }
   return isActive() && more;
 }

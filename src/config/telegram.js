@@ -1,3 +1,4 @@
+import { availableParallelism } from 'node:os';
 import { transportLimits } from '../contracts/transport.js';
 import { sessionLimits } from '../contracts/limits.js';
 export { telegramPages, matchKinds, maxMatchViewIds, maxTargetBatchEntries, maxReferenceCodeUnits,
@@ -101,11 +102,17 @@ export const telegramPacing = Object.freeze({
 });
 
 export const discussionSchedule = Object.freeze({
+  // Conservative fallback for readers without a runtime resource sampler.
+  localDeliveries: Math.min(8, Math.max(1, Math.floor(availableParallelism() / 2))),
   pagesPerSweep: 16,
   catchUpPages: 32,
   recoveryPages: 16,
   recentIntervalMs: 30_000,
   linkLifetimeMs: 180_000,
+  stableAssociationMs: 15 * 60_000,
+  quietProbeMs: 4 * 60_000,
+  restartProbeMs: 220_000,
+  restartPages: 24,
   recentChannels: 4,
   recentPages: 3,
   quietIntervalsMs: Object.freeze([5, 10, 20, 30].map(minutes => minutes * 60_000)),

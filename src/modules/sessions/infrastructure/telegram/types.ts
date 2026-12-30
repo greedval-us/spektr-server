@@ -9,7 +9,7 @@ import type { DiscussionStore, HistoryStore, UnreadWaitStore } from '../../../ma
 
 export type AcquireKey = (keyId: string, onLost: () => void) => NonNullable<SessionEntry['keyLock']>;
 export type AccountUpdateOptions = {
-  pressure?: Pick<CollectionPressure, 'paused' | 'wait' | 'live'>;
+  pressure?: Pick<CollectionPressure, 'paused' | 'wait' | 'live' | 'resources'>;
   onMessage: MessageHandlerOptions['onMessage'];
   shouldRead?: MessageHandlerOptions['shouldRead'];
   commentsEnabled?(name: string, user: string, id: string): boolean;

@@ -64,7 +64,7 @@ export async function diagnoseReplies(pool: Pool, userId: string, members: strin
     UPDATE telegram_deferred_replies q SET revision=DEFAULT
     FROM batch b WHERE q.telegram_user_id=$1 AND q.chat_id=b.chat_id
       AND q.message_id=b.message_id AND q.revision=b.revision
-    RETURNING q.chat_id,q.message_id,q.revision,q.attempts,q.edited,q.edit_pts,b.revision AS prior
+    RETURNING q.chat_id,q.message_id,q.revision,q.attempts,q.edited,q.edit_pts,q.root_message_id,b.revision AS prior
   ), leased AS (
     UPDATE telegram_reply_diagnostics d SET revision=c.revision, leased=true, available_at=now()+interval '5 minutes'
     FROM claimed c WHERE d.telegram_user_id=$1 AND d.chat_id=c.chat_id

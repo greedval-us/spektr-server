@@ -20,6 +20,24 @@ test('optional error properties can be omitted or undefined, malformed retry dat
 
 const sessions = [{ accountName: 'first', userId: '1' }, { accountName: 'second', userId: '2' }];
 
+test('alternate overdue approval checks and admissions even if a check fails', async () => {
+  const turns = [];
+  const run = createTargetQueue({
+    connectedSessions: () => sessions,
+    processRemoval: async () => false,
+    reconcileShared: async () => false,
+    async reserve(approval) {
+      turns.push(approval);
+      return { id: '42', accountName: 'first', previousAccount: approval ? 'first' : null, readOnly: approval };
+    },
+    async join(work) {
+      if (work.readOnly) throw Object.assign(Error(), { code: 'UNAVAILABLE' });
+    },
+  });
+  for (let i = 0; i < 4; i++) await run();
+  assert.deepEqual(turns, [true, false, true, false]);
+});
+
 test('leaving a shared chat requires a live membership and unchanged identities on both sides', async () => {
   const job = { chatId: '-21', pair: sessions };
   for (const changed of ['first', 'second', null]) {

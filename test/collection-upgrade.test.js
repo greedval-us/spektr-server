@@ -7,6 +7,7 @@ import { transaction } from '../src/db/pool.js';
 import { dialogRange, historyKey } from '../src/modules/matches/domain/history-position.ts';
 import { createHistoryStore } from '../src/modules/matches/infrastructure/postgres/history-store.ts';
 import { createDiscussionStore } from '../src/modules/matches/infrastructure/postgres/discussion-store.js';
+import { BacklogTrend, measureCollection } from '../src/modules/monitoring/collection-metrics.ts';
 
 const userId = '9007199254740993';
 const key = { userId, channelId: '-1000000000101', groupId: '-1000000000500' };
@@ -20,6 +21,8 @@ async function installPreviousSchema(pool, before='056_') {
     '056_': '055_match_sender.sql', '057_': '056_recent_discussions.sql',
     '058_': '057_collection_safety.sql', '059_': '058_collection_recovery.sql',
     '060_': '059_reply_archives.sql', '061_': '060_reply_schedule.sql',
+    '063_': '062_group_access.sql', '064_': '063_comment_latency.sql',
+    '065_': '064_discussion_hints.sql',
   };
   assert.equal(names.at(-1), previous[before]);
   await transaction(pool, async client => {
@@ -30,6 +33,179 @@ async function installPreviousSchema(pool, before='056_') {
     }
   });
 }
+
+test('038 discussion hints reject invalid identity and counters before any query', async () => {
+  const store = createDiscussionStore({});
+  await assert.rejects(store.loadHints('0'), /Invalid discussion cache identity/);
+  await assert.rejects(store.previousGroups('0'), /Invalid discussion cache identity/);
+  await assert.rejects(store.saveHints('-1', []), /Invalid discussion cache identity/);
+  const check = { ...key, checkedAt: Date.now(), nextAt: Date.now(), cursor: 123, comments: 1, requests: -1 };
+  await assert.rejects(store.saveHints(userId, [check]), /Invalid discussion check/);
+  await assert.rejects(store.saveHints(userId, [{ ...check, requests: 1, groupId: key.channelId }]), /Invalid discussion check/);
+});
+
+test('039 discussion hints reject invalid head and duration measurements before storage', async () => {
+  const store = createDiscussionStore({});
+  const check = { ...key, checkedAt: Date.now(), nextAt: Date.now(), cursor: 123, comments: 1, requests: 2 };
+  for (const change of [{ topId: -1 }, { topId: 2 ** 31 }, { durationMs: 1.1 }, { rpcMs: -1 }, { rpcMs: NaN }]) {
+    await assert.rejects(store.saveHints(userId, [{ ...check, ...change }]), /Invalid discussion check/);
+  }
+});
+
+test('038 to 039 retains untimed observations and persists the measured head independently of history', {
+  skip: !process.env.TEST_DATABASE_URL,
+}, async t => {
+  const pool = await upgradePool(t);
+  await installPreviousSchema(pool, '065_');
+  await seedPositions(pool);
+  const now = Date.UTC(2026, 11, 28, 8, 45, 0, 123);
+  t.mock.method(Date, 'now', () => now);
+  const activity = { hour: Math.floor(now / 3_600_000), checks: 2, requests: 4, empty: 1, comments: 5 };
+  const root = { rootId: 79, postId: 87, postDate: Math.floor(now / 1000) - 400 };
+  await pool.query(`INSERT INTO telegram_discussion_hints
+    (telegram_user_id,channel_id,group_id,position_id,checked_at,next_at,requests,comments,roots,activity)
+    VALUES ($1,$2,$3,450,$4,$5,2,0,$6,$7)`,
+  [userId, key.channelId, key.groupId, new Date(now - 60000), new Date(now), JSON.stringify([root]), JSON.stringify([activity])]);
+  const before = await fullSnapshot(pool);
+  await migrate(pool);
+  await migrate(pool);
+  const store = createDiscussionStore(pool);
+  const old = (await store.loadHints(userId)).get(key.channelId);
+  assert.deepEqual([old.cursor, old.topId, old.durationMs, old.rpcMs, old.checkedAt], [450, undefined, undefined, undefined, now - 60000]);
+  assert.deepEqual(old.roots, [root]);
+  assert.deepEqual(old.day, { checks: 2, requests: 4, empty: 1, comments: 5 });
+  const sample = { channelId: key.channelId, groupId: key.groupId, checkedAt: now, nextAt: now + 30000,
+    cursor: 450, topId: 950, requests: 3, comments: 2, durationMs: 3100, rpcMs: 154 };
+  await store.saveHints(userId, [
+    { ...sample, checkedAt: now - 30000, topId: 800, requests: 1, durationMs: 700, rpcMs: 0 },
+    sample,
+  ]);
+  await store.saveHints(userId, [{ ...sample, checkedAt: now - 1000, topId: 1234, durationMs: 9999 }]);
+  const reopened = createDiscussionStore(pool);
+  const hint = (await reopened.loadHints(userId)).get(key.channelId);
+  assert.deepEqual([hint.cursor, hint.topId, hint.durationMs, hint.rpcMs, hint.checkedAt], [450, 950, 3100, 154, now]);
+  assert.deepEqual(hint.day, { checks: 4, requests: 8, empty: 1, comments: 9, durationMs: 3800,
+    timedChecks: 2, rpcMs: 154, timedRequests: 4 });
+  assert.deepEqual(hint.week, hint.day);
+  assert.equal((await reopened.loadHints('71423')).size, 0);
+  assert.deepEqual(await fullSnapshot(pool), before);
+});
+
+test('037 to 038 preserves authoritative positions and restores bounded discussion hints by Telegram user', {
+  skip: !process.env.TEST_DATABASE_URL,
+}, async t => {
+  const pool = await upgradePool(t);
+  await installPreviousSchema(pool, '064_');
+  await seedPositions(pool);
+  await pool.query(`UPDATE telegram_discussion_cursors SET recent_gaps='[{"floor":560,"before":630}]'`);
+  const before = await fullSnapshot(pool);
+  await migrate(pool);
+  await migrate(pool);
+  assert.deepEqual(await fullSnapshot(pool), before);
+
+  const hour = 3_600_000;
+  let now = Date.UTC(2026, 11, 27, 8, 30, 0, 123);
+  t.mock.method(Date, 'now', () => now);
+  const store = createDiscussionStore(pool);
+  assert.equal((await store.loadHints(userId)).size, 0);
+  assert.deepEqual(await store.previousGroups(userId), new Map([[key.channelId, key.groupId]]));
+  assert.deepEqual(await store.previousGroups('71423'), new Map());
+  const check = (age, comments) => ({
+    channelId: key.channelId, groupId: key.groupId, cursor: 800,
+    checkedAt: now - age * hour, nextAt: now - age * hour + 120000, requests: 2, comments,
+  });
+  const postDate = Math.floor(now / 1000) - 86400;
+  const root = { rootId: 91, postId: 80, postDate };
+  const earlier = { ...check(23, 5), roots: [
+    { ...root, accessHash: 'omit', protectedSource: false },
+    { ...root, rootId: 92, postDate: postDate - 7 * 86400 },
+    { ...root, rootId: 93, postDate: postDate + 2 * 86400 },
+  ] };
+  await store.saveHints(userId, [earlier, check(167, 1), check(24, 3), check(168, 99), check(-1, 100)]);
+  const latest = check(0, 0);
+  await Promise.all([store.saveHints(userId, [latest]), store.saveHints(userId, [latest])]);
+  await store.saveHints(userId, [check(23, 90)]);
+  await store.saveHints('71423', [check(0, 42), { ...check(0, 0), checkedAt: now - 5000 }]);
+  const resumed = createDiscussionStore(pool);
+  const hours = Array(24).fill(0);
+  hours[8] = 3;
+  hours[9] = 6;
+  assert.deepEqual((await resumed.loadHints(userId)).get(key.channelId), {
+    ...latest, roots: [root], day: { requests: 4, comments: 5, checks: 2, empty: 1 },
+    week: { requests: 8, comments: 9, checks: 4, empty: 1 }, hours,
+  });
+  const other = (await resumed.loadHints('71423')).get(key.channelId);
+  assert.equal(other.week.comments, 42);
+  assert.deepEqual(other.day, { requests: 4, comments: 42, checks: 2, empty: 1 });
+  assert.deepEqual(other.roots, []);
+
+  now += hour;
+  const roll = (await resumed.loadHints(userId)).get(key.channelId);
+  assert.equal(roll.week.comments, 8);
+  assert.equal(roll.day.comments, 0);
+  await resumed.saveHints(userId, [{ ...check(0, 1), groupId: '-1000000000501', cursor: 3 }]);
+  const moved = (await resumed.loadHints(userId)).get(key.channelId);
+  assert.deepEqual([moved.groupId, moved.cursor, moved.week.checks, moved.roots], ['-1000000000501', 3, 1, []]);
+  assert.deepEqual(await fullSnapshot(pool), before);
+  now += 168 * hour;
+  assert.equal((await resumed.loadHints(userId)).size, 0);
+
+  const channels = Array.from({ length: 1025 }, (_, i) => ({
+    ...check(0, 0), channelId: String(-i - 1), checkedAt: now - i,
+  }));
+  channels[0].roots = Array.from({ length: 40 }, (_, i) => ({
+    rootId: i + 1, postId: i + 1, postDate: Math.floor(now / 1000) - i,
+  }));
+  await resumed.saveHints(userId, channels);
+  const recent = await resumed.loadHints(userId);
+  assert.equal(recent.size, 1024);
+  assert.ok(!recent.has('-1025'));
+  assert.deepEqual(recent.get('-1').roots, channels[0].roots.slice(0, 32));
+  const count = await pool.query('SELECT count(*)::int AS n FROM telegram_discussion_hints WHERE telegram_user_id=$1', [userId]);
+  assert.equal(count.rows[0].n, 1024);
+});
+
+test('036 backlog ETA needs five minutes of fresh observations and a shrinking queue', () => {
+  const trend = new BacklogTrend();
+  assert.deepEqual(trend.observe(30,0),{});
+  assert.deepEqual(trend.observe(31,30000),{});
+  assert.deepEqual(trend.observe(20,300000),{backlogDelta:-10,recoverySeconds:600});
+  assert.deepEqual(trend.observe(32,330000),{backlogDelta:1});
+  assert.deepEqual(trend.observe(1,900000),{});
+});
+
+test('035 to 036 preserves captures, gaps and retry positions and counts recent comments by channel', {
+  skip: !process.env.TEST_DATABASE_URL,
+}, async t => {
+  const pool = await upgradePool(t);
+  await installPreviousSchema(pool,'063_');
+  await seedPositions(pool);
+  await pool.query(`UPDATE telegram_discussion_cursors SET recent_gaps='[{"floor":560,"before":630}]';
+    INSERT INTO captured_messages(account,chat_id,message_id,body,sent_at,first_detected_at,message_details)
+    SELECT 'reader',-42,n,'sample',now()-(age+lag)*interval '1 second',now()-age*interval '1 second',
+      jsonb_build_object('discussion',jsonb_build_object('channelId',channel))
+    FROM (VALUES (1,10,1801,'a'),(2,2,3,'a'),(3,30,301,'b'),(4,700,901,'c'),
+      (5,3500,2100,'d'),(6,82000,10,'e'),(7,88000,1,'f'),(8,60,3700,'g')) v(n,age,lag,channel)`);
+  const snapshot = async () => [await fullSnapshot(pool),
+    (await pool.query('SELECT * FROM captured_messages ORDER BY id')).rows];
+  const before = await snapshot();
+  await migrate(pool);
+  await migrate(pool);
+  assert.deepEqual(await snapshot(),before);
+  const stats = await measureCollection(pool);
+  assert.equal(stats.comments5m.count,3);
+  assert.equal(stats.comments5m.p50Ms,301000);
+  assert.equal(stats.comments.count,5);
+  assert.equal(stats.comments24h.count,6);
+  assert.deepEqual([stats.onTimeComments, stats.measuredComments], [1, 6]);
+  // Two detections in the last hour were sent before the fresh window.
+  assert.equal(stats.freshComments.count, 4);
+  assert.equal(stats.freshComments.onTime, 1);
+  assert.deepEqual([stats.freshComments.p95Ms, stats.freshComments.p99Ms, stats.freshComments.maximumMs],
+    [1801000, 1801000, 1801000]);
+  assert.equal(stats.history.count,1);
+  assert.deepEqual([stats.delayed5m,stats.delayed15m,stats.delayed30m],[3,2,1]);
+});
 
 async function seedPositions(pool) {
   await pool.query(`

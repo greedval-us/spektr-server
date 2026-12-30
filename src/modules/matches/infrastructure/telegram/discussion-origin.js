@@ -68,9 +68,11 @@ export async function resolveDiscussionRoot(root, { rootId, groupId, channelId, 
   return origin;
 }
 
-export function createDiscussionResolver() {
+/** @param {DiscussionOrigin} [initial] */
+export function createDiscussionResolver(initial) {
   /** @type {Map<string, DiscussionOrigin>} */
   const roots = new Map();
+  if (initial) roots.set([initial.discussionChatId, initial.channelId, initial.rootId].join(':'), initial);
   /** @param {{message:Api.Message, groupId:string, channelId:string, loadRoot:LoadRoot, verifyPost?:VerifyPost}} options */
   return async function resolve({ message, groupId, channelId, loadRoot, verifyPost }) {
     if (!(message instanceof Api.Message) || groupId === channelId || !channelMatches(message.peerId, groupId)) return null;

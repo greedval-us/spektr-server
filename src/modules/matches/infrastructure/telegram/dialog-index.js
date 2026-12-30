@@ -2,6 +2,7 @@
 /** @import { Invoke } from '../../../../telegram/types.ts' */
 import { Api, helpers, utils } from 'teleproto';
 import { unreadSchedule } from '../../../../config/telegram.js';
+import { discussionHead } from './discussion-post.ts';
 
 /** @typedef {Api.messages.Dialogs | Api.messages.DialogsSlice} DialogPage */
 /** @typedef {Map<string, Api.TypeChat | Api.User>} DialogEntities */
@@ -51,7 +52,7 @@ class DialogPagination {
   #total = 0;
   #unchangedPages = 0;
   stalled = false;
-  /** @type {Map<string, {dialog: Api.Dialog, entity: Api.TypeChat | Api.User | undefined, topDate: number}>} */
+  /** @type {Map<string, {dialog: Api.Dialog, entity: Api.TypeChat | Api.User | undefined, topDate: number, head: ReturnType<typeof discussionHead>}>} */
   rows = new Map();
   /** @type {Set<string>} */
   #offsets = new Set();
@@ -60,18 +61,19 @@ class DialogPagination {
   accept(page) {
     const previousSize = this.rows.size;
     const entities = dialogEntities(page);
-    /** @type {Map<string, number>} */
-    const dates = new Map();
+    /** @type {Map<string, Api.TypeMessage>} */
+    const messages = new Map();
     for (const m of page.messages) {
-      if (m.peerId) dates.set(utils.getPeerId(m.peerId) + ':' + m.id, messageDate(m));
+      if (m.peerId) messages.set(utils.getPeerId(m.peerId) + ':' + m.id, m);
     }
     for (const dialog of page.dialogs) {
       if (!(dialog instanceof Api.Dialog)) continue;
       const id = utils.getPeerId(dialog.peer);
       const previous = this.rows.get(id);
       if (!previous || dialog.topMessage >= previous.dialog.topMessage) {
+        const top = messages.get(id + ':' + dialog.topMessage);
         this.rows.set(id, { dialog, entity: entities.get(id) ?? previous?.entity,
-          topDate: dates.get(id + ':' + dialog.topMessage) ?? 0 });
+          topDate: messageDate(top), head: discussionHead(top) });
       }
     }
     if (!(page instanceof Api.messages.DialogsSlice)) return false;

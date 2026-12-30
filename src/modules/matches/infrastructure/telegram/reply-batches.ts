@@ -1,6 +1,7 @@
 import { Api, utils } from 'teleproto';
 import type { PendingReply } from '../../ports/history.ts';
 import { replyAttemptLimit } from '../../domain/reply-disposition.ts';
+import { isTelegramMessageId } from '../../domain/message.ts';
 import { ReplyHistoryProbe } from './reply-history-probe.ts';
 import { indexReplies } from './reply-check.ts';
 import type { LoadRoot, MessageReader, Unread } from './types.ts';
@@ -18,6 +19,7 @@ type Recovery = { final: ReadonlySet<number>; probe: ReplyHistoryProbe };
 // the member cache, even when a membership is published mid-sweep.
 export class ReplyBatches {
   readonly #ids = new Map<string, number[]>();
+  readonly #roots = new Map<string, Set<number>>();
   readonly #memberOnly = new Map<string, Set<number>>();
   readonly #lastChance = new Map<string, Set<number>>();
   readonly #memberPages = new WeakMap<Entity, Promise<ReplyPage>>();
@@ -27,10 +29,15 @@ export class ReplyBatches {
 
   constructor(client: MessageReader['client'], due: PendingReply[]) {
     this.#client = client;
-    for (const { chatId, messageId, attempts, diagnostic } of due) {
+    for (const { chatId, messageId, rootId, attempts, diagnostic } of due) {
       const ids = this.#ids.get(chatId) ?? [];
       ids.push(messageId);
       this.#ids.set(chatId, ids);
+      if (isTelegramMessageId(rootId) && rootId < messageId) {
+        const roots = this.#roots.get(chatId) ?? new Set<number>();
+        roots.add(rootId);
+        this.#roots.set(chatId, roots);
+      }
       if (diagnostic) {
         const restricted = this.#memberOnly.get(chatId) ?? new Set<number>();
         restricted.add(messageId);
@@ -51,16 +58,35 @@ export class ReplyBatches {
 
   async #loadPage(entity: Entity, ids: number[], request: Request, start: number, visitor: boolean): Promise<ReplyPage> {
     const rejected = new Set<number>();
-    const messages = await this.#fetch(entity, ids, request);
-    const byId = indexReplies(messages, utils.getPeerId(entity), new Set(ids), { preview: visitor, rejected });
+    const chatId = utils.getPeerId(entity);
+    const wanted = new Set(ids);
+    // Keep one Telegram request (100 IDs) and the existing 48-marker cap.
+    // Stored roots are lookup hints only. The live reply header selects the root.
+    // A missing diagnostic reply can be archived. Keep its evidence isolated
+    // from extra IDs, including those from ordinary checks in the same batch.
+    const roots = !visitor && !this.#memberOnly.has(chatId) && entity instanceof Api.Channel && entity.megagroup
+      ? this.#roots.get(chatId) : undefined;
+    const prefetched = new Map<number, Api.Message | undefined>();
+    for (const root of roots ?? []) {
+      if (wanted.size >= 100) break;
+      if (!wanted.has(root)) prefetched.set(root, undefined);
+      wanted.add(root);
+    }
+    const messages = await this.#fetch(entity, [...wanted], request);
+    const byId = indexReplies(messages, chatId, wanted, { preview: visitor, rejected });
+    for (const id of prefetched.keys()) {
+      if (rejected.has(id)) prefetched.delete(id);
+      else prefetched.set(id, byId.get(id));
+      byId.delete(id);
+    }
     const peer = utils.getInputPeer(entity);
     const reader = { client: this.#client, request };
-    const final = visitor ? undefined : this.#lastChance.get(utils.getPeerId(entity));
+    const final = visitor ? undefined : this.#lastChance.get(chatId);
     const recovery = final && { final, probe: new ReplyHistoryProbe(reader, peer) };
     const message = recovery ? await recovery.probe.supplement(byId, recovery.final, rejected) : byId.get.bind(byId);
     // Keep queue order even if getMessages and getHistory return different orders.
     const page = ids.flatMap(id => byId.get(id) ?? []);
-    const loadRoot = createRootLoader(reader, { page, peer, start });
+    const loadRoot = createRootLoader(reader, { page, peer, start }, prefetched);
     const root: LoadRoot = async id => {
       const candidate = await loadRoot(id, 0);
       return candidate instanceof Api.MessageEmpty ? undefined : candidate;

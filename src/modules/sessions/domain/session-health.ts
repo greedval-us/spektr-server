@@ -1,6 +1,8 @@
 import { RollingVolume } from './rolling-volume.ts';
 import { RpcActivity } from './rpc-activity.ts';
+import { discussionProjection } from './discussion-projection.ts';
 import { DiscussionProgress } from '../../matches/domain/discussion-progress.ts';
+import { discussionSchedule } from '../../../config/telegram.js';
 
 export type Reading = 'current' | 'visitor' | 'paused' | 'unavailable' | 'protected' | 'error' | 'checking' | 'lagging' | 'pending';
 type Chat = { state: Reading; expires?: number | undefined; checked: number };
@@ -24,9 +26,21 @@ export class SessionHealth {
   workload() {
     const { hour, day } = this.#volume.totals(this.#now());
     const rpc = this.rpc.summary();
+    const admission = this.rpc.admission?.();
     const discussions = this.discussions.summary();
+    const coverage = this.discussionCoverage();
     return {
       pressure: this.rpc.pressure?.() ?? 'normal',
+      ...admission,
+      ...(rpc.accountGapMs !== undefined && { accountGapMs: rpc.accountGapMs }),
+      ...(coverage && {
+        monitoredChannels: coverage.total, atRisk: coverage.atRisk, overdue300s: coverage.unchecked300s,
+        requests5m: coverage.requests5m, freshChecks5m: coverage.freshChecks5m,
+        ...(coverage.sweepSeconds !== undefined && { sweepSeconds: coverage.sweepSeconds }),
+        ...(coverage.capacity !== undefined && { capacity: coverage.capacity }),
+        ...(coverage.requestsPerFreshCheck !== undefined && { requestsPerFreshCheck: coverage.requestsPerFreshCheck }),
+      }),
+      recovering: rpc.recovering ?? false,
       queueMs: Math.max(rpc.usage.averageQueueMs, this.rpc.waitTimes.snapshot()?.p90Ms ?? 0),
       rpcMs: rpc.averageMs,
       stalled: discussions.stalledDiscussions ?? 0,
@@ -72,8 +86,98 @@ export class SessionHealth {
   #matched = 0;
   #sweep: SweepMetrics | undefined;
   #comments = new Map<string, Reading>();
+  readonly #coverage = new Map<string, { since: number; counter: boolean; notification?: number; unavailable?: boolean }>();
+  readonly #earlyNotifications = new Map<string, number>();
+  #indexed = false;
+
+  // Snapshot only scalar coverage information before the rotation removes
+  // quiet dialogs. A partial scan cannot prove an unseen channel disappeared.
+  discussionIndex(discussions: ReadonlyMap<string, { entity: { noforwards?: boolean | undefined } }>,
+    heads: ReadonlyMap<string, unknown>, stalled: boolean) {
+    const now = this.#now();
+    if (!stalled) {
+      this.#indexed = true;
+      for (const id of this.#coverage.keys()) if (!discussions.has(id)) this.#coverage.delete(id);
+    }
+    for (const [id, { entity }] of discussions) {
+      if (entity.noforwards) {
+        this.#coverage.delete(id);
+        continue;
+      }
+      const row = this.#coverage.get(id) ?? { since: now, counter: false };
+      row.counter = heads.has(id);
+      const early = this.#earlyNotifications.get(id);
+      if (early !== undefined) row.notification = early;
+      this.#coverage.set(id, row);
+      this.#earlyNotifications.delete(id);
+    }
+    if (!stalled) this.#earlyNotifications.clear();
+  }
+
+  discussionNotification(id: string) {
+    const row = this.#coverage.get(id);
+    if (row) row.notification = this.#now();
+    else {
+      // Push can precede the first dialog index after connection.
+      this.#earlyNotifications.set(id, this.#now());
+      if (this.#earlyNotifications.size > discussionSchedule.maxPendingPostUpdates) {
+        this.#earlyNotifications.delete(this.#earlyNotifications.keys().next().value!);
+      }
+    }
+  }
+
+  discussionCheck(id: string, requests: number, fresh: boolean) {
+    const row = this.#coverage.get(id);
+    if (!row) return;
+    this.rpc.discussionCheck(requests, fresh);
+    if (fresh) {
+      row.since = this.#now();
+      row.unavailable = false;
+    }
+  }
+
+  discussionCoverage() {
+    if (!this.#indexed) return;
+    const now = this.#now();
+    const ages = [];
+    const coverage = { total: 0, withoutCounters: 0, withoutNotifications: 0,
+      unchecked3m: 0, unchecked5m: 0, unchecked10m: 0, unchecked15m: 0,
+      unchecked180s: 0, unchecked210s: 0, unchecked240s: 0, unchecked300s: 0 };
+    for (const row of this.#coverage.values()) {
+      if (row.unavailable) continue;
+      coverage.total++;
+      if (!row.counter) coverage.withoutCounters++;
+      if (row.notification === undefined || row.notification > now || now - row.notification >= 3_600_000) {
+        coverage.withoutNotifications++;
+      }
+      const elapsed = Math.max(0, now - row.since);
+      ages.push(elapsed / 1000);
+      if (elapsed > 180_000) coverage.unchecked180s++;
+      if (elapsed > 210_000) coverage.unchecked210s++;
+      if (elapsed > 240_000) coverage.unchecked240s++;
+      if (elapsed > 300_000) coverage.unchecked300s++;
+      if (elapsed >= 180_000) coverage.unchecked3m++;
+      if (elapsed >= 300_000) coverage.unchecked5m++;
+      if (elapsed >= 600_000) coverage.unchecked10m++;
+      if (elapsed >= 900_000) coverage.unchecked15m++;
+    }
+    const hour = this.rpc.hour();
+    const recent = this.rpc.recent();
+    const projection = discussionProjection({
+      ...recent, ages, observedSeconds: hour.observedSeconds, waitSeconds: Math.max(0, this.#waitUntil - now) / 1000,
+      stale: this.#phase === 'error' || now - this.#lastProgress > this.#staleMs,
+      recovering: Boolean(this.discussions.summary().recoveringDiscussions),
+      pressure: this.rpc.pressure?.() ?? 'normal', admission: this.rpc.admission?.(), pacing: this.rpc.pacing?.(),
+    });
+    return { ...coverage, ...hour, ...recent, ...projection };
+  }
+
   commentsState(id: string) { return this.#comments.get(id); }
-  comments(id: string, state: Reading) { this.#comments.set(id, state); }
+  comments(id: string, state: Reading) {
+    this.#comments.set(id, state);
+    const row = this.#coverage.get(id);
+    if (row && (state === 'unavailable' || state === 'protected' || state === 'paused')) row.unavailable = true;
+  }
   #requests = new Set<string>();
   prioritize(id: string) { this.#requests.add(id); }
   takeRequests() {
@@ -158,7 +262,9 @@ export class SessionHealth {
       discussions.recoveringDiscussions || Array.from(this.#chats.values()).some(chat => chat.state === 'lagging'));
     const collectionState = !hasRules ? 'no_rules' : this.waiting ? 'waiting' : stale ? 'stale' : behind ? 'lagging' : this.#phase;
     const requestWait = this.rpc.waitTimes.snapshot();
+    const admission = this.rpc.admission?.();
     return { ...(requestWait && { requestWait }), rpcActivity: this.rpc.summary(), collectionState, failedChats, ...this.#sweep,
+      ...(admission && { schedulerSparePercent: admission.schedulerSparePercent, localQueueP90Ms: admission.localQueueP90Ms }),
       ...discussions,
       ...(this.#plan && { assignmentLoad: this.#plan.load, plannedGroups: this.#plan.planned, assignmentReason: this.#plan.reason,
         nextAssignmentSeconds: this.#plan.nextSeconds }),

@@ -3,10 +3,12 @@ import { replyPageSize } from '../../../../config/telegram.js';
 import { replyAttemptLimit } from '../../domain/reply-disposition.ts';
 import type { PendingReply } from '../../ports/history.ts';
 
-export type ReplyRow = Omit<PendingReply, 'editPts'> & { attempts: number; editPts: number | null };
+export type ReplyRow = Omit<PendingReply, 'editPts' | 'rootId'> & {
+  attempts: number; editPts: number | null; rootId: number | null;
+};
 
 export const fields = `SELECT chat_id::text AS "chatId", message_id AS "messageId",
-  revision::text, attempts, edited, edit_pts AS "editPts"`;
+  revision::text, attempts, edited, edit_pts AS "editPts", root_message_id AS "rootId"`;
 // Recheck the database even for a stale dialog list or an in-flight Telegram RPC.
 // A fresh membership snapshot can confirm admission ahead of the approval worker.
 export const admitted = `last_reason NOT IN ('before_join','root_restricted') AND chat_id NOT IN (
@@ -43,7 +45,7 @@ export function replySelection(userId: string, priority?: ReadonlySet<string>, r
     reserve(`attempts>=${replyAttemptLimit} AND retry_at IS NOT NULL`),
   ];
   const selection = `WITH eligible AS MATERIALIZED (
-      SELECT chat_id, message_id, revision, attempts, edited, edit_pts, scheduled_at, retry_at, last_reason, review_pending
+      SELECT chat_id, message_id, revision, attempts, edited, edit_pts, root_message_id, scheduled_at, retry_at, last_reason, review_pending
       ${available}
     ), reserved AS ((${reserves.join(') UNION (')})),
     batch AS (SELECT * FROM reserved UNION (SELECT * FROM eligible ${oldest} LIMIT ${replyPageSize}))

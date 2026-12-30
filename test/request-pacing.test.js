@@ -21,11 +21,45 @@ function fixture(t, settings = telegramRequestSchedule, waits = {}) {
       starts.push([id, performance.now()]);
       return send?.();
     }, signal, method, check, priority);
-    return Object.assign(submit, { pacing: schedule.pacing });
+    return Object.assign(submit, { pacing: schedule.pacing, admission: schedule.admission });
   };
   const tick = async ms => { t.mock.timers.tick(ms); await turn(); };
   return { account, starts, tick };
 }
+
+test('synchronous transport setup cannot shorten either request gap', async t => {
+  const {account,starts,tick} = fixture(t);
+  const a = account('a');
+  const jobs = [a('live',{send: () => t.mock.timers.tick(180)}),a(),account('b')()];
+  await turn();
+  await tick(299);
+  assert.deepEqual(starts,[['a',0]]);
+  await tick(1);
+  await tick(699);
+  assert.deepEqual(starts,[['a',0],['b',480]]);
+  await tick(1);
+  await Promise.all(jobs);
+  assert.deepEqual(starts.at(-1),['a',1180]);
+});
+
+test('admission measures local queueing separately and expires occupied global time', async t => {
+  const { account, tick, starts } = fixture(t);
+  const first = account('a'), last = account('b');
+  assert.equal(first.admission().localQueueP90Ms, undefined);
+  const pending = [first(), first(), last()];
+  await turn();
+  await tick(300);
+  assert.equal(last.admission().localQueueP90Ms, 0);
+  await tick(700);
+  await Promise.all(pending);
+  assert.equal(first.admission().localQueueP90Ms, 1000);
+  assert.deepEqual(starts, [['a', 0], ['b', 300], ['a', 1000]]);
+  assert.equal(last.admission().schedulerSparePercent, 98);
+  await tick(60000);
+  assert.equal(last.admission().schedulerSparePercent, 100);
+  await tick(3600000);
+  assert.equal(last.admission().localQueueP90Ms, undefined);
+});
 
 test('ready accounts share the next slot by priority, then FIFO, even with a slow RPC', async t => {
   const { account, starts, tick } = fixture(t);
@@ -333,16 +367,20 @@ test('correlated floods slow an already queued account before the database write
   });
   await assert.rejects(account('a')('live', { send: flood }), blocked);
   const second = assert.rejects(account('b')('live', { send: flood }), blocked);
-  const pending = account('c')('background');
+  const healthy = account('c');
+  const pending = healthy('background');
   await turn();
   await tick(300);
   assert.deepEqual(starts, [['a', 0], ['b', 300]]);
+  assert.equal(healthy.admission().slowing, true);
   await tick(374);
   assert.equal(starts.length, 2);
   await tick(1);
   gate.resolve();
   await Promise.all([second, pending]);
   assert.deepEqual(starts.at(-1), ['c', 675]);
+  await tick(60000);
+  assert.equal(healthy.admission().slowing, false);
 });
 
 for (const adaptive of [false, true]) {

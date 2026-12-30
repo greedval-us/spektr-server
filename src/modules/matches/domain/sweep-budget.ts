@@ -28,8 +28,24 @@ export class SweepBudget {
 
   #history = 0;
   #busy = false;
-  limitRecovery() { this.#busy = true; }
+  #firstPass = false;
+  prioritizeFirstPass() { this.#firstPass = true; }
+  #refreshLimit = maxDiscussionRequests / 4;
+  limitRecovery() {
+    this.#busy = true;
+    this.#refreshLimit = 8;
+  }
+
+  // Borrow only from this sweep's discussion quota. A busy reader still
+  // reserves at least three quarters for ordinary visits and gap recovery.
+  prioritizeFresh(lagSeconds: number) {
+    if (!this.#busy) return;
+    const limit = lagSeconds >= 180 ? maxDiscussionRequests / 4 : lagSeconds >= 60 ? 16 : 8;
+    this.#refreshLimit = Math.max(this.#refreshLimit, limit);
+  }
   recentLimit(refresh = false) {
+    // A sampled head saves its remaining ranges for the next recovery round.
+    if (this.#firstPass) return 1;
     // A loaded reader leaves reverse pagination to scheduled recovery.
     if (this.#busy) return refresh ? 1 : 2;
     return discussionSchedule.recentPages;
@@ -55,8 +71,11 @@ export class SweepBudget {
 
   // A checkpoint can finish its page, but cannot keep consuming ordinary turns.
   get canRefresh() {
-    const limit = this.#busy ? 8 : maxDiscussionRequests / 4;
-    return this.available(true) && this.#refresh < limit;
+    return this.available(true) && this.#refresh < this.#refreshLimit;
+  }
+
+  get canPoll() {
+    return !this.#busy || this.#refresh < 8;
   }
 
   nextLimit(selected: number, elapsedMs: number, overdue: boolean) {

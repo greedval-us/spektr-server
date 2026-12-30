@@ -16,21 +16,25 @@ const maxOvertakes = 4;
 // Under sustained contention. Unused slots immediately serve other work.
 
 const shares = { fresh: 30, messages: 25, recovery: 12, live: 10, retry: 8, background: 8, maintenance: 5, join: 2 };
+const urgentShares = { fresh: 45, messages: 25, recovery: 7, live: 10, retry: 5, background: 3, maintenance: 3, join: 2 };
+const restartShares = { fresh: 65, messages: 20, recovery: 5, live: 5, retry: 2, background: 1, maintenance: 1, join: 1 };
 type Lane = keyof typeof shares;
 const lanes = Object.keys(shares) as Lane[];
 
 // Smooth weighted round robin. Build once, so dispatch remains O(number of waiters).
-function serviceCycle() {
+function serviceCycle(weights: typeof shares) {
   const debt = new Map<Lane,number>();
-  const total = Object.values(shares).reduce((sum,n) => sum + n,0);
+  const total = Object.values(weights).reduce((sum,n) => sum + n,0);
   return Array.from({ length: total }, () => {
-    for (const lane of lanes) debt.set(lane, (debt.get(lane) ?? 0) + shares[lane]);
+    for (const lane of lanes) debt.set(lane, (debt.get(lane) ?? 0) + weights[lane]);
     const best = lanes.reduce((a,b) => debt.get(a)! >= debt.get(b)! ? a : b);
     debt.set(best,debt.get(best)! - total);
     return best;
   });
 }
-const serviceOrder = serviceCycle();
+const serviceOrder = serviceCycle(shares);
+const urgentOrder = serviceCycle(urgentShares);
+const restartOrder = serviceCycle(restartShares);
 
 // Local and global queues each maintain their own fairness counter. A delayed
 // account cannot use an overtake or block the oldest ready request.
@@ -38,7 +42,37 @@ export class RequestOrder {
   readonly #weighted: boolean;
   #slot = 0;
 
-  constructor(weighted = false) { this.#weighted = weighted; }
+  readonly #now: () => number;
+  #freshSince: number | undefined;
+  #recoverySince: number | undefined;
+  #messagesSince: number | undefined;
+  #urgent = false;
+  #restarting = false;
+  readonly #startupUntil: number;
+
+  constructor(weighted = false, now = () => performance.now(), startupMs = 0) {
+    this.#weighted = weighted;
+    this.#now = now;
+    this.#startupUntil = now() + startupMs;
+  }
+
+  // Change weights only on cycle boundaries so bursts cannot consume another
+  // lane's reservation. Restore the recovery share under sustained contention.
+  #preferred(fresh: boolean, recovery: boolean, messages: boolean) {
+    if (!this.#weighted) return;
+    const now = this.#now();
+    this.#freshSince = fresh ? this.#freshSince ?? now : undefined;
+    this.#recoverySince = recovery ? this.#recoverySince ?? now : undefined;
+    this.#messagesSince = messages ? this.#messagesSince ?? now : undefined;
+    if (!this.#slot) {
+      this.#restarting = fresh && now < this.#startupUntil &&
+        (this.#messagesSince === undefined || now - this.#messagesSince < 60000) &&
+        (this.#recoverySince === undefined || now - this.#recoverySince < 120000);
+      this.#urgent = this.#freshSince !== undefined && now - this.#freshSince >= 60000 &&
+        (this.#recoverySince === undefined || now - this.#recoverySince < 120000);
+    }
+    return (this.#restarting ? restartOrder : this.#urgent ? urgentOrder : serviceOrder)[this.#slot];
+  }
 
   #lastWasProbe = false;
   #overtakes = 0;
@@ -76,11 +110,13 @@ export class RequestOrder {
     }
     if (!this.#lastWasProbe) yield* probes;
     yield* groups.interactive;
-    const preferred = this.#weighted ? serviceOrder[this.#slot] : undefined;
+    const preferred = this.#preferred(groups.fresh.length > 0, groups.recovery.length > 0, groups.messages.length > 0);
     if (preferred) yield* groups[preferred];
     // Lend idle slots without moving another class's reservation.
     if (preferred === 'messages') yield* groups.background;
     if (preferred === 'maintenance') yield* groups.retry;
+    // Discover changed dialogs sooner when no join is ready.
+    if (preferred === 'join') yield* groups.maintenance;
     for (const key of ['live','fresh','messages','background','recovery','maintenance','retry','join'] as const) {
       if (key !== preferred) yield* groups[key];
     }

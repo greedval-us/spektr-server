@@ -8,7 +8,19 @@ export class DiscussionCadence {
   readonly #now: () => number;
   constructor(now = Date.now) { this.#now = now; }
 
-  complete(id: string, count: number, version?: string) {
+  deadline(id: string, interval?: number) {
+    const row = this.#plans.get(id);
+    if (row && interval) row.deadline = Math.min(row.deadline, row.checked + interval);
+    return row?.deadline;
+  }
+
+  shortenQuietWaits(exclude?: ReadonlyMap<string, unknown>) {
+    for (const [id, row] of this.#plans) {
+      if (row.empty && !exclude?.has(id)) row.deadline = Math.min(row.deadline, row.checked + discussionSchedule.quietProbeMs);
+    }
+  }
+
+  complete(id: string, count: number, version?: string, spare = false) {
     const old = this.#plans.get(id);
     const empty = count ? 0 : (old?.version === version ? old?.empty ?? 0 : 0) + 1;
     const checked = this.#now();
@@ -17,7 +29,8 @@ export class DiscussionCadence {
     const perMinute = count * 60_000 / Math.max(15_000, checked - (old?.checked ?? checked - 60_000));
     const interval = !count ? quiet[Math.min(empty, quiet.length) - 1]! :
       count >= 80 ? 15_000 : perMinute >= 20 ? 30_000 : perMinute >= 5 || count >= 20 ? 60_000 : 120_000;
-    this.#plans.set(id, { version, empty, checked, deadline: checked + interval });
+    this.#plans.set(id, { version, empty, checked,
+      deadline: checked + (spare ? Math.min(interval, discussionSchedule.quietProbeMs) : interval) });
   }
 
   skip(id: string, version?: string) {
@@ -25,10 +38,19 @@ export class DiscussionCadence {
     return !!row && version !== undefined && row.version === version && row.deadline > this.#now();
   }
 
-  delay() {
+  #next() {
     let next = Infinity;
     for (const row of this.#plans.values()) next = Math.min(next,row.deadline);
-    return next === Infinity ? undefined : Math.max(0,next-this.#now());
+    return next - this.#now();
+  }
+
+  delay() {
+    const next = this.#next();
+    return next === Infinity ? undefined : Math.max(0, next);
+  }
+
+  overdueSeconds() {
+    return Math.max(0, -this.#next() / 1000);
   }
 
   due() {

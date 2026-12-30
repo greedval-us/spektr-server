@@ -46,6 +46,42 @@ test('a hole preserves the cursor, skips identical held samples and still reads 
   assert.deepEqual(h.positions, []);
 });
 
+test('the first retry checks both history bounds before resampling a distant unchanged head', async t => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const ids = [215, 214];
+  const h = history(ids);
+  await h.read(215);
+  assert.deepEqual(h.delivered, [214,215]);
+  now += 300_000;
+  await h.read(215);
+  assert.equal(h.requests.length, 4);
+  assert.equal(h.requests[2].maxId, 216);
+  assert.equal(h.requests[3].maxId, undefined);
+  assert.deepEqual(h.delivered, [214,215]);
+  assert.deepEqual(h.positions, []);
+  now += 900_000;
+  await h.read(215);
+  assert.deepEqual(h.delivered, [214,215,214,215]);
+  assert.deepEqual(h.positions, []);
+  ids.unshift(216);
+  await h.read(216);
+  assert.equal(h.delivered.at(-1), 216);
+});
+
+test('a new complete retry sample can still close a short history gap', async t => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const ids = [18,16];
+  const h = history(ids);
+  await h.read(18);
+  now += 300_000;
+  ids.splice(1, 0, 17);
+  await h.read(18);
+  assert.deepEqual(h.positions, [[18,15]]);
+  assert.deepEqual([...new Set(h.delivered)].sort(), [16,17,18]);
+});
+
 test('a failed fresh write keeps the same head eligible for another sample', async () => {
   const ids = [18,16];
   const h = history(ids);
